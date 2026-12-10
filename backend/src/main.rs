@@ -22,6 +22,7 @@ mod imap_utf7;
 mod tag_jobs;
 mod tag_keywords;
 mod link_proxy;
+mod mail_webhook;
 mod mail_transport;
 mod mfa;
 mod net_guard;
@@ -160,6 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.check_custom_servers()?;
     config.check_demo()?;
     config.check_cookie_secure()?;
+    crate::mail_webhook::init(&config);
     routes::log_cookie_mode(&config);
     // The administrator made on the first-run page, if any (routes::setup).
     routes::setup::load(&config);
