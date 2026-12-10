@@ -22,11 +22,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::app_tokens;
+use crate::auth::session::{AccountSession, AuthMethod};
 use crate::config::AppConfig;
 use crate::db::app_tokens as token_store;
 use crate::db::server::{self, with_server_db};
 use crate::routes::AppServices;
 use crate::routes::admin::directory_error;
+use crate::routes::fetch_accounts::{self as fetch_accounts, AccountInput};
 use crate::imap::client::ImapClient;
 use crate::imap::types::ImapCredentials;
 
@@ -48,7 +50,7 @@ pub fn router() -> Router {
         )
         .route(
             "/fetch-accounts",
-            get(list_fetch_accounts).post(create_fetch_account_pending),
+            get(list_fetch_accounts).post(create_fetch_account),
         )
 }
 
@@ -345,18 +347,58 @@ async fn rotate_token(
     }
 }
 
-async fn create_fetch_account_pending(headers: HeaderMap) -> Response {
+#[derive(Debug, Deserialize)]
+struct CreateFetchAccount {
+    login: String,
+    password: String,
+    account: AccountInput,
+}
+
+async fn create_fetch_account(
+    Extension(config): Extension<Arc<AppConfig>>,
+    services: AppServices,
+    headers: HeaderMap,
+    Json(body): Json<CreateFetchAccount>,
+) -> Response {
     if let Err(response) = authorize(&headers) {
         return *response;
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "code": "fetch_account_admin_pending",
-            "message": "Creating connected accounts needs the workspace mail login; use the Rave UI until this route is implemented"
-        })),
-    )
-        .into_response()
+    let login = body.login.trim().to_lowercase();
+    let Some(user_hash) = config_user_hash(&services, &login).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"code": "user_not_found"}))).into_response();
+    };
+    let Some(fetch) = services.fetch.clone() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"code": "fetch_disabled", "message": "CONNECTED accounts are turned off"})),
+        )
+            .into_response();
+    };
+    let mut folder_key = [0u8; 32];
+    rand::rng().fill_bytes(&mut folder_key);
+    let session = AccountSession {
+        account_id: format!("iris-{login}"),
+        email: login.clone(),
+        password: body.password,
+        user_hash: user_hash.clone(),
+        imap_host: config.imap_host.clone().unwrap_or_default(),
+        imap_port: config.imap_port,
+        imap_tls: config.tls_enabled,
+        smtp_host: config.smtp_host.clone().unwrap_or_default(),
+        smtp_port: config.smtp_port,
+        smtp_tls: config.tls_enabled,
+        last_accessed: std::time::Instant::now(),
+        timeout_override: None,
+        folder_key,
+        auth_method: AuthMethod::Password,
+    };
+    match fetch_accounts::create_account(&fetch, &config, &services.smtp_client, &session, body.account).await {
+        Ok(response) => {
+            tracing::info!(login, "Iris added a connected account");
+            response
+        }
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn list_fetch_accounts(

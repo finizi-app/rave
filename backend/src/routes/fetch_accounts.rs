@@ -394,11 +394,23 @@ pub async fn create(
     Json(input): Json<AccountInput>,
 ) -> Result<Response, AppError> {
     let svc = service(fetch)?;
-    note(&svc, &session);
-    let f = fields(&svc, &input, &session.email)?;
-    check_limit(&svc, &session.user_hash).await?;
-    let login = login_from(&svc, &session.user_hash, &input, None, &session.email).await?;
-    try_login(&svc, &login).await?;
+    create_account(&svc, &config, &smtp, &session, input).await
+}
+
+/// Add a connected account for `session`. Shared by the browser route and the
+/// Iris machine-to-machine route (`routes::internal`).
+pub(crate) async fn create_account(
+    svc: &Arc<FetchService>,
+    config: &crate::config::AppConfig,
+    smtp: &Arc<dyn crate::smtp::client::SmtpClient>,
+    session: &SessionState,
+    input: AccountInput,
+) -> Result<Response, AppError> {
+    note(svc, session);
+    let f = fields(svc, &input, &session.email)?;
+    check_limit(svc, &session.user_hash).await?;
+    let login = login_from(svc, &session.user_hash, &input, None, &session.email).await?;
+    try_login(svc, &login).await?;
     let seal = svc.sealer(&session.user_hash);
     let password = login.password.clone();
     let now = crate::fetch::now();
@@ -418,7 +430,7 @@ pub async fn create(
     // added with sending off, and says why.
     let mut send_error = None;
     if input.send
-        && let Err(e) = set_send(&svc, &session, &config, &smtp, &account, true, None).await
+        && let Err(e) = set_send(svc, session, config, smtp, &account, true, None).await
     {
         let detail = match &e {
             AppError::Coded { detail, .. } => detail.clone(),
