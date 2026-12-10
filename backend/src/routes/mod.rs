@@ -1101,8 +1101,6 @@ pub fn create_router(svc: AppServices) -> Router {
         // AI agents (MCP, Streamable HTTP): an app token with MCP scopes; no
         // cookies, so no CSRF. See crate::mcp.
         .route("/mcp", post(crate::mcp::post).get(crate::mcp::other_method).delete(crate::mcp::other_method))
-        // Machine-to-machine surface for the Iris service (service token + workspace login).
-        .nest("/internal", internal::router())
         .nest("/auth", auth_router)
         .nest("/admin", admin_router)
         .merge(ws_route)
@@ -1190,6 +1188,8 @@ pub fn create_router(svc: AppServices) -> Router {
     let demo_state = crate::demo::DemoState::new(&config);
     let mut inner = Router::new()
         .nest("/api", api_router)
+        // Machine-to-machine surface for Iris (service token + workspace login).
+        .nest("/internal", internal::router())
         .route_service("/mail", ServeFile::new(&mail_page))
         .route_service("/mail/", ServeFile::new(&mail_page))
         // Android share sheet; normally answered by the service worker (sw.js).
