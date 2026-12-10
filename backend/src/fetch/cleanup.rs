@@ -309,7 +309,13 @@ pub async fn run(
 
 impl FetchService {
     /// Preview (`execute` false) or run a cleanup of one account now.
+    #[allow(unreachable_code, unused_variables)]
     pub async fn cleanup_now(&self, user_hash: &str, id: i64, days: u32, execute: bool) -> Result<Plan, FetchError> {
+        // Read-only contract: cleanup at the source is never executed.
+        if super::is_read_only() {
+            return Ok(Plan::default());
+        }
+
         let lock = self.account_lock(user_hash, id);
         let _one = lock.lock().await;
         let account = self.load_fetchable(user_hash, id).await?;

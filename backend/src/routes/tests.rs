@@ -6767,8 +6767,8 @@
             assert_eq!(report["fetched"], 0);
 
             let (status, plan) = call_json(s.app.clone(), "POST", &format!("/api/fetch-accounts/{id}/cleanup"), auth(&s), r#"{"days":7}"#).await;
-            assert_eq!(status, StatusCode::OK, "{plan}");
-            assert_eq!(plan["trash"], "[Gmail]/Trash");
+            assert_eq!(status, StatusCode::CONFLICT, "{plan}");
+            assert_eq!(plan["code"], "read_only");
 
             let (status, deleted) = call_json(s.app.clone(), "DELETE", &format!("/api/fetch-accounts/{id}"), auth(&s), "").await;
             assert_eq!((status, &deleted["deleted"]), (StatusCode::OK, &serde_json::json!(true)));

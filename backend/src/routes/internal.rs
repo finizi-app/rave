@@ -17,9 +17,16 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use rand::RngCore;
+use serde::Deserialize;
 use serde_json::json;
 
+use crate::auth::app_tokens;
 use crate::config::AppConfig;
+use crate::db::app_tokens as token_store;
+use crate::db::server::{self, with_server_db};
+use crate::routes::AppServices;
+use crate::routes::admin::directory_error;
 use crate::imap::client::ImapClient;
 use crate::imap::types::ImapCredentials;
 
@@ -30,27 +37,50 @@ pub fn router() -> Router {
             "/messages/{folder}/{uid}/attachments/{index}",
             get(attachment),
         )
+        .route("/workspaces", axum::routing::post(create_workspace))
+        .route(
+            "/workspaces/{login}",
+            axum::routing::delete(delete_workspace),
+        )
+        .route(
+            "/workspaces/{login}/mcp-token",
+            axum::routing::post(rotate_token),
+        )
+        .route(
+            "/fetch-accounts",
+            get(list_fetch_accounts).post(create_fetch_account_pending),
+        )
 }
 
-fn authorize(headers: &HeaderMap) -> Result<(), Response> {
+fn authorize(headers: &HeaderMap) -> Result<(), Box<Response>> {
     let Ok(expected) = std::env::var("RAVE_INTERNAL_TOKEN") else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"code": "internal_disabled", "message": "RAVE_INTERNAL_TOKEN is not configured"})),
-        )
-            .into_response());
+        return Err(boxed(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code": "internal_disabled", "message": "RAVE_INTERNAL_TOKEN is not configured"})),
+            )
+                .into_response(),
+        ));
     };
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     let Some(supplied) = supplied else {
-        return Err((StatusCode::UNAUTHORIZED, Json(json!({"code": "unauthorized"}))).into_response());
+        return Err(boxed(
+            (StatusCode::UNAUTHORIZED, Json(json!({"code": "unauthorized"}))).into_response(),
+        ));
     };
     if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
-        return Err((StatusCode::UNAUTHORIZED, Json(json!({"code": "unauthorized"}))).into_response());
+        return Err(boxed(
+            (StatusCode::UNAUTHORIZED, Json(json!({"code": "unauthorized"}))).into_response(),
+        ));
     }
     Ok(())
+}
+
+fn boxed(response: Response) -> Box<Response> {
+    Box::new(response)
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -63,7 +93,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 fn credentials(
     config: &AppConfig,
     headers: &HeaderMap,
-) -> Result<ImapCredentials, Response> {
+) -> Result<ImapCredentials, Box<Response>> {
     let login = headers
         .get("x-iris-login")
         .and_then(|value| value.to_str().ok())
@@ -73,18 +103,22 @@ fn credentials(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     let (Some(email), Some(password)) = (login, password) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"code": "missing_login", "message": "X-Iris-Login and X-Iris-Password are required"})),
-        )
-            .into_response());
+        return Err(boxed(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code": "missing_login", "message": "X-Iris-Login and X-Iris-Password are required"})),
+            )
+                .into_response(),
+        ));
     };
     let Some(host) = config.imap_host.clone() else {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"code": "imap_not_configured"})),
-        )
-            .into_response());
+        return Err(boxed(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code": "imap_not_configured"})),
+            )
+                .into_response(),
+        ));
     };
     Ok(ImapCredentials {
         host,
@@ -102,11 +136,11 @@ async fn raw_message(
     headers: HeaderMap,
 ) -> Response {
     if let Err(response) = authorize(&headers) {
-        return response;
+        return *response;
     }
     let creds = match credentials(&config, &headers) {
         Ok(creds) => creds,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     match imap.fetch_raw_bytes(&creds, &folder, uid).await {
         Ok(payload) => Response::builder()
@@ -127,11 +161,11 @@ async fn attachment(
     headers: HeaderMap,
 ) -> Response {
     if let Err(response) = authorize(&headers) {
-        return response;
+        return *response;
     }
     let creds = match credentials(&config, &headers) {
         Ok(creds) => creds,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let want = |_: &str, _: Option<&str>, _: u64| true;
     match imap.fetch_attachments(&creds, &folder, uid, &want).await {
@@ -168,5 +202,246 @@ fn sanitize_filename(name: &str) -> String {
     name.chars()
         .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
         .take(200)
+        .collect()
+}
+
+
+#[derive(Debug, Deserialize)]
+struct CreateWorkspace {
+    login: String,
+    #[serde(default)]
+    scopes: Option<String>,
+}
+
+const DEFAULT_SCOPES: &str = "mail.read mail.organize settings.read";
+
+async fn create_workspace(
+    Extension(config): Extension<Arc<AppConfig>>,
+    services: AppServices,
+    headers: HeaderMap,
+    Json(body): Json<CreateWorkspace>,
+) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    if !config.mcp_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code": "mcp_disabled", "message": "AI agents (MCP) are turned off"})),
+        )
+            .into_response();
+    }
+    let login = body.login.trim().to_lowercase();
+    let scope = match mcp_scope(body.scopes.as_deref().unwrap_or(DEFAULT_SCOPES)) {
+        Ok(scope) => scope,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"code": "bad_scope", "message": message})))
+                .into_response();
+        }
+    };
+    let password = random_password();
+    let input = json!({"op": "add", "username": login, "password": password});
+    if let Err(error) = crate::routes::admin::directory(&config, input).await {
+        return directory_error(error);
+    }
+    let user_hash = config.user_hash(&login);
+    let (l, h) = (login.clone(), user_hash.clone());
+    let recorded = with_server_db(&services.server_db, move |c| {
+        server::add_user(c, &l, &h, "iris", chrono::Utc::now().timestamp())?;
+        server::set_must_change(c, &l, &h, false)?;
+        server::set_disabled(c, &l, &h, None)
+    })
+    .await;
+    if let Err(error) = recorded {
+        tracing::error!(error = %error, "could not record the Iris workspace user");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "user_directory_failed"})),
+        )
+            .into_response();
+    }
+    let token = match mint_workspace_token(&services, &login, &user_hash, &login, &scope).await {
+        Ok(token) => token,
+        Err(message) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"code": "token_failed", "message": message})),
+            )
+                .into_response();
+        }
+    };
+    tracing::info!(login, "Iris workspace created");
+    (
+        StatusCode::CREATED,
+        Json(json!({"password": password, "mcp_token": token})),
+    )
+        .into_response()
+}
+
+async fn delete_workspace(
+    services: AppServices,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    let login = login.trim().to_lowercase();
+    let user_hash = config_user_hash(&services, &login).await;
+    let input = json!({"op": "delete", "username": login});
+    if let Err(error) = crate::routes::admin::directory(&services.config, input).await {
+        return directory_error(error);
+    }
+    if let Some(user_hash) = user_hash {
+        let (db_handle, hash) = (services.server_db.clone(), user_hash.clone());
+        let revoke = with_server_db(&db_handle, move |c| {
+            token_store::revoke_user(c, &hash)?;
+            server::forget_user(c, &hash)
+        })
+        .await;
+        if let Err(error) = revoke {
+            tracing::warn!(login, error = %error, "could not revoke workspace tokens");
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn rotate_token(
+    services: AppServices,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    let login = login.trim().to_lowercase();
+    let Some(user_hash) = config_user_hash(&services, &login).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"code": "user_not_found"}))).into_response();
+    };
+    let (db_handle, hash) = (services.server_db.clone(), user_hash.clone());
+    if let Err(error) = with_server_db(&db_handle, move |c| token_store::revoke_user_mcp(c, &hash))
+        .await
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "token_failed", "message": error})),
+        )
+            .into_response();
+    }
+    let scope = match mcp_scope(DEFAULT_SCOPES) {
+        Ok(scope) => scope,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"code": "bad_scope", "message": message})))
+                .into_response();
+        }
+    };
+    match mint_workspace_token(&services, &login, &user_hash, "iris-rotated", &scope).await {
+        Ok(token) => Json(json!({"mcp_token": token})).into_response(),
+        Err(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "token_failed", "message": message})),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_fetch_account_pending(headers: HeaderMap) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "code": "fetch_account_admin_pending",
+            "message": "Creating connected accounts needs the workspace mail login; use the Rave UI until this route is implemented"
+        })),
+    )
+        .into_response()
+}
+
+async fn list_fetch_accounts(
+    services: AppServices,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    let Some(login) = query.get("login").map(|l| l.trim().to_lowercase()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"code": "missing_login"}))).into_response();
+    };
+    let Some(user_hash) = config_user_hash(&services, &login).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"code": "user_not_found"}))).into_response();
+    };
+    match crate::routes::fetch_accounts::list_views(&services.db_pool_manager, &user_hash).await {
+        Ok(accounts) => Json(json!({"accounts": accounts})).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "db_error", "message": error})),
+        )
+            .into_response(),
+    }
+}
+
+async fn config_user_hash(services: &AppServices, login: &str) -> Option<String> {
+    let handle = services.server_db.clone();
+    let login = login.to_string();
+    with_server_db(&handle, move |c| server::get_user(c, &login))
+        .await
+        .ok()
+        .flatten()
+        .map(|user| user.user_hash)
+}
+
+fn mcp_scope(scopes: &str) -> Result<String, String> {
+    let requested: Vec<String> = scopes.split_whitespace().map(str::to_string).collect();
+    app_tokens::mcp_scope_list(&requested)
+}
+
+async fn mint_workspace_token(
+    services: &AppServices,
+    login: &str,
+    user_hash: &str,
+    name: &str,
+    scope: &str,
+) -> Result<String, String> {
+    let minted = app_tokens::mint();
+    let (id, token, hash, name, scope, login, user_hash) = (
+        minted.id.clone(),
+        minted.token.clone(),
+        minted.secret_sha256,
+        name.to_string(),
+        scope.to_string(),
+        login.to_string(),
+        user_hash.to_string(),
+    );
+    let now = chrono::Utc::now().timestamp();
+    let handle = services.server_db.clone();
+    let created = with_server_db(&handle, move |c| {
+        let row = token_store::NewToken {
+            id: &id,
+            user_hash: &user_hash,
+            login: &login,
+            name: &name,
+            scope: &scope,
+            secret_sha256: &hash,
+            created_at: now,
+        };
+        token_store::create(c, &row, app_tokens::MAX_PER_USER)
+    })
+    .await?;
+    if !created {
+        return Err(format!("at most {} app tokens per user", app_tokens::MAX_PER_USER));
+    }
+    Ok(token)
+}
+
+fn random_password() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes
+        .iter()
+        .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)
         .collect()
 }

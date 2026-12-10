@@ -32,6 +32,19 @@
 
 pub mod autoconfig;
 pub mod cleanup;
+/// Read-only contract: the customer mailbox is never modified. Flipped off
+/// only by the test fixture that exercises the legacy cleanup/spam code paths.
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn is_read_only() -> bool {
+    READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub fn set_read_only(read_only: bool) {
+    READ_ONLY.store(read_only, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub mod cycle;
 pub mod deliver;
 #[cfg(test)]
