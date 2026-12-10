@@ -7379,6 +7379,200 @@
     // Administration (routes/admin.rs), must change password, disabled users
     // -----------------------------------------------------------------------
     mod admin_routes {
+    mod sso {
+        use super::*;
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+
+        /// Serializes SSO tests: they share process-wide env vars.
+        /// A tokio mutex: the guard is held across the test's awaits.
+        fn env_lock() -> &'static tokio::sync::Mutex<()> {
+            static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+            LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        }
+
+        /// A mock Iris redeem endpoint. `mode` selects the response:
+        /// "ok" (login sso-user@example.com), "admin" (anna@example.com),
+        /// "refused" (401) or "hang" (never answers).
+        async fn mock_iris(mode: &str) -> (String, tokio::task::JoinHandle<()>) {
+            let mode = mode.to_string();
+            let app = axum::Router::new().route(
+                "/internal/sso/redeem",
+                axum::routing::post(move |body: String| {
+                    let mode = mode.clone();
+                    async move {
+                        if mode == "hang" {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                        if mode == "refused" {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [("content-type", "application/json")],
+                                "{\"detail\":\"nope\"}".to_string(),
+                            );
+                        }
+                        let login = if mode == "admin" { "anna@example.com" } else { "sso-user@example.com" };
+                        let payload: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                        assert_eq!(payload["audience"], "rave");
+                        (
+                            StatusCode::OK,
+                            [("content-type", "application/json")],
+                            serde_json::json!({
+                                "workspace_id": "ws-1",
+                                "entity_id": "acme",
+                                "login": login,
+                                "password": crate::test_support::FAKE_PASSWORD,
+                                "redeemed_at": "2026-12-10T00:00:00Z",
+                            })
+                            .to_string(),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://127.0.0.1:{}/internal/sso/redeem",
+                listener.local_addr().unwrap().port()
+            );
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (url, handle)
+        }
+
+        fn set_sso_env(ticket_url: &str) {
+            // SAFETY: SSO tests hold `env_lock` across env mutation + requests.
+            unsafe {
+                std::env::set_var("IRIS_TICKET_URL", ticket_url);
+                std::env::set_var("IRIS_INTERNAL_TOKEN", "iris-internal");
+                std::env::set_var("B4B_URL", "http://b4b.example/");
+            }
+        }
+
+        async fn sso_get(
+            env: &Env,
+            ticket: &str,
+            cookies: Option<&str>,
+        ) -> (StatusCode, HashMap<String, Vec<String>>, String) {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri(format!("/sso?ticket={ticket}"))
+                .header("x-requested-with", "XMLHttpRequest");
+            if let Some(cookies) = cookies {
+                req = req.header("cookie", cookies);
+            }
+            let response = env
+                .app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+            for (name, value) in response.headers() {
+                headers
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(value.to_str().unwrap_or("").to_string());
+            }
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                headers,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        }
+
+        fn session_cookies(headers: &HashMap<String, Vec<String>>) -> Option<(String, String, String)> {
+            let set: Vec<&str> = headers
+                .get("set-cookie")
+                .map(|v| v.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let browser = set.iter().find_map(|c| {
+                c.strip_prefix("rav_browser=")
+                    .map(|rest| rest.split(';').next().unwrap_or("").to_string())
+            })?;
+            let (account, token) = set.iter().find_map(|c| {
+                c.strip_prefix("rav_session_").and_then(|rest| {
+                    rest.split_once('=')
+                        .map(|(a, t)| (a.to_string(), t.split(';').next().unwrap_or("").to_string()))
+                })
+            })?;
+            Some((browser, account, token))
+        }
+
+        #[tokio::test]
+        async fn sso_signs_in_fresh_browser() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+            let (url, _iris) = mock_iris("ok").await;
+            set_sso_env(&url);
+
+            let (status, headers, body) = sso_get(&env, "ticket-1", None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("location.replace('/')"), "{body}");
+            let (browser, account, token) = session_cookies(&headers).expect("sso sets cookies");
+
+            // The new session is authenticated and reads the mailbox.
+            let auth = (browser.clone(), account.clone(), token.clone());
+            let (status, listed) = env
+                .call("GET", "/api/auth/accounts", &auth, None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{listed:?}");
+            assert!(listed.to_string().contains("sso-user@example.com"));
+
+            // A second /sso visit with the live session asks for confirmation
+            // instead of silently switching.
+            let cookies = format!("rav_browser={browser}; rav_session_{account}={token}");
+            let (status, _, body) = sso_get(&env, "ticket-2", Some(&cookies)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("Switch mailbox?"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn sso_refuses_bad_tickets() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+            let (url, _iris) = mock_iris("refused").await;
+            set_sso_env(&url);
+
+            let (status, headers, body) = sso_get(&env, "ticket-bad", None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert!(session_cookies(&headers).is_none());
+            assert!(body.contains("Back to b4b"), "{body}");
+
+            // Missing ticket entirely.
+            let (status, _, _) = sso_get(&env, "", None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        #[tokio::test]
+        async fn sso_refuses_administrators() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+            let (url, _iris) = mock_iris("admin").await;
+            set_sso_env(&url);
+
+            let (status, headers, body) = sso_get(&env, "ticket-admin", None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(session_cookies(&headers).is_none());
+        }
+
+        #[tokio::test]
+        async fn sso_survives_unreachable_iris() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+            set_sso_env("http://127.0.0.1:1/internal/sso/redeem");
+
+            let start = std::time::Instant::now();
+            let (status, headers, _) = sso_get(&env, "ticket-down", None).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(session_cookies(&headers).is_none());
+            assert!(start.elapsed() < Duration::from_secs(20));
+        }
+    }
+
         use super::*;
         use crate::routes::admin::{AdminState, RATE_LIMIT, REAUTH_TTL};
         use std::os::unix::fs::PermissionsExt;
