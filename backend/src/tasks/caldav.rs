@@ -324,7 +324,7 @@ impl CalDavAccounts {
         let stored = db::pool::with_user_db(&self.pool, user, move |c| store::synced_lists(c, "caldav", id)).await.map_err(internal)?;
         let mut kept_off = 0;
         // An empty listing while lists are known: taken as a glitch, nothing detached.
-        if !(listed.is_empty() && !stored.is_empty()) {
+        if !listed.is_empty() || stored.is_empty() {
             kept_off = db::pool::with_user_db(&self.pool, user, move |c| {
                 let account = account_name(c, id)?;
                 let tx = c.unchecked_transaction().map_err(store::sql)?;

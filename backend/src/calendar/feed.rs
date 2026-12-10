@@ -635,7 +635,7 @@ impl Raw {
         let mut seen = HashSet::new();
         let mut occurrences: Vec<When> = starts
             .into_iter()
-            .filter(|w| !ex_keys.contains(&w.key()) && !(timed && ex_days.contains(&w.day())))
+            .filter(|w| !(ex_keys.contains(&w.key()) || timed && ex_days.contains(&w.day())))
             .filter(|w| seen.insert(w.key()))
             .collect();
         occurrences.sort_by_key(|w| w.approx_utc());
