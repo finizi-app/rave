@@ -28,6 +28,7 @@ pub mod health;
 pub mod identities;
 pub mod identity_smtp;
 pub mod image_proxy;
+pub mod internal;
 pub mod link_proxy;
 pub mod messages;
 pub mod notification_preferences;
@@ -1082,6 +1083,8 @@ pub fn create_router(svc: AppServices) -> Router {
         // AI agents (MCP, Streamable HTTP): an app token with MCP scopes; no
         // cookies, so no CSRF. See crate::mcp.
         .route("/mcp", post(crate::mcp::post).get(crate::mcp::other_method).delete(crate::mcp::other_method))
+        // Machine-to-machine surface for the Iris service (service token + workspace login).
+        .nest("/internal", internal::router())
         .nest("/auth", auth_router)
         .nest("/admin", admin_router)
         .merge(ws_route)

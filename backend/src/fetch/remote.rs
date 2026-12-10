@@ -184,9 +184,13 @@ pub trait RemoteSession: Send {
     async fn capabilities(&mut self) -> Result<Vec<String>, FetchError> {
         Ok(Vec::new())
     }
-    /// Open a folder read-only.
-    async fn examine(&mut self, folder: &str) -> Result<Selected, FetchError> {
-        self.select(folder).await
+    /// Open a folder read-only. Implementations must never fall back to SELECT:
+    /// the customer mailbox is read-only by contract.
+    async fn examine(&mut self, _folder: &str) -> Result<Selected, FetchError> {
+        Err(FetchError::new(
+            super::codes::PROTOCOL,
+            "read-only mode: EXAMINE is required",
+        ))
     }
     /// Meta, X-GM-MSGID, X-GM-THRID and (with `labels`) X-GM-LABELS of
     /// these UIDs, ascending. Gmail only.
@@ -730,6 +734,12 @@ impl RemoteSession for RealSession {
     }
 
     async fn move_to(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
+        let _ = (uids, folder);
+        return Err(FetchError::new(
+            super::codes::PROTOCOL,
+            "read-only mode: the customer mailbox is never modified",
+        ));
+        #[allow(unreachable_code)]
         if uids.is_empty() {
             return Ok(());
         }
@@ -749,6 +759,12 @@ impl RemoteSession for RealSession {
     }
 
     async fn delete(&mut self, uids: &[u32]) -> Result<(), FetchError> {
+        let _ = uids;
+        return Err(FetchError::new(
+            super::codes::PROTOCOL,
+            "read-only mode: the customer mailbox is never modified",
+        ));
+        #[allow(unreachable_code)]
         if uids.is_empty() {
             return Ok(());
         }

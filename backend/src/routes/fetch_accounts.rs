@@ -873,21 +873,22 @@ pub struct CleanupInput {
 }
 
 /// `POST /api/fetch-accounts/{id}/cleanup`
+#[allow(unused_variables)]
 pub async fn cleanup(
     Extension(session): Extension<SessionState>,
     Extension(fetch): Fetch,
     Path(id): Path<i64>,
     Json(input): Json<CleanupInput>,
 ) -> Result<Response, AppError> {
-    let svc = service(fetch)?;
-    note(&svc, &session);
-    let account = svc.load(&session.user_hash, id).await?;
-    let days = input.days.or(account.cleanup_days).unwrap_or(7);
-    if days == 0 || days > 3650 {
-        return Err(invalid("days"));
-    }
-    let plan = svc.cleanup_now(&session.user_hash, id, days, input.execute).await?;
-    Ok(Json(plan).into_response())
+    let _ = (fetch, id, input);
+    Ok((
+        axum::http::StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": "read_only",
+            "message": "Cleanup at the source is disabled: Iris never modifies the customer mailbox"
+        })),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
