@@ -184,6 +184,8 @@ mod tests {
             tls_ca_cert_path: None,
             imap_connect_host: None,
             smtp_connect_host: None,
+            mail_webhook_url: None,
+            mail_webhook_secret: None,
             data_dir: "/tmp".to_string(),
             session_timeout_hours: 24,
             static_dir: "/tmp".to_string(),

@@ -163,6 +163,8 @@ mod tests {
             tls_ca_cert_path: None,
             imap_connect_host: None,
             smtp_connect_host: None,
+            mail_webhook_url: None,
+            mail_webhook_secret: None,
             data_dir: "/tmp/rav-test".to_string(),
             session_timeout_hours: 24,
             static_dir: "nonexistent_static_dir".to_string(),

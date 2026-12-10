@@ -54,6 +54,16 @@ pub struct AppConfig {
     #[serde(default)]
     pub smtp_connect_host: Option<String>,
 
+    /// Generic mail-event webhook: POST a signed JSON event when new mail
+    /// reaches a user's mailbox. Unset: no events are sent.
+    #[serde(default)]
+    pub mail_webhook_url: Option<String>,
+
+    /// HMAC-SHA256 secret for `X-Rave-Signature: sha256=<hex>`. Required with
+    /// `mail_webhook_url`; without a secret no events are sent.
+    #[serde(default)]
+    pub mail_webhook_secret: Option<String>,
+
     /// Directory for persistent data storage.
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
