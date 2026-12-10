@@ -880,7 +880,7 @@ pub async fn cleanup(
     Path(id): Path<i64>,
     Json(input): Json<CleanupInput>,
 ) -> Result<Response, AppError> {
-    let _ = (fetch, id, input);
+    let _ = (fetch, id, input.days, input.execute);
     Ok((
         axum::http::StatusCode::CONFLICT,
         Json(serde_json::json!({
