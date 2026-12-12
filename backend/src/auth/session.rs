@@ -483,6 +483,16 @@ impl SessionStore {
     }
 
     /// Whether this account is still signed in (not signed out or revoked).
+    /// The live session token for an account, if it is signed in. Used by
+    /// the SSO route to re-issue cookies for an already-present account
+    /// instead of creating a duplicate session.
+    pub(crate) fn token_for_account(&self, account_id: &str) -> Option<String> {
+        let token = self.account_to_session.get(account_id)?.clone();
+        // Refresh last access through the normal path (also evicts expired).
+        self.get(&token)?;
+        Some(token)
+    }
+
     pub fn account_signed_in(&self, account_id: &str) -> bool {
         self.account_to_session.contains_key(account_id)
     }
