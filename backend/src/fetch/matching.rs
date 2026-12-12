@@ -76,7 +76,7 @@ fn same_date(here: i64, header: i64, arrival: Option<i64>) -> bool {
 /// Senders of the most recent mail in the source's Sent folder: the
 /// addresses (aliases included) the user sends as from that account.
 pub async fn sent_senders(session: &mut dyn super::remote::RemoteSession, sent_folder: &str) -> Result<HashSet<String>, FetchError> {
-    session.select(sent_folder).await?;
+    session.examine(sent_folder).await?;
     // From the top down: only the latest are searched for.
     let recent = session.uids_latest(SENT_SAMPLE).await?;
     let mut out = HashSet::new();

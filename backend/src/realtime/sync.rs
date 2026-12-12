@@ -1048,6 +1048,16 @@ async fn fetch_and_store_new(
         }
     };
 
+    if let Some(webhook) = crate::mail_webhook::global() {
+        for header in headers.iter().filter(|h| !quiet.contains(&h.uid)) {
+            webhook.notify(crate::mail_webhook::MailEvent::for_header(
+                &creds.email,
+                folder_name,
+                header,
+            ));
+        }
+    }
+
     index_headers(search_engine, user_hash, folder_name, &headers).await;
 
     // Sender images of new mail are looked up now, as it arrives, so showing

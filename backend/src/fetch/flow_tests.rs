@@ -20,6 +20,8 @@ struct Env {
 }
 
 fn env() -> Env {
+    // These tests cover the legacy cleanup/spam code paths; production runs read-only.
+    crate::fetch::set_read_only(false);
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_str().unwrap().to_string();
     crate::auth::user_data::provision_user_data(&dir, USER).unwrap();

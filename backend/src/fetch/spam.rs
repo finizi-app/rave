@@ -55,7 +55,12 @@ impl FetchService {
         }
     }
 
+    #[allow(unreachable_code, unused_variables)]
     pub(super) async fn report_account(&self, user_hash: &str, id: i64, changes: &[SpamChange]) -> Result<(), FetchError> {
+        // Read-only contract: never move a customer message to the source's spam folder.
+        if super::is_read_only() {
+            return Ok(());
+        }
         let lock = self.account_lock(user_hash, id);
         let _one = lock.lock().await;
         let account = self.load_fetchable(user_hash, id).await?;
