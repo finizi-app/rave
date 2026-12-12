@@ -1,0 +1,57 @@
+name: image
+
+# Builds the Rave fork image in Cloud Build and pushes it to Artifact
+# Registry, tagged with the commit SHA (the deploy in finizi-app/iris pins
+# that tag; :latest is rewritten but never deployed).
+#
+# Keyless: GitHub OIDC -> Workload Identity Federation -> iris-deployer,
+# which may submit Cloud Build jobs and write this repository.
+
+on:
+  push:
+    branches:
+      - finizi/deploy
+      - finizi/iris-zalo-internal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT: finiziai-app
+  GCP_REGION: us-central1
+  WIF_PROVIDER: projects/8122417667/locations/global/workloadIdentityPools/github/providers/github-actions
+  DEPLOYER_SA: iris-deployer@finiziai-app.iam.gserviceaccount.com
+
+jobs:
+  build:
+    name: build and push rave
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+
+      - name: Set up the gcloud CLI
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT }}
+
+      - name: Build and push
+        run: |
+          gcloud builds submit \
+            --project="$GCP_PROJECT" \
+            --region="$GCP_REGION" \
+            --config=cloudbuild.yaml \
+            --substitutions=_TAG_SHA=${GITHUB_SHA::8} \
+            .
