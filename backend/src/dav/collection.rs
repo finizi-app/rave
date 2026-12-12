@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use super::{self as dav, bodies, DavSession, Req, NS_DAV};
+use crate::dav::{self as dav, bodies, DavSession, Req, NS_DAV};
 use crate::calendar::http::{codes, status_fail_of, Answer, FetchFail};
 
 /// Largest object kept (inline attachments and photos make the big ones).
