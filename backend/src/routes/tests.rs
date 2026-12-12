@@ -7637,24 +7637,12 @@
             }
         }
 
-        async fn sso_get(
+        async fn sso_send(
             env: &Env,
-            ticket: &str,
-            cookies: Option<&str>,
+            req: axum::http::request::Builder,
+            body: Body,
         ) -> (StatusCode, HashMap<String, Vec<String>>, String) {
-            let mut req = Request::builder()
-                .method("GET")
-                .uri(format!("/sso?ticket={ticket}"))
-                .header("x-requested-with", "XMLHttpRequest");
-            if let Some(cookies) = cookies {
-                req = req.header("cookie", cookies);
-            }
-            let response = env
-                .app
-                .clone()
-                .oneshot(req.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let response = env.app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
             let status = response.status();
             let mut headers: HashMap<String, Vec<String>> = HashMap::new();
             for (name, value) in response.headers() {
@@ -7669,6 +7657,58 @@
                 headers,
                 String::from_utf8_lossy(&bytes).into_owned(),
             )
+        }
+
+        /// `GET /sso` as a browser that reports where the navigation started.
+        async fn sso_get_from(
+            env: &Env,
+            ticket: &str,
+            cookies: Option<&str>,
+            site: Option<&str>,
+        ) -> (StatusCode, HashMap<String, Vec<String>>, String) {
+            let mut req = Request::builder()
+                .method("GET")
+                .uri(format!("/sso?ticket={ticket}"))
+                .header("x-requested-with", "XMLHttpRequest");
+            if let Some(site) = site {
+                req = req.header("sec-fetch-site", site);
+            }
+            if let Some(cookies) = cookies {
+                req = req.header("cookie", cookies);
+            }
+            sso_send(env, req, Body::empty()).await
+        }
+
+        /// `GET /sso` from a navigation this browser started on this origin.
+        async fn sso_get(
+            env: &Env,
+            ticket: &str,
+            cookies: Option<&str>,
+        ) -> (StatusCode, HashMap<String, Vec<String>>, String) {
+            sso_get_from(env, ticket, cookies, Some("same-origin")).await
+        }
+
+        /// The confirmation post, with the browser's own idea of where the
+        /// form came from (`Sec-Fetch-Site`, else `Origin`).
+        async fn sso_post(
+            env: &Env,
+            ticket: &str,
+            site: Option<&str>,
+            origin: Option<&str>,
+        ) -> (StatusCode, HashMap<String, Vec<String>>, String) {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/sso")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("host", "mail.example");
+            if let Some(site) = site {
+                req = req.header("sec-fetch-site", site);
+            }
+            if let Some(origin) = origin {
+                req = req.header("origin", origin);
+            }
+            let body = format!("ticket={ticket}&confirm=1");
+            sso_send(env, req, Body::from(body)).await
         }
 
         fn session_cookies(headers: &HashMap<String, Vec<String>>) -> Option<(String, String, String)> {
@@ -7714,7 +7754,44 @@
             let cookies = format!("rav_browser={browser}; rav_session_{account}={token}");
             let (status, _, body) = sso_get(&env, "ticket-2", Some(&cookies)).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            assert!(body.contains("Switch mailbox?"), "{body}");
+            assert!(body.contains("Confirm sign-in"), "{body}");
+        }
+
+        /// A sign-in another site navigated to is never redeemed on its own: the
+        /// browser is asked first, and a form posted by that site is refused.
+        #[tokio::test]
+        async fn sso_needs_a_confirmation_from_this_site() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+            let (url, _iris) = mock_iris("ok").await;
+            set_sso_env(&url);
+
+            // b4b's redirect is a cross-site navigation: it only asks.
+            let (status, headers, body) =
+                sso_get_from(&env, "ticket-cross", None, Some("cross-site")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("Confirm sign-in"), "{body}");
+            assert!(session_cookies(&headers).is_none(), "{body}");
+
+            // A form that other site posts itself redeems nothing.
+            let (status, headers, body) = sso_post(&env, "ticket-cross", Some("cross-site"), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(session_cookies(&headers).is_none(), "{body}");
+            // So does one that claims another origin, or sends no proof at all.
+            let (status, _, body) = sso_post(&env, "ticket-cross", None, Some("https://evil.example")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            let (status, _, body) = sso_post(&env, "ticket-cross", None, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+            // The user's own confirmation from this origin signs in.
+            let (status, headers, body) = sso_post(&env, "ticket-cross", Some("same-origin"), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(session_cookies(&headers).is_some(), "{body}");
+            // A browser that sends no `Sec-Fetch-Site` is taken at its `Origin`.
+            let (status, headers, body) =
+                sso_post(&env, "ticket-origin", None, Some("https://mail.example")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(session_cookies(&headers).is_some(), "{body}");
         }
 
         #[tokio::test]

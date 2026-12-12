@@ -11,8 +11,11 @@
 //! - The workspace password travels server-to-server only, never to the browser.
 //! - Minted sessions are `AuthMethod::Password` (never elevated); logins named
 //!   in `RAVE_ADMINS` are refused outright.
-//! - A browser that already holds Rave sessions gets a confirmation page and
-//!   must POST back instead of being silently switched (login-CSRF defense).
+//! - A sign-in another site navigated to (b4b's own redirect) is never redeemed
+//!   on its own: the browser gets a confirmation page and must POST back from
+//!   this origin (login-CSRF defense). `rav_browser` is `SameSite=Strict`, so a
+//!   cross-site navigation carries no session and cannot prove the user chose
+//!   this mailbox.
 //! - Answers are `Cache-Control: no-store` HTML; the ticket never appears in
 //!   subresource URLs.
 
@@ -92,6 +95,41 @@ fn sso_config() -> Result<SsoConfig, Box<Response>> {
     }
 }
 
+/// `Sec-Fetch-Site` of the request, when the browser sends it.
+fn fetch_site(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+}
+
+/// A navigation this browser started itself (the address bar, a bookmark or a
+/// page of this origin) — never one another site sent it to.
+fn started_here(headers: &HeaderMap) -> bool {
+    matches!(fetch_site(headers), Some("same-origin") | Some("none"))
+}
+
+/// A form post from a page of this origin. A browser that sends no
+/// `Sec-Fetch-Site` has to present an `Origin` of this host instead.
+fn posted_here(headers: &HeaderMap) -> bool {
+    match fetch_site(headers) {
+        Some("same-origin") => true,
+        Some(_) => false,
+        None => {
+            let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) else {
+                return false;
+            };
+            let Some(host) = headers.get("host").and_then(|value| value.to_str().ok()) else {
+                return false;
+            };
+            origin
+                .split_once("//")
+                .map(|(_, authority)| authority.eq_ignore_ascii_case(host.trim()))
+                .unwrap_or(false)
+        }
+    }
+}
+
 async fn sso_get(
     services: crate::routes::AppServices,
     super::sessions::Client { info: client, .. }: super::sessions::Client,
@@ -102,9 +140,16 @@ async fn sso_get(
     let Some(ticket) = query.ticket.filter(|t| !t.trim().is_empty()) else {
         return error_page(StatusCode::BAD_REQUEST, "Missing sign-in ticket.", None);
     };
+    // Anyone holding a valid ticket can navigate another browser here, and b4b's
+    // own redirect is exactly such a navigation. Redeeming on it would sign this
+    // browser into a mailbox its user never chose, so the user confirms first;
+    // only a navigation started here redeems at once.
+    if !started_here(&headers) {
+        return confirm_page(&ticket);
+    }
     // A browser that already holds Rave sessions must confirm before it is
-    // switched to another mailbox (login-CSRF defense). The ticket is not
-    // redeemed yet, so showing this page is side-effect free.
+    // switched to another mailbox. The ticket is not redeemed yet, so showing
+    // this page is side-effect free.
     if let Some(browser_id) = crate::routes::auth::extract_browser_id(&headers)
         && !services.store.get_browser_accounts(&browser_id).is_empty()
     {
@@ -122,6 +167,16 @@ async fn sso_post(
 ) -> Response {
     if form.confirm.as_deref() != Some("1") || form.ticket.trim().is_empty() {
         return error_page(StatusCode::BAD_REQUEST, "Sign-in was not confirmed.", None);
+    }
+    // The confirmation has to come from a page of this origin: a form posted by
+    // another site would redeem a ticket this browser's user never confirmed.
+    if !posted_here(&headers) {
+        tracing::warn!("SSO confirm refused: the post did not come from this site");
+        return error_page(
+            StatusCode::FORBIDDEN,
+            "This sign-in was not started on this site. Please open mail from b4b again.",
+            None,
+        );
     }
     redeem_and_establish(services, &client, secure, &headers, &form.ticket).await
 }
@@ -264,7 +319,13 @@ async fn redeem_and_establish(
             .get_browser_accounts(&browser)
             .into_iter()
             .find(|account: &AccountSession| {
-                account.email == redeemed.login || account.user_hash == user_hash
+                // The live session has to be for this mailbox on this mail
+                // server: with custom servers the same address can exist on a
+                // different host, and its session is not the ticket's mailbox.
+                (account.email == redeemed.login || account.user_hash == user_hash)
+                    && account.imap_host == server.imap_host
+                    && account.imap_port == server.imap_port
+                    && account.imap_tls == server.imap_tls
             });
         if let Some(account) = existing
             && let Some(token) = services.store.token_for_account(&account.account_id)
@@ -363,9 +424,9 @@ fn confirm_page(ticket: &str) -> Response {
         Html(format!(
             "<!doctype html><html><head><meta name=\"referrer\" content=\"no-referrer\">\
              <title>Confirm sign-in</title></head><body>\
-             <h1>Switch mailbox?</h1>\
-             <p>This browser is already signed in to Rave. Continuing signs this \
-             browser into the mailbox from b4b.</p>\
+             <h1>Confirm sign-in</h1>\
+             <p>Continuing signs this browser into the mailbox from b4b and \
+             replaces any mailbox it is signed in to now.</p>\
              <form method=\"post\" action=\"/sso\">\
              <input type=\"hidden\" name=\"ticket\" value=\"{escaped}\">\
              <input type=\"hidden\" name=\"confirm\" value=\"1\">\
