@@ -321,6 +321,7 @@ mod tests {
             timeout_override: None,
             folder_key: [0u8; 32],
             auth_method: Default::default(),
+            sid: None,
         };
         crate::auth::user_data::provision_user_data(data_dir, &session.user_hash).unwrap();
         let pool = Arc::new(db::pool::DbPoolManager::new(

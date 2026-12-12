@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::app_tokens;
-use crate::auth::session::{AccountSession, AuthMethod};
+use crate::auth::session::{AccountSession, AuthMethod, SessionStore};
 use crate::config::AppConfig;
 use crate::db::app_tokens as token_store;
 use crate::db::server::{self, with_server_db};
@@ -52,6 +52,50 @@ pub fn router() -> Router {
             "/fetch-accounts",
             get(list_fetch_accounts).post(create_fetch_account),
         )
+        .route("/sessions/revoke", axum::routing::post(revoke_sessions))
+}
+
+/// `POST /internal/sessions/revoke {session_id}` (contract S6): sign out
+/// every Rave session opened from that b4b-api session. Iris calls this when
+/// that session is signed out or revoked on the b4b side.
+#[derive(Debug, Deserialize)]
+struct RevokeSessions {
+    session_id: String,
+}
+
+async fn revoke_sessions(
+    Extension(store): Extension<Arc<SessionStore>>,
+    Extension(db_pool_manager): Extension<Arc<crate::db::pool::DbPoolManager>>,
+    headers: HeaderMap,
+    Json(body): Json<RevokeSessions>,
+) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    let sid = body.session_id.trim().to_string();
+    if sid.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"code": "missing_session_id"}))).into_response();
+    }
+    let revoked = store.remove_by_sid(&sid);
+    for (token, user_hash) in &revoked {
+        // The recorded row goes with the session (Settings → Security).
+        let ids = vec![SessionStore::public_id(token)];
+        let (store, user_hash) = (store.clone(), user_hash.clone());
+        let _ = crate::db::pool::with_user_db(&db_pool_manager, &user_hash, move |c| crate::db::sessions::delete(c, &ids)).await;
+        // As a sign-out here: push and the background login stop for this
+        // browser, and for the mailbox once no session of it is left.
+        crate::routes::auth::drop_push(&store, &user_hash, &headers).await;
+        if !store.has_user_sessions(&user_hash) {
+            if let Some(watch) = crate::realtime::background::global() {
+                watch.forget(&user_hash).await;
+            }
+            if let Some(fetch) = crate::fetch::global() {
+                fetch.forget_session(&user_hash);
+            }
+        }
+    }
+    tracing::info!(sid = %sid, sessions = revoked.len(), "Sessions revoked by their b4b session");
+    Json(json!({ "revoked": revoked.len() })).into_response()
 }
 
 fn authorize(headers: &HeaderMap) -> Result<(), Box<Response>> {
@@ -391,6 +435,7 @@ async fn create_fetch_account(
         timeout_override: None,
         folder_key,
         auth_method: AuthMethod::Password,
+        sid: None,
     };
     match fetch_accounts::create_account(&fetch, &config, &services.smtp_client, &session, body.account).await {
         Ok(response) => {

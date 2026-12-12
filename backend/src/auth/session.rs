@@ -74,6 +74,13 @@ pub struct AccountSession {
     pub folder_key: [u8; 32],
     /// How the session was signed in (or last stepped up by a re-authentication).
     pub auth_method: AuthMethod,
+    /// The b4b-api session this webmail session was opened from by SSO
+    /// (routes/sso.rs): when that b4b session is signed out or revoked, this
+    /// one goes too (routes/internal.rs). `None` for a direct password
+    /// sign-in, which no b4b session can reach. A session with one is never
+    /// kept on disk: from there it could no longer be revoked by that
+    /// session.
+    pub sid: Option<String>,
 }
 
 impl AccountSession {
@@ -174,6 +181,11 @@ impl SessionStore {
     }
 
     fn persist_save(&self, token: &str, browser_id: &str, s: &AccountSession) {
+        // A session bound to a b4b session (SSO) never sits on disk: its
+        // b4b session could not revoke it from there anymore.
+        if s.sid.is_some() {
+            return;
+        }
         if let Some(p) = &self.persist {
             p.save(
                 token,
@@ -190,6 +202,7 @@ impl SessionStore {
                     smtp_port: s.smtp_port,
                     smtp_tls: s.smtp_tls,
                     auth_method: s.auth_method,
+                    sid: s.sid.clone(),
                 },
             );
             self.persist_touched.insert(token.to_string(), Instant::now());
@@ -262,6 +275,7 @@ impl SessionStore {
             timeout_override: None,
             folder_key: derive_folder_key(token),
             auth_method: saved.auth_method,
+            sid: saved.sid,
         };
         self.sessions.insert(token.to_string(), session);
         self.account_to_session.insert(account_id.to_string(), token.to_string());
@@ -324,6 +338,7 @@ impl SessionStore {
             timeout_override: None,
             folder_key: derive_folder_key(&token),
             auth_method: AuthMethod::Password,
+            sid: None,
         };
 
         self.persist_save(&token, browser_id, &session);
@@ -351,6 +366,49 @@ impl SessionStore {
         if let Some(browser_id) = self.account_to_browser.get(account_id).map(|b| b.value().clone()) {
             self.persist_save(&session_id, &browser_id, &snapshot);
         }
+    }
+
+    /// Bind the session of `account_id` to a b4b-api session (SSO,
+    /// routes/sso.rs), or record that it has none (a direct password
+    /// sign-in). Binding also drops whatever sign-in wrote of it: an SSO
+    /// session never sits on disk. Rebinding to a newer b4b session means
+    /// the older one can no longer reach this session; its browser signs in
+    /// again through a fresh ticket, without a password.
+    pub fn set_sid(&self, account_id: &str, sid: Option<String>) {
+        let Some(session_id) = self.account_to_session.get(account_id).map(|s| s.value().clone()) else { return };
+        let Some(mut session) = self.sessions.get_mut(&session_id) else { return };
+        let bound = sid.is_some();
+        session.sid = sid;
+        drop(session);
+        if bound {
+            self.persist_delete(&session_id);
+        }
+    }
+
+    /// The b4b-api session the session of `token` is bound to, if any.
+    pub fn sid_of(&self, token: &str) -> Option<String> {
+        self.sessions.get(token)?.sid.clone()
+    }
+
+    /// Sign out every session bound to the b4b-api session `sid` (Iris calls
+    /// this through routes/internal.rs). Returns each removed session's
+    /// (token, user_hash) so its recorded row goes too. A session signed in
+    /// directly, or bound to another b4b session, stays.
+    pub fn remove_by_sid(&self, sid: &str) -> Vec<(String, String)> {
+        // Collect first: removing while iterating a DashMap would deadlock.
+        let victims: Vec<(AccountId, SessionId)> = self
+            .sessions
+            .iter()
+            .filter(|e| e.sid.as_deref() == Some(sid))
+            .map(|e| (e.account_id.clone(), e.key().clone()))
+            .collect();
+        victims
+            .into_iter()
+            .filter_map(|(account_id, token)| {
+                let user_hash = self.sessions.get(&token).map(|s| s.user_hash.clone())?;
+                self.remove_account(&account_id).then_some((token, user_hash))
+            })
+            .collect()
     }
 
     /// How the session of `account_id` was signed in.
@@ -616,6 +674,7 @@ impl SessionStore {
             timeout_override,
             folder_key: derive_folder_key(&token),
             auth_method: AuthMethod::Password,
+            sid: None,
         };
         self.sessions.insert(token.clone(), state);
         token
@@ -804,6 +863,7 @@ mod tests {
             timeout_override: None,
             folder_key: [0u8; 32],
             auth_method: AuthMethod::Password,
+            sid: None,
         }
     }
 
@@ -1368,6 +1428,40 @@ mod tests {
         assert!(store.get_account_session(&phone, &phone_account, &phone_token).is_none());
         assert_eq!(store.get(&other_token).unwrap().password, "theirs");
     }
+
+    #[test]
+    fn removing_by_sid_signs_out_only_that_b4b_session() {
+        let store = long_lived_store();
+        let laptop = store.create_browser();
+        let phone = store.create_browser();
+        let desktop = store.create_browser();
+        // The same mailbox open from two b4b sessions, and once directly.
+        let ep = || ServerEndpoint { host: "imap.example.com".into(), port: 993, tls: true };
+        let (laptop_token, laptop_account) = store.add_account_to_browser(&laptop, "u@example.com".into(), crate::test_support::FAKE_PASSWORD.into(), "hash".into(), ep(), ep());
+        let (phone_token, phone_account) = store.add_account_to_browser(&phone, "u@example.com".into(), crate::test_support::FAKE_PASSWORD.into(), "hash".into(), ep(), ep());
+        let (desktop_token, _) = store.add_account_to_browser(&desktop, "u@example.com".into(), crate::test_support::FAKE_PASSWORD.into(), "hash".into(), ep(), ep());
+        store.set_sid(&laptop_account, Some("sid-a".into()));
+        store.set_sid(&phone_account, Some("sid-b".into()));
+
+        let removed = store.remove_by_sid("sid-a");
+        assert_eq!(removed, vec![(laptop_token.clone(), "hash".into())]);
+        assert!(store.get(&laptop_token).is_none());
+        // The other b4b session and the direct sign-in survive.
+        assert!(store.get(&phone_token).is_some());
+        assert!(store.get(&desktop_token).is_some());
+        assert!(store.check_consistency().is_empty());
+
+        // An unknown b4b session signs out nobody; a direct one is never
+        // reachable this way.
+        assert!(store.remove_by_sid("sid-c").is_empty());
+        assert!(store.remove_by_sid("").is_empty());
+        assert!(store.get(&desktop_token).is_some());
+
+        // The other b4b session still goes when its own is revoked.
+        assert_eq!(store.remove_by_sid("sid-b").len(), 1);
+        assert!(store.get(&phone_token).is_none());
+        assert!(store.get(&desktop_token).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -1461,5 +1555,35 @@ mod persist_tests {
         restarted.delete_persisted(&file);
         assert!(restarted.persisted_last_active(&file).is_none());
         assert!(!restarted.restore(&browser, &account, &token));
+    }
+
+    #[test]
+    fn a_session_bound_to_a_b4b_session_is_never_kept_on_disk() {
+        fn count_files(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir).unwrap().count()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(Duration::from_secs(3600))
+            .with_persistence(SessionPersist::new(dir.path()).unwrap());
+        let browser = store.create_browser();
+        let (token, account) = store.add_account_to_browser(
+            &browser, "u@example.com".into(), "pw".into(), "hash".into(), endpoint("imap"), endpoint("smtp"),
+        );
+        assert_eq!(count_files(dir.path()), 1, "a direct sign-in is kept on disk");
+
+        // SSO binds the live session: what the sign-in wrote goes, and
+        // nothing is written for it again.
+        store.set_sid(&account, Some("b4b-session".into()));
+        assert_eq!(count_files(dir.path()), 0);
+        store.set_auth_method(&account, super::AuthMethod::PasswordTotp);
+        assert!(store.get(&token).is_some());
+        assert_eq!(store.sid_of(&token).as_deref(), Some("b4b-session"));
+        assert_eq!(count_files(dir.path()), 0);
+
+        // A restart cannot bring it back: nothing was kept.
+        let restarted = SessionStore::new(Duration::from_secs(3600))
+            .with_persistence(SessionPersist::new(dir.path()).unwrap());
+        assert!(!restarted.restore(&browser, &account, &token));
+        assert!(restarted.get(&token).is_none());
     }
 }
