@@ -554,3 +554,13 @@ domain needs `DEMO_COOKIE_SAMESITE=none`: the cookies are then sent on cross-sit
 top-level site (CHIPS), so browsers that block third-party cookies keep a separate demo session
 for the framing page. The demo account holds nothing secret, which is the only reason this is
 acceptable here.
+
+## Mail-event webhook
+
+Optional `MAIL_WEBHOOK_URL` and `MAIL_WEBHOOK_SECRET` make Rave POST a signed
+`message.received` event to an integration when a new message is stored in a
+user's mailbox (connected-account fetch, LMTP delivery or an IMAP client).
+Events carry `login`, `folder`, `uid`, `message_id`, sender, subject, size and
+attachment flag. Verify `X-Rave-Signature: sha256=<hex HMAC-SHA256 of the raw
+JSON body>` with the shared secret. The hook is not tied to any one consumer;
+it is also used by the Finizi Iris service.

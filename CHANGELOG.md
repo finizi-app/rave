@@ -2541,3 +2541,9 @@ The first release of Rave, the fork of [Rav](https://github.com/naust-mail/rav)
   Rave uses from the mail server; `BASE_PATH` works; `BACKGROUND_WATCH=false`.
 - Internal names (cookies, storage keys, the `rav-email-server` binary) are
   unchanged, so a Rav installation upgrades without signing anyone out.
+
+## [Unreleased]
+
+- Added the optional `MAIL_WEBHOOK_URL` / `MAIL_WEBHOOK_SECRET` mail-event
+  webhook: a signed `message.received` JSON event for every new message stored
+  in a mailbox, usable by integrations outside Rave.
