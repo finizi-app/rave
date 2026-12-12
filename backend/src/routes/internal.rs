@@ -52,6 +52,10 @@ pub fn router() -> Router {
             "/fetch-accounts",
             get(list_fetch_accounts).post(create_fetch_account),
         )
+        .route(
+            "/workspaces/{login}/chat",
+            get(chat_state).post(chat_connect),
+        )
 }
 
 fn authorize(headers: &HeaderMap) -> Result<(), Box<Response>> {
@@ -433,6 +437,113 @@ async fn config_user_hash(services: &AppServices, login: &str) -> Option<String>
         .ok()
         .flatten()
         .map(|user| user.user_hash)
+}
+
+// --- Chat provisioning -----------------------------------------------------
+//
+// Iris needs a workspace's Matrix user id to bridge a network into Rave chat.
+// The browser API can turn chat on too (`POST /api/chat/connect/internal`),
+// but only with a session cookie, and a service cannot use one once cookies
+// are `Secure`: the public origin is https while the service reaches Rave over
+// plain http, so a conforming client never sends the cookie back.
+
+/// `GET /internal/workspaces/{login}/chat`: whether chat is on for the
+/// workspace, and its Matrix user id.
+async fn chat_state(services: AppServices, headers: HeaderMap, Path(login): Path<String>) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    let login = login.trim().to_lowercase();
+    let Some(user_hash) = config_user_hash(&services, &login).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"code": "user_not_found"}))).into_response();
+    };
+    chat_state_impl(&user_hash).await
+}
+
+/// `POST /internal/workspaces/{login}/chat`: turn chat on for the workspace
+/// (idempotent) and return its Matrix user id.
+async fn chat_connect(services: AppServices, headers: HeaderMap, Path(login): Path<String>) -> Response {
+    if let Err(response) = authorize(&headers) {
+        return *response;
+    }
+    let login = login.trim().to_lowercase();
+    let Some(user_hash) = config_user_hash(&services, &login).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"code": "user_not_found"}))).into_response();
+    };
+    chat_connect_impl(&services.config, &user_hash, &login).await
+}
+
+#[cfg(feature = "matrix")]
+async fn chat_user_id(user_hash: &str) -> Option<String> {
+    crate::matrix::global()?
+        .get(user_hash)
+        .await
+        .and_then(|c| c.client.user_id().map(|id| id.to_string()))
+}
+
+#[cfg(feature = "matrix")]
+async fn chat_state_impl(user_hash: &str) -> Response {
+    let user_id = chat_user_id(user_hash).await;
+    (
+        StatusCode::OK,
+        Json(json!({"connected": user_id.is_some(), "user_id": user_id})),
+    )
+        .into_response()
+}
+
+#[cfg(not(feature = "matrix"))]
+async fn chat_state_impl(_user_hash: &str) -> Response {
+    chat_unavailable()
+}
+
+#[cfg(feature = "matrix")]
+async fn chat_connect_impl(config: &AppConfig, user_hash: &str, login: &str) -> Response {
+    let Some(manager) = crate::matrix::global() else {
+        return chat_unavailable();
+    };
+    if let Some(user_id) = chat_user_id(user_hash).await {
+        return (StatusCode::OK, Json(json!({"connected": true, "user_id": user_id}))).into_response();
+    }
+    // Provision the user database BEFORE the Matrix client starts: the
+    // client's background tasks open it through the pool, which does not run
+    // migrations for a brand-new file. Without this, a workspace that never
+    // signed in through a browser gets an empty db.sqlite and can never sign
+    // in afterwards (the two-step check reads it before provisioning runs).
+    if let Err(message) = crate::auth::user_data::provision_user_data(&config.data_dir, user_hash) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "chat_provision_failed", "message": message})),
+        )
+            .into_response();
+    }
+    match manager.connect_internal(user_hash, login).await {
+        Ok(user_id) => (StatusCode::OK, Json(json!({"connected": true, "user_id": user_id}))).into_response(),
+        Err(message) => {
+            // Another caller turned it on in between: read the id again.
+            if let Some(user_id) = chat_user_id(user_hash).await {
+                return (StatusCode::OK, Json(json!({"connected": true, "user_id": user_id}))).into_response();
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"code": "chat_connect_failed", "message": message})),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[cfg(not(feature = "matrix"))]
+async fn chat_connect_impl(_config: &AppConfig, _user_hash: &str, _login: &str) -> Response {
+    chat_unavailable()
+}
+
+
+fn chat_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"code": "chat_unavailable", "message": "this server has no chat server of its own"})),
+    )
+        .into_response()
 }
 
 fn mcp_scope(scopes: &str) -> Result<String, String> {
