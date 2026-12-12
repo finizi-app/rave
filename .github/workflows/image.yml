@@ -25,7 +25,7 @@ concurrency:
 env:
   GCP_PROJECT: finiziai-app
   GCP_REGION: us-central1
-  WIF_PROVIDER: projects/8122417667/locations/global/workloadIdentityPools/github/providers/github-actions
+  WIF_PROVIDER: projects/8122417667/locations/global/workloadIdentityPools/github/providers/github-iris
   DEPLOYER_SA: iris-deployer@finiziai-app.iam.gserviceaccount.com
 
 jobs:
