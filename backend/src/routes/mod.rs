@@ -33,6 +33,7 @@ pub mod calendar;
 pub mod calendar_caldav;
 pub mod calendar_graph;
 pub mod calendar_subscriptions;
+pub mod sso;
 #[cfg(feature = "stickers")]
 pub mod stickers;
 pub mod contact_groups;
@@ -1216,6 +1217,8 @@ pub fn create_router(svc: AppServices) -> Router {
         .nest("/api", api_router)
         // Machine-to-machine surface for Iris (service token + workspace login).
         .nest("/internal", internal::router())
+        // One-click sign-in from b4b (single-use Iris ticket).
+        .merge(sso::router())
         .route_service("/mail", ServeFile::new(&mail_page))
         .route_service("/mail/", ServeFile::new(&mail_page))
         // Android share sheet; normally answered by the service worker (sw.js).

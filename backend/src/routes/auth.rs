@@ -61,17 +61,17 @@ impl LoginRequest {
 /// Either sourced entirely from app config (locked mode) or merged from
 /// request overrides and app config defaults (custom mode).
 #[derive(Debug)]
-struct EffectiveServerConfig {
-    imap_host: String,
-    imap_port: u16,
-    imap_tls: bool,
-    smtp_host: String,
-    smtp_port: u16,
-    smtp_tls: bool,
+pub(crate) struct EffectiveServerConfig {
+    pub(crate) imap_host: String,
+    pub(crate) imap_port: u16,
+    pub(crate) imap_tls: bool,
+    pub(crate) smtp_host: String,
+    pub(crate) smtp_port: u16,
+    pub(crate) smtp_tls: bool,
 }
 
 impl EffectiveServerConfig {
-    fn build(request: &LoginRequest, config: &AppConfig) -> Result<Self, (StatusCode, String)> {
+    pub(crate) fn build(request: &LoginRequest, config: &AppConfig) -> Result<Self, (StatusCode, String)> {
         if !config.allow_custom_mail_servers {
             if request.has_server_config() {
                 return Err((
@@ -132,7 +132,7 @@ impl EffectiveServerConfig {
     }
 }
 
-fn browser_cookie(browser_id: &str, max_age_secs: u64, secure: bool) -> String {
+pub(crate) fn browser_cookie(browser_id: &str, max_age_secs: u64, secure: bool) -> String {
     let secure_flag = if secure { " Secure;" } else { "" };
     format!(
         "{}={};{} SameSite=Strict; Path=/; Max-Age={}",
@@ -140,7 +140,7 @@ fn browser_cookie(browser_id: &str, max_age_secs: u64, secure: bool) -> String {
     )
 }
 
-fn account_session_cookie(account_id: &str, token: &str, max_age_secs: u64, secure: bool) -> String {
+pub(crate) fn account_session_cookie(account_id: &str, token: &str, max_age_secs: u64, secure: bool) -> String {
     let secure_flag = if secure { " Secure;" } else { "" };
     format!(
         "rav_session_{}={};{} HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
@@ -164,7 +164,7 @@ fn clearing_account_cookie(account_id: &str, secure: bool) -> String {
     )
 }
 
-fn extract_browser_id(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn extract_browser_id(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get_all("cookie")
         .iter()
@@ -487,7 +487,19 @@ pub async fn login(
 
             match verify_result {
                 Ok(totp::CodeCheck::Accepted) => {
-                    return create_login_session(body, server, &services, &client, &resolved, AuthMethod::PasswordTotp, secure).await;
+                    let established = EstablishedLogin {
+                        email: body.email,
+                        password: body.password,
+                        browser_id: body.browser_id,
+                        remember: body.remember,
+                        server,
+                        method: AuthMethod::PasswordTotp,
+                        secure,
+                    };
+                    return create_login_session(
+                        established, &services, &client, &resolved,
+                    )
+                    .await;
                 }
                 Ok(totp::CodeCheck::Rejected) => {
                     log_failed_login(client_ip, &body.email, "invalid_totp");
@@ -545,7 +557,21 @@ pub async fn login(
                 }
             }
             return match crate::routes::mfa::settle_second_factor(&db_pool_manager, &user_hash, verified, &source).await {
-                Ok(true) => create_login_session(body, server, &services, &client, &resolved, AuthMethod::PasswordPasskey, secure).await,
+                Ok(true) => {
+                        let established = EstablishedLogin {
+                            email: body.email,
+                            password: body.password,
+                            browser_id: body.browser_id,
+                            remember: body.remember,
+                            server,
+                            method: AuthMethod::PasswordPasskey,
+                            secure,
+                        };
+                        create_login_session(
+                            established, &services, &client, &resolved,
+                        )
+                        .await
+                    }
                 Ok(false) => {
                     log_failed_login(client_ip, &body.email, "invalid_passkey");
                     unauthorized_response()
@@ -571,7 +597,21 @@ pub async fn login(
     .await;
 
     match result {
-        AuthResult::Success => create_login_session(body, server, &services, &client, &resolved, AuthMethod::Password, secure).await,
+        AuthResult::Success => {
+                    let established = EstablishedLogin {
+                        email: body.email,
+                        password: body.password,
+                        browser_id: body.browser_id,
+                        remember: body.remember,
+                        server,
+                        method: AuthMethod::Password,
+                        secure,
+                    };
+                    create_login_session(
+                        established, &services, &client, &resolved,
+                    )
+                    .await
+                }
         AuthResult::InvalidCredentials => {
             log_failed_login(client_ip, &body.email, "invalid_credentials");
             unauthorized_response()
@@ -656,27 +696,45 @@ fn server_config_error(status: StatusCode, msg: String) -> Response {
 /// Creates a session and returns the login response with cookies.
 /// Called after all auth factors have been verified. Provisions the user data
 /// directory here (not before auth) to avoid pre-auth disk writes.
-async fn create_login_session(
-    body: LoginRequest,
-    server: EffectiveServerConfig,
+/// Inputs for [`create_login_session`] after all auth factors passed.
+pub(crate) struct EstablishedLogin {
+    pub email: String,
+    pub password: String,
+    pub browser_id: Option<String>,
+    pub remember: bool,
+    pub server: EffectiveServerConfig,
+    pub method: AuthMethod,
+    pub secure: bool,
+}
+
+pub(crate) async fn create_login_session(
+    login: EstablishedLogin,
     services: &AppServices,
     client: &super::sessions::ClientInfo,
     resolved: &Resolution,
-    method: AuthMethod,
-    secure: bool,
 ) -> Response {
+    let EstablishedLogin {
+        email,
+        password,
+        browser_id,
+        remember,
+        server,
+        method,
+        secure,
+    } = login;
+
     let AppServices { store, config, db_pool_manager, server_db, .. } = services;
     // Disabled by an administrator (the server database decides, also when
     // the mail server would let them in). Checked only after the password,
     // so this answer does not tell a guesser that the login exists.
-    if db_pool_manager.flags().is_disabled(&body.email) {
-        tracing::warn!(email = %body.email, "Login refused: account disabled");
+    if db_pool_manager.flags().is_disabled(&email) {
+        tracing::warn!(email = %email, "Login refused: account disabled");
         return json_error(StatusCode::FORBIDDEN, crate::error::codes::ACCOUNT_DISABLED, "This account is disabled");
     }
     // The person's data directory (`users::login_case`), with LOGIN_CASE=lower
     // one found under another spelling moved into place first.
     let ctx = crate::users::shutdown::UserServices::from_app(services);
-    let user_hash = match login_case::settle(&ctx, config, &body.email, resolved).await {
+    let user_hash = match login_case::settle(&ctx, config, &email, resolved).await {
         Ok(h) => h,
         Err(e) => {
             tracing::error!(error = %e, "Could not move the user's data directory to the lower-case login");
@@ -704,15 +762,15 @@ async fn create_login_session(
         return internal_error_response();
     }
 
-    if let Some(ref browser_id) = body.browser_id {
+    if let Some(ref browser_id) = browser_id {
         let existing_accounts = store.get_browser_accounts(browser_id);
         let duplicate = existing_accounts
             .iter()
-            .find(|a| (a.email == body.email || a.user_hash == user_hash) && a.imap_host == server.imap_host);
+            .find(|a| (a.email == email || a.user_hash == user_hash) && a.imap_host == server.imap_host);
 
         if let Some(dup) = duplicate {
             tracing::debug!(
-                email = %body.email,
+                email = %email,
                 imap_host = %server.imap_host,
                 existing_account_id = %dup.account_id,
                 "login: duplicate account detected"
@@ -734,7 +792,7 @@ async fn create_login_session(
     }
 
     let _ = db::pool::with_user_db(db_pool_manager, &user_hash, {
-        let email = body.email.clone();
+        let email = email.clone();
         // DEMO_MODE: the demo identity's name (visitors cannot change it).
         let display_name = if config.demo.mode { config.demo.name.clone().unwrap_or_default() } else { String::new() };
         // DEMO_MODE: the example connected accounts (DEMO_ACCOUNTS, set while seeding).
@@ -768,18 +826,16 @@ async fn create_login_session(
     .await;
 
     const REMEMBER_ME_HOURS: u64 = 30 * 24;
-    let session_hours = if body.remember {
+    let session_hours = if remember {
         REMEMBER_ME_HOURS
     } else {
         config.session_timeout_hours
     };
 
-    let provided_browser_id = body.browser_id.clone();
-    let browser_id = body
-        .browser_id
-        .unwrap_or_else(|| store.create_browser());
+    let provided_browser_id = browser_id.clone();
+    let browser_id = browser_id.unwrap_or_else(|| store.create_browser());
     tracing::debug!(
-        email = %body.email,
+        email = %email,
         provided_browser_id = ?provided_browser_id,
         effective_browser_id = %browser_id,
         "login: creating session"
@@ -788,21 +844,21 @@ async fn create_login_session(
     // Sync now: mail that came while signed out is in the list the client
     // asks for next (or reaches it as an event), not only at the next 30 s
     // round. Not before a forced password change (nothing syncs until then).
-    if !db_pool_manager.flags().must_change(&body.email) {
+    if !db_pool_manager.flags().must_change(&email) {
         let creds = crate::imap::client::ImapCredentials {
             host: server.imap_host.clone(),
             port: server.imap_port,
             tls: server.imap_tls,
-            email: body.email.clone(),
-            password: body.password.clone(),
+            email: email.clone(),
+            password: password.clone(),
         };
         services.sync_worker_manager.ensure_worker(user_hash.clone(), creds).notify_one();
     }
 
-    let (token, account_id) = store.add_account_to_browser(&browser_id, body.email.clone(), body.password, user_hash.clone(), ServerEndpoint { host: server.imap_host.clone(), port: server.imap_port, tls: server.imap_tls }, ServerEndpoint { host: server.smtp_host.clone(), port: server.smtp_port, tls: server.smtp_tls });
+    let (token, account_id) = store.add_account_to_browser(&browser_id, email.clone(), password, user_hash.clone(), ServerEndpoint { host: server.imap_host.clone(), port: server.imap_port, tls: server.imap_tls }, ServerEndpoint { host: server.smtp_host.clone(), port: server.smtp_port, tls: server.smtp_tls });
     store.set_auth_method(&account_id, method);
     super::sessions::record_sign_in(store, db_pool_manager, &user_hash, &token, client).await;
-    login_case::record(server_db, config, &body.email, &resolved.scope, &user_hash).await;
+    login_case::record(server_db, config, &email, &resolved.scope, &user_hash).await;
 
     let max_age = session_hours * 3600;
     let browser_cookie_header = browser_cookie(&browser_id, max_age, secure);
@@ -814,11 +870,11 @@ async fn create_login_session(
         serde_json::json!({
             "account": {
                 "id": account_id,
-                "email": body.email,
+                "email": email,
                 "imapHost": server.imap_host,
                 "smtpHost": server.smtp_host,
-                "isAdmin": is_admin(config, &body.email, &server.imap_host, server.imap_port, server.imap_tls),
-                "mustChangePassword": db_pool_manager.flags().must_change(&body.email),
+                "isAdmin": is_admin(config, &email, &server.imap_host, server.imap_port, server.imap_tls),
+                "mustChangePassword": db_pool_manager.flags().must_change(&email),
             }
         })
         .to_string(),
