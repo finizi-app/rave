@@ -495,6 +495,7 @@ pub async fn login(
                         server,
                         method: AuthMethod::PasswordTotp,
                         secure,
+                        sid: None,
                     };
                     return create_login_session(
                         established, &services, &client, &resolved,
@@ -566,6 +567,7 @@ pub async fn login(
                             server,
                             method: AuthMethod::PasswordPasskey,
                             secure,
+                            sid: None,
                         };
                         create_login_session(
                             established, &services, &client, &resolved,
@@ -606,6 +608,7 @@ pub async fn login(
                         server,
                         method: AuthMethod::Password,
                         secure,
+                        sid: None,
                     };
                     create_login_session(
                         established, &services, &client, &resolved,
@@ -705,6 +708,10 @@ pub(crate) struct EstablishedLogin {
     pub server: EffectiveServerConfig,
     pub method: AuthMethod,
     pub secure: bool,
+    /// The b4b-api session this sign-in came from (SSO, routes/sso.rs); a
+    /// direct password sign-in passes `None`. See
+    /// [`SessionStore::set_sid`].
+    pub sid: Option<String>,
 }
 
 pub(crate) async fn create_login_session(
@@ -721,6 +728,7 @@ pub(crate) async fn create_login_session(
         server,
         method,
         secure,
+        sid,
     } = login;
 
     let AppServices { store, config, db_pool_manager, server_db, .. } = services;
@@ -852,6 +860,11 @@ pub(crate) async fn create_login_session(
 
     let (token, account_id) = store.add_account_to_browser(&browser_id, email.clone(), password, user_hash.clone(), ServerEndpoint { host: server.imap_host.clone(), port: server.imap_port, tls: server.imap_tls }, ServerEndpoint { host: server.smtp_host.clone(), port: server.smtp_port, tls: server.smtp_tls });
     store.set_auth_method(&account_id, method);
+    // SSO (routes/sso.rs) passes the b4b-api session its ticket came from;
+    // a direct sign-in passes none. Binding after the sign-in also drops what
+    // the sign-in wrote of the session: one bound to a b4b session never
+    // sits on disk.
+    store.set_sid(&account_id, sid);
     super::sessions::record_sign_in(store, db_pool_manager, &user_hash, &token, client).await;
     login_case::record(server_db, config, &email, &resolved.scope, &user_hash).await;
 
@@ -1155,7 +1168,7 @@ fn native_device(headers: &axum::http::HeaderMap) -> Option<String> {
 
 /// Stop push to this browser (or app device) for a mailbox that signed out
 /// here, and to every device once no session of the mailbox is left.
-async fn drop_push(store: &SessionStore, user_hash: &str, headers: &axum::http::HeaderMap) {
+pub(crate) async fn drop_push(store: &SessionStore, user_hash: &str, headers: &axum::http::HeaderMap) {
     let Some(push) = crate::web_push::global() else { return };
     if !store.has_user_sessions(user_hash) {
         push.unsubscribe_all(user_hash).await;
@@ -1169,22 +1182,65 @@ async fn drop_push(store: &SessionStore, user_hash: &str, headers: &axum::http::
     }
 }
 
+/// Tell Iris which b4b-api sessions just signed out here
+/// (`POST {IRIS_BASE_URL}/internal/sso/logout`), so it revokes them — and
+/// with them whatever else depends on those sessions. Sent in the background
+/// with a short timeout: a call that fails or is not configured costs that
+/// revocation, never this sign-out. Set IRIS_BASE_URL wherever
+/// IRIS_TICKET_URL is set.
+fn notify_iris_of_sign_out(http_client: Arc<reqwest::Client>, session_ids: Vec<String>) {
+    if session_ids.is_empty() {
+        return;
+    }
+    fn get(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    }
+    let (Some(base), Some(token)) = (get("IRIS_BASE_URL"), get("IRIS_INTERNAL_TOKEN")) else {
+        tracing::warn!("SSO sessions signed out, but IRIS_BASE_URL is not set: their b4b sessions are not revoked");
+        return;
+    };
+    let url = format!("{}/internal/sso/logout", base.trim_end_matches('/'));
+    tokio::spawn(async move {
+        let sent = http_client
+            .post(&url)
+            .header("x-internal-token", token)
+            .timeout(std::time::Duration::from_secs(2))
+            .json(&serde_json::json!({ "session_ids": session_ids }))
+            .send()
+            .await;
+        match sent {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => {
+                tracing::warn!(status = %response.status(), "Iris refused the sign-out notification");
+            }
+            Err(error) => tracing::warn!(error = %error, "Could not tell Iris about the sign-out"),
+        }
+    });
+}
+
 /// `POST /api/auth/logout`
 ///
 /// Removes the current session from the store and clears the session cookie.
 /// Requires authentication.
 pub async fn logout(
     Extension(store): Extension<Arc<SessionStore>>,
+    Extension(http_client): Extension<Arc<reqwest::Client>>,
     super::SecureCookies(secure): super::SecureCookies,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let browser_id = extract_browser_id(&headers);
 
     let mut cookies_to_clear: Vec<String> = Vec::new();
+    // The b4b-api sessions this browser's webmail sessions were opened from,
+    // read before the local cleanup forgets them.
+    let mut sids: Vec<String> = Vec::new();
 
     if let Some(ref browser_id) = browser_id {
         let accounts = store.get_browser_accounts(browser_id);
         for account in &accounts {
+            if let Some(sid) = &account.sid {
+                sids.push(sid.clone());
+            }
             cookies_to_clear.push(clearing_account_cookie(&account.account_id, secure));
         }
         store.remove_browser(browser_id);
@@ -1203,6 +1259,8 @@ pub async fn logout(
             }
         }
     }
+
+    notify_iris_of_sign_out(http_client, sids);
 
     cookies_to_clear.push(clearing_browser_cookie(secure));
 

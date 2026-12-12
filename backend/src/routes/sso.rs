@@ -59,6 +59,12 @@ struct RedeemResponse {
     entity_id: String,
     login: String,
     password: String,
+    /// The b4b-api session this ticket was minted for: the Rave session is
+    /// bound to it, so signing out (or revoking) that b4b session ends this
+    /// webmail session too. Absent only while Iris has not been upgraded
+    /// yet: the session then stays unbound, as before.
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 struct SsoConfig {
@@ -269,6 +275,21 @@ async fn redeem_and_establish(
         if let Some(account) = existing
             && let Some(token) = services.store.token_for_account(&account.account_id)
         {
+            // Bind the live session to the newest b4b session: the older one
+            // loses this webmail session (its browser enters again through a
+            // fresh ticket, without a password).
+            if let Some(sid) = redeemed.session_id.clone() {
+                services.store.set_sid(&account.account_id, Some(sid.clone()));
+                let (row_id, user_hash) = (SessionStore::public_id(&token), account.user_hash.clone());
+                let recorded = crate::db::pool::with_user_db(&services.db_pool_manager, &user_hash, move |c| {
+                    crate::db::sessions::set_sid(c, &row_id, Some(&sid))
+                })
+                .await;
+                if let Err(error) = recorded {
+                    tracing::warn!(error = %error, "SSO: could not rebind the recorded session");
+                }
+                tracing::info!(login = %redeemed.login, "SSO: live session bound to a new b4b session");
+            }
             tracing::info!(login = %redeemed.login, "SSO: reusing live session");
             return redirect_home(&browser, &account.account_id, &token, secure, true);
         }
@@ -282,6 +303,7 @@ async fn redeem_and_establish(
         server,
         method: AuthMethod::Password,
         secure,
+        sid: redeemed.session_id.clone(),
     };
     let mut response =
         crate::routes::auth::create_login_session(established, &services, client, &resolved).await;

@@ -6,6 +6,17 @@ version may change configuration or behaviour. Details of each change are in
 
 ## [Unreleased]
 
+### Changed
+
+- **A mailbox opened through b4b now belongs to that b4b session**: signing
+  out of the webmail also ends the b4b session (and with it the other apps of
+  that session), and a b4b session that ends elsewhere signs its webmail
+  session out here. Such a session is no longer kept across a restart, and
+  sessions kept on disk before this change are signed out once on upgrade: a
+  password sign-in signs in again, the b4b entry needs no password. Set
+  `IRIS_BASE_URL` wherever `IRIS_TICKET_URL` is set. Direct password
+  sign-ins behave as before.
+
 ## [0.11.0] – 2026-12-09
 
 ### Upgrading

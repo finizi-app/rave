@@ -7415,6 +7415,9 @@
                         let payload: serde_json::Value =
                             serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
                         assert_eq!(payload["audience"], "rave");
+                        // The b4b-api session the ticket was minted for, one
+                        // per ticket, as Iris answers (contract S3).
+                        let ticket = payload["ticket"].as_str().unwrap_or("ticket-x").to_string();
                         (
                             StatusCode::OK,
                             [("content-type", "application/json")],
@@ -7423,6 +7426,7 @@
                                 "entity_id": "acme",
                                 "login": login,
                                 "password": crate::test_support::FAKE_PASSWORD,
+                                "session_id": format!("sid-{ticket}"),
                                 "redeemed_at": "2026-12-10T00:00:00Z",
                             })
                             .to_string(),
@@ -7446,6 +7450,7 @@
             unsafe {
                 std::env::set_var("IRIS_TICKET_URL", ticket_url);
                 std::env::set_var("IRIS_INTERNAL_TOKEN", "iris-internal");
+                std::env::set_var("RAVE_INTERNAL_TOKEN", "rave-internal");
                 std::env::set_var("B4B_URL", "http://b4b.example/");
             }
         }
@@ -7570,6 +7575,215 @@
             assert_eq!(status, StatusCode::BAD_GATEWAY);
             assert!(session_cookies(&headers).is_none());
             assert!(start.elapsed() < Duration::from_secs(20));
+        }
+        /// POST /sso with the confirmation form, as a browser that already
+        /// holds `cookies` would.
+        async fn sso_confirm(
+            env: &Env,
+            ticket: &str,
+            cookies: &str,
+        ) -> (StatusCode, HashMap<String, Vec<String>>, String) {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/sso")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", cookies)
+                .body(Body::from(format!("ticket={ticket}&confirm=1")))
+                .unwrap();
+            let response = env.app.clone().oneshot(req).await.unwrap();
+            let status = response.status();
+            let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+            for (name, value) in response.headers() {
+                headers.entry(name.to_string()).or_default().push(value.to_str().unwrap_or("").to_string());
+            }
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        /// POST /internal/sessions/revoke with this service token (or none).
+        async fn internal_revoke(env: &Env, token: Option<&str>, sid: &str) -> (StatusCode, serde_json::Value) {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/internal/sessions/revoke")
+                .header("content-type", "application/json");
+            if let Some(token) = token {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            let response = env
+                .app
+                .clone()
+                .oneshot(req.body(Body::from(serde_json::json!({ "session_id": sid }).to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        }
+
+        /// Sign `email` into an existing browser, on the fake IMAP server.
+        fn add_mailbox(env: &Env, browser: &str, email: &str) -> (String, String) {
+            let endpoint = |host: &str, port| ServerEndpoint { host: host.to_string(), port, tls: false };
+            env.store.add_account_to_browser(
+                browser,
+                email.to_string(),
+                crate::test_support::FAKE_PASSWORD.to_string(),
+                crate::auth::user_data::hash_email(email),
+                endpoint("imap.example.com", env.imap_port),
+                endpoint("smtp.example.com", 587),
+            )
+        }
+
+        #[tokio::test]
+        async fn revoking_a_b4b_session_ends_only_its_webmail_session() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+            let (url, _iris) = mock_iris("ok").await;
+            set_sso_env(&url);
+
+            // One mailbox through SSO, one signed in directly.
+            let (status, headers, body) = sso_get(&env, "ticket-1", None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (browser, account, token) = session_cookies(&headers).expect("sso sets cookies");
+            assert_eq!(env.store.sid_of(&token).as_deref(), Some("sid-ticket-1"));
+            let direct = env.sign_in("bob@example.com", crate::test_support::FAKE_PASSWORD);
+
+            // The internal route is guarded by the service token.
+            let (status, body) = internal_revoke(&env, None, "sid-ticket-1").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(body["code"], serde_json::json!("unauthorized"));
+            let (status, body) = internal_revoke(&env, Some("wrong"), "sid-ticket-1").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+            let (status, body) = internal_revoke(&env, Some("rave-internal"), "sid-ticket-1").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["revoked"], 1);
+
+            // The SSO session is gone, the direct one stays, and a repeated
+            // or unknown b4b session signs out nobody.
+            let auth = (browser.clone(), account.clone(), token.clone());
+            let (status, _) = env.call("GET", "/api/auth/session", &auth, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(env.store.get(&token).is_none());
+            let (status, listed) = env.call("GET", "/api/auth/session", &direct, None).await;
+            assert_eq!(status, StatusCode::OK, "{listed:?}");
+            let (status, body) = internal_revoke(&env, Some("rave-internal"), "sid-ticket-1").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["revoked"], 0);
+            let (status, body) = internal_revoke(&env, Some("rave-internal"), "sid-nobody").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["revoked"], 0);
+            let (status, _) = env.call("GET", "/api/auth/session", &direct, None).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        #[tokio::test]
+        async fn sso_reentry_rebinds_the_live_session_to_the_newest_b4b_session() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+            let (url, _iris) = mock_iris("ok").await;
+            set_sso_env(&url);
+
+            let (status, headers, body) = sso_get(&env, "ticket-1", None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (browser, account, token) = session_cookies(&headers).expect("sso sets cookies");
+            let cookies = format!("rav_browser={browser}; rav_session_{account}={token}");
+
+            // The same mailbox from a second b4b session: the live session is
+            // rebound to it, not duplicated.
+            let (status, _, body) = sso_confirm(&env, "ticket-2", &cookies).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("location.replace('/')"), "{body}");
+            assert_eq!(env.store.sid_of(&token).as_deref(), Some("sid-ticket-2"));
+            // The recorded row follows the rebind.
+            let user_hash = crate::auth::user_data::hash_email("sso-user@example.com");
+            let row_id = crate::auth::session::SessionStore::public_id(&token);
+            let row = crate::db::pool::with_user_db(&env.pool, &user_hash, move |c| crate::db::sessions::get(c, &row_id))
+                .await
+                .unwrap()
+                .expect("the sign-in was recorded");
+            assert_eq!(row.sid.as_deref(), Some("sid-ticket-2"));
+
+            // The older b4b session no longer reaches this webmail session;
+            // the newer one does.
+            let (status, body) = internal_revoke(&env, Some("rave-internal"), "sid-ticket-1").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["revoked"], 0);
+            let auth = (browser.clone(), account.clone(), token.clone());
+            let (status, _) = env.call("GET", "/api/auth/session", &auth, None).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, body) = internal_revoke(&env, Some("rave-internal"), "sid-ticket-2").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["revoked"], 1);
+            let (status, _) = env.call("GET", "/api/auth/session", &auth, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn logout_tells_iris_about_every_b4b_session_of_the_browser() {
+            let _guard = env_lock().lock().await;
+            let env = Env::build(false).await;
+
+            // A mock Iris logout endpoint that records what it is told.
+            let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = seen.clone();
+            let app = axum::Router::new().route(
+                "/internal/sso/logout",
+                axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                    let captured = captured.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("x-internal-token").and_then(|v| v.to_str().ok()),
+                            Some("iris-internal")
+                        );
+                        captured.lock().unwrap().push(body);
+                        (StatusCode::OK, [("content-type", "application/json")], "{\"revoked\":2}".to_string())
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let iris = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            // SAFETY: SSO tests hold `env_lock` across env mutation + requests.
+            unsafe {
+                std::env::set_var("IRIS_BASE_URL", url.clone());
+                std::env::set_var("IRIS_INTERNAL_TOKEN", "iris-internal");
+            }
+
+            // One browser holding two mailboxes, opened from two b4b sessions.
+            let browser = env.store.create_browser();
+            let (token_a, account_a) = add_mailbox(&env, &browser, "alice@example.com");
+            let (_, account_b) = add_mailbox(&env, &browser, "bob@example.com");
+            env.store.set_sid(&account_a, Some("sid-a".into()));
+            env.store.set_sid(&account_b, Some("sid-b".into()));
+
+            let auth = (browser.clone(), account_a.clone(), token_a.clone());
+            let (status, body) = env.call("POST", "/api/auth/logout", &auth, None).await;
+            assert_eq!((status, &body["status"]), (StatusCode::OK, &serde_json::json!("logged_out")));
+
+            // Iris hears about both b4b sessions, without the browser naming
+            // the second mailbox.
+            for _ in 0..200 {
+                if !seen.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let told = seen.lock().unwrap().join(", ");
+            assert!(told.contains("sid-a") && told.contains("sid-b"), "{told}");
+
+            // A logout with Iris down still answers, quickly.
+            // SAFETY: still holding `env_lock`.
+            unsafe { std::env::set_var("IRIS_BASE_URL", "http://127.0.0.1:1"); }
+            let browser2 = env.store.create_browser();
+            let (token_c, account_c) = add_mailbox(&env, &browser2, "carol@example.com");
+            env.store.set_sid(&account_c, Some("sid-c".into()));
+            let auth = (browser2.clone(), account_c.clone(), token_c.clone());
+            let start = std::time::Instant::now();
+            let (status, body) = env.call("POST", "/api/auth/logout", &auth, None).await;
+            assert_eq!((status, &body["status"]), (StatusCode::OK, &serde_json::json!("logged_out")));
+            assert!(start.elapsed() < Duration::from_secs(5));
+            iris.abort();
         }
     }
 

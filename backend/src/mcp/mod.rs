@@ -489,6 +489,8 @@ fn session_for(token: &VerifiedToken, creds: Option<&ImapCredentials>, config: &
         folder_key,
         // An app token is not a sign-in: never counts as two-step verified.
         auth_method: crate::auth::session::AuthMethod::Password,
+        // An app token session belongs to no b4b session.
+        sid: None,
     }
 }
 
