@@ -95,6 +95,7 @@ impl FetchService {
         let users: Vec<String> = self.workers.users.lock().unwrap().iter().cloned().collect();
         for user in users {
             self.supervise_user(&user).await;
+            self.report_spam_changes(&user).await;
         }
     }
 
@@ -189,6 +190,11 @@ impl FetchService {
             }
             if account.backfill_days.is_some() {
                 self.spawn_backfill(user_hash, account.id);
+            }
+            if let Some(days) = account.cleanup_days
+                && cleanup_due(super::now(), account.last_cleanup_at, account.last_cleanup_moved, account.updated_at)
+            {
+                self.spawn_cleanup(user_hash, account.id, days);
             }
         }
     }
