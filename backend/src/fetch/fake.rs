@@ -251,6 +251,10 @@ impl RemoteSession for FakeSession {
         Ok(s.folders.iter().map(|(n, f)| RemoteFolder { name: n.clone(), attributes: f.attributes.clone() }).collect())
     }
 
+    async fn examine(&mut self, folder: &str) -> Result<Selected, FetchError> {
+        self.select(folder).await
+    }
+
     async fn select(&mut self, folder: &str) -> Result<Selected, FetchError> {
         self.alive()?;
         let renumber = {

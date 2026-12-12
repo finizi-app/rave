@@ -143,7 +143,7 @@ pub async fn fetch_folder(
     let dbm = &svc.db;
     let id = account.id;
     let selected = session
-        .select(remote_name)
+        .examine(remote_name)
         .await
         .map_err(|e| if e.code == codes::PROTOCOL { FetchError::new(codes::FOLDER_MISSING, "A folder is missing at the source").with_detail(remote_name) } else { e })?;
     let state = {
