@@ -50,10 +50,31 @@ jobs:
 
       - name: Build and push
         run: |
-          gcloud builds submit \
+          # Start the build without streaming logs: the deployer SA may submit
+          # and read builds but not the project's default log bucket. Poll the
+          # build resource instead; print the log URL when it fails.
+          BUILD_ID=$(gcloud builds submit \
+            --async \
+            --format='value(id)' \
             --project="$GCP_PROJECT" \
             --region="$GCP_REGION" \
             --config=cloudbuild.yaml \
             --gcs-source-staging-dir=gs://finiziai-app-iris-ci/source \
             --substitutions=_TAG_SHA=${GITHUB_SHA::8} \
-            .
+            .)
+          echo "Cloud Build: $BUILD_ID"
+          for i in $(seq 1 240); do
+            STATUS=$(gcloud builds describe "$BUILD_ID" \
+              --project="$GCP_PROJECT" --region="$GCP_REGION" \
+              --format='value(status)')
+            case "$STATUS" in
+              SUCCESS) echo "build $STATUS"; exit 0 ;;
+              FAILURE|CANCELLED|TIMEOUT|EXPIRED)
+                echo "build $STATUS"
+                gcloud builds describe "$BUILD_ID" --project="$GCP_PROJECT" --region="$GCP_REGION" --format='value(logUrl)'
+                exit 1 ;;
+            esac
+            sleep 20
+          done
+          echo "build did not finish in 80 minutes" >&2
+          exit 1
