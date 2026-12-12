@@ -39,6 +39,7 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
+          project_id: ${{ env.GCP_PROJECT }}
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.DEPLOYER_SA }}
 
@@ -53,5 +54,6 @@ jobs:
             --project="$GCP_PROJECT" \
             --region="$GCP_REGION" \
             --config=cloudbuild.yaml \
+            --gcs-source-staging-dir=gs://finiziai-app-iris-ci/source \
             --substitutions=_TAG_SHA=${GITHUB_SHA::8} \
             .
