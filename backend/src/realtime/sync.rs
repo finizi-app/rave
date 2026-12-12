@@ -1224,6 +1224,19 @@ async fn backfill_missing(ctx: SyncCtx<'_>, folder_name: &str) -> Result<bool, S
             }
             index_headers(search_engine, user_hash, folder_name, &headers).await;
             stored += headers.len();
+            // Mail that arrives while a session is idling lands here, not in
+            // fetch_and_store_new: without this the webhook never hears of it.
+            // Every UID in `missing` is absent from the cache, so none of these
+            // headers was announced by the new-message path already.
+            if let Some(webhook) = crate::mail_webhook::global() {
+                for header in &headers {
+                    webhook.notify(crate::mail_webhook::MailEvent::for_header(
+                        &creds.email,
+                        folder_name,
+                        header,
+                    ));
+                }
+            }
         }
 
         if gave_up {
