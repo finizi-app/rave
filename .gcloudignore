@@ -1,0 +1,9 @@
+# Upload exclusions for `gcloud builds submit` (upload != docker build context).
+# backend/target is ~18 GB and is rebuilt inside the container; the Docker
+# build itself uses .dockerignore for its own context.
+backend/target/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+.git/
+*.log

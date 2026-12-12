@@ -1,0 +1,28 @@
+# Cloud Build: Rave fork -> Artifact Registry (manual submit, pilot).
+#
+#   cd <rave-checkout>   # branch finizi/deploy, pinned commit
+#   gcloud builds submit --project=finiziai-app --region=us-central1 \
+#     --config=cloudbuild.yaml --substitutions=_TAG_SHA=$(git rev-parse --short HEAD) .
+#
+# Tags the image with the git SHA and moves :latest. Never deploy :latest —
+# pin the SHA in the Iris deploy/prod/docker-compose.yml.
+#
+# The Dockerfile already layers dependency manifests (Cargo.toml/lock, vendor/,
+# bun.lock) before source, so --cache-from reuses the dependency layers and
+# only changed crates / frontend code rebuild.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: build
+    args:
+      - build
+      - '--cache-from=us-central1-docker.pkg.dev/finiziai-app/iris/rave:latest'
+      - '--tag=us-central1-docker.pkg.dev/finiziai-app/iris/rave:${_TAG_SHA}'
+      - '--tag=us-central1-docker.pkg.dev/finiziai-app/iris/rave:latest'
+      - .
+  - name: gcr.io/cloud-builders/docker
+    id: push
+    args:
+      - push
+      - '--all-tags'
+      - us-central1-docker.pkg.dev/finiziai-app/iris/rave
+timeout: 3600s
