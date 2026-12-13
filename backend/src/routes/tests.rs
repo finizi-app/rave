@@ -7851,6 +7851,7 @@
                 .method("POST")
                 .uri("/sso")
                 .header("content-type", "application/x-www-form-urlencoded")
+                .header("sec-fetch-site", "same-origin")
                 .header("cookie", cookies)
                 .body(Body::from(format!("ticket={ticket}&confirm=1")))
                 .unwrap();
