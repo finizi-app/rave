@@ -82,6 +82,9 @@ pub(crate) async fn record_sign_in(
     let t = now();
     let row = SessionRow {
         id: SessionStore::public_id(token),
+        // The b4b-api session an SSO sign-in came from (routes/sso.rs), so
+        // its revocation can find this row; `None` for a direct sign-in.
+        sid: store.sid_of(token),
         file: store.persisted_file(token),
         user_agent: client.user_agent.clone(),
         ip: client.ip.clone(),
@@ -111,9 +114,10 @@ pub(crate) async fn record_seen(
     let Some(token) = current_token(session, headers) else { return };
     let id = SessionStore::public_id(&token);
     let file = store.persisted_file(&token);
+    let sid = store.sid_of(&token);
     let (ua, ip, t) = (client.user_agent.clone(), client.ip.clone(), now());
     let saved = db::pool::with_user_db(db_pool_manager, &session.user_hash, move |c| {
-        db::sessions::seen(c, &id, file.as_deref(), &ua, &ip, t)
+        db::sessions::seen(c, &id, sid.as_deref(), file.as_deref(), &ua, &ip, t)
     })
     .await;
     if let Err(e) = saved {

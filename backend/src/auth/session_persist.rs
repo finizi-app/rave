@@ -37,7 +37,20 @@ pub struct PersistedSession {
     /// as the password alone.
     #[serde(default)]
     pub auth_method: crate::auth::session::AuthMethod,
+    /// The b4b-api session this was bound to. `None` in every file: a
+    /// session bound to one (SSO) is never saved (see
+    /// [`SessionStore::persist_save`]). The field keeps what a saved session
+    /// is explicit, and a restore carries it into the session again.
+    #[serde(default)]
+    pub sid: Option<String>,
 }
+
+/// Files start with this marker since sessions can be bound to a b4b-api
+/// session. A file without it was written earlier, by code that could not
+/// tell an SSO session from a password one: on upgrade every one of them is
+/// deleted (an SSO session must not come back after a restart, and its b4b
+/// session could not revoke it anymore).
+const MAGIC: [u8; 8] = *b"ravsess2";
 
 #[derive(Debug, Clone)]
 pub struct SessionPersist {
@@ -101,7 +114,8 @@ impl SessionPersist {
         let mut nonce = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce);
         let Ok(sealed) = Self::cipher(token).encrypt(Nonce::from_slice(&nonce), plain.as_slice()) else { return };
-        let mut out = nonce.to_vec();
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&nonce);
         out.extend_from_slice(&sealed);
 
         let path = self.path(token);
@@ -121,6 +135,12 @@ impl SessionPersist {
             return None;
         }
         let data = std::fs::read(&path).ok()?;
+        if !data.starts_with(&MAGIC) {
+            // Written before the format marker: not restorable (see `MAGIC`).
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let data = &data[MAGIC.len()..];
         if data.len() < 12 {
             return None;
         }
@@ -140,7 +160,8 @@ impl SessionPersist {
         let _ = std::fs::remove_file(self.path(token));
     }
 
-    /// Remove files of sessions idle longer than `timeout` (never restored).
+    /// Remove files of sessions idle longer than `timeout` (never restored),
+    /// and every file from before the format marker (see [`MAGIC`]).
     pub fn prune(&self, timeout: Duration) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else { return };
         for e in entries.flatten() {
@@ -150,7 +171,7 @@ impl SessionPersist {
                 .ok()
                 .and_then(|m| m.elapsed().ok())
                 .is_some_and(|idle| idle > timeout);
-            if old {
+            if old || !starts_with_marker(&e.path()) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -167,6 +188,15 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     opts.open(path)?.write_all(data)
+}
+
+/// Whether the session file at `path` is in the current format (it starts
+/// with [`MAGIC`]). Files without it predate the marker and are removed.
+fn starts_with_marker(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head).is_ok_and(|_| head == MAGIC)
 }
 
 #[cfg(test)]
@@ -187,6 +217,7 @@ mod tests {
             smtp_port: 587,
             smtp_tls: true,
             auth_method: Default::default(),
+            sid: None,
         }
     }
 
@@ -235,5 +266,26 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(p.load("t", Duration::from_millis(1)).is_none());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn files_from_before_the_marker_are_deleted_on_load_and_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = SessionPersist::new(dir.path()).unwrap();
+        // A file as the code before the marker wrote them: nonce and
+        // ciphertext, no marker in front.
+        let legacy_load = dir.path().join(SessionPersist::file_name("gone"));
+        std::fs::write(&legacy_load, [0u8; 40]).unwrap();
+        assert!(p.load("gone", Duration::from_secs(60)).is_none());
+        assert!(!legacy_load.exists(), "a file from before the marker is deleted, not restored");
+
+        // Another one that only the startup sweep (prune) reaches, and a
+        // current file, which stays.
+        let legacy_prune = dir.path().join(SessionPersist::file_name("stale"));
+        std::fs::write(&legacy_prune, [0u8; 40]).unwrap();
+        p.save("tok", &sample());
+        p.prune(Duration::from_secs(3600));
+        assert!(!legacy_prune.exists());
+        assert!(p.load("tok", Duration::from_secs(3600)).is_some());
     }
 }
