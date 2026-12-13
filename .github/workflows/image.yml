@@ -11,7 +11,6 @@ on:
   push:
     branches:
       - finizi/deploy
-      - finizi/iris-zalo-internal
   workflow_dispatch:
 
 permissions:
