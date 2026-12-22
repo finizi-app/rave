@@ -251,6 +251,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         AppState.activityResumed = true
+        // A notification opened leaves its group's summary behind.
+        Notifier.tidySummaries(applicationContext)
         webView?.onResume()
         // A while in the background: the page reconnects its socket and refetches mail (it may
         // have missed events, and visibilitychange is not reliable in every WebView). A page still
@@ -264,6 +266,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         AppState.activityResumed = false
+        // What the mail notification counted was seen in the app: the next push counts afresh.
+        prefs.mailSeenAt = System.currentTimeMillis()
         resumeSignal.onPause(SystemClock.elapsedRealtime())
         webView?.onPause()
         CookieManager.getInstance().flush()
@@ -413,20 +417,38 @@ class MainActivity : ComponentActivity() {
      * [network], bound to that network (its DNS too): the reachability probe after a failed load.
      */
     private fun fetchHealth(o: Origin, network: Network? = null, timeoutMs: Int = 15_000): Health {
-        val url = o.url("/api/health")
-        val conn = (network?.openConnection(URL(url)) ?: URL(url).openConnection()) as HttpURLConnection
+        val original = URL(o.url("/api/health"))
+        var current = original
+        var redirects = 0
+        var conn: HttpURLConnection? = null
         try {
-            conn.connectTimeout = timeoutMs
-            conn.readTimeout = timeoutMs
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("Accept", "application/json")
-            CookieManager.getInstance().getCookie(url)?.let { conn.setRequestProperty("Cookie", it) }
-            val code = conn.responseCode
-            val stream = if (code < 400) conn.inputStream else conn.errorStream
-            val body = stream?.use { readLimited(it, 64 * 1024)?.toString(Charsets.UTF_8) ?: "" } ?: ""
-            return Health.parse(code, conn.contentType, body, conn.url?.toString())
+            while (true) {
+                val c = (network?.openConnection(current) ?: current.openConnection()) as HttpURLConnection
+                conn = c
+                c.connectTimeout = timeoutMs
+                c.readTimeout = timeoutMs
+                c.instanceFollowRedirects = false
+                c.setRequestProperty("Accept", "application/json")
+                // Only the same origin gets the WebView's cookies.
+                if (se.sensnology.rave.core.HttpRedirect.sameOrigin(original, current)) {
+                    CookieManager.getInstance().getCookie(current.toString())?.let { c.setRequestProperty("Cookie", it) }
+                }
+                val code = c.responseCode
+                if (se.sensnology.rave.core.HttpRedirect.isRedirect(code)) {
+                    val next = se.sensnology.rave.core.HttpRedirect.next(current, c.getHeaderField("Location"))
+                        ?: throw IOException("HTTP $code")
+                    if (redirects >= se.sensnology.rave.core.HttpRedirect.MAX) throw IOException("Too many redirects")
+                    redirects++
+                    c.disconnect()
+                    current = next
+                    continue
+                }
+                val stream = if (code < 400) c.inputStream else c.errorStream
+                val body = stream?.use { readLimited(it, 64 * 1024)?.toString(Charsets.UTF_8) ?: "" } ?: ""
+                return Health.parse(code, c.contentType, body, current.toString())
+            }
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -468,8 +490,14 @@ class MainActivity : ComponentActivity() {
             userAgentString = "$userAgentString RaveMail/${BuildConfig.VERSION_NAME}"
         }
         webUserAgent = wv.settings.userAgentString
+        // Passkeys as this app: Android answers only for a server whose domain lists the app in
+        // /.well-known/assetlinks.json (Rave serves it), and the server sees the app's
+        // android:apk-key-hash origin. The WebView may still turn it off: logged for adb logcat.
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
             WebSettingsCompat.setWebAuthenticationSupport(wv.settings, WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_FOR_APP)
+            Log.i(TAG, "WebAuthn support: ${WebSettingsCompat.getWebAuthenticationSupport(wv.settings)}")
+        } else {
+            Log.w(TAG, "WebView without WEB_AUTHENTICATION: no passkeys in the app")
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)

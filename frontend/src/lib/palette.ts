@@ -5,12 +5,44 @@
  * set). "custom" is derived from one accent colour and a background tone, with
  * lightness kept in a range that stays readable.
  *
+ * Secondary text (muted-foreground) is placed so it reads at CONTRAST_TARGETS
+ * on every surface it sits on. The "Text contrast: High" setting works with any
+ * palette: it moves every text colour (and the accent used as text) to WCAG
+ * AAA, keeping hues; <html data-contrast="high"> lets the stylesheet drop the
+ * faded text classes too (globals.css).
+ *
  * The computed variables are also kept in localStorage, so an inline script in
  * the page head (layout.tsx) can apply them before the first paint.
  */
 
 export type PaletteId = "rave" | "nordic" | "forest" | "ocean" | "rose" | "graphite" | "contrast" | "custom";
 export type Tint = "warm" | "neutral" | "cool";
+export type TextContrast = "standard" | "high";
+
+/**
+ * WCAG contrast ratios text must reach: on plain surfaces, and on hover and
+ * selected rows (accent, sidebar-accent). Standard is AA (4.5:1) with a
+ * margin; High is AAA (7:1) everywhere.
+ */
+export const CONTRAST_TARGETS: Record<TextContrast, { surface: number; hover: number }> = {
+  standard: { surface: 5.3, hover: 4.8 },
+  high: { surface: 7.1, hover: 7.1 },
+};
+
+/** Surfaces text sits on, and the hover/selected ones. */
+export const SURFACES = ["background", "card", "popover", "secondary", "muted", "sidebar"] as const;
+export const HOVER_SURFACES = ["accent", "sidebar-accent"] as const;
+/** Text colours for reading (all but muted-foreground are the main text colour). */
+export const TEXT_TOKENS = [
+  "foreground",
+  "card-foreground",
+  "popover-foreground",
+  "secondary-foreground",
+  "accent-foreground",
+  "sidebar-foreground",
+  "sidebar-accent-foreground",
+  "muted-foreground",
+] as const;
 
 /** The palettes, in the picker's order. Names and hints: settings.palette in the messages. */
 export const PALETTES: { id: PaletteId }[] = [
@@ -90,7 +122,7 @@ function build(p: Params, dark: boolean): Record<string, string> {
         popover: hsl(sh, Math.min(ss, 10), 12),
         secondary: hsl(sh, Math.min(ss, 10), 12),
         muted: hsl(sh, Math.min(ss, 10), 12),
-        "muted-foreground": hsl(sh, 6, 64),
+        "muted-foreground": hsl(sh, 6, 64), // raised as needed by readable()
         accent: hsl(h, Math.min(s, 20), 22),
         border: hsl(sh, Math.min(ss, 8), 20),
         input: hsl(sh, Math.min(ss, 8), 20),
@@ -105,7 +137,7 @@ function build(p: Params, dark: boolean): Record<string, string> {
         popover: "hsl(0 0% 100%)",
         secondary: hsl(sh, ss, 96),
         muted: hsl(sh, ss, 96),
-        "muted-foreground": hsl(sh, 6, 44),
+        "muted-foreground": hsl(sh, 6, 44), // lowered as needed by readable()
         accent: hsl(h, Math.min(s, 35), 89),
         border: hsl(sh, Math.min(ss, 10), 89),
         input: hsl(sh, Math.min(ss, 10), 89),
@@ -156,6 +188,88 @@ function contrast(dark: boolean): Record<string, string> {
   };
 }
 
+/**
+ * The stylesheet's own colours ("rave", globals.css :root and .dark), for the
+ * High text contrast; a test keeps them equal to the stylesheet.
+ */
+export const RAVE_VARS: { light: Record<string, string>; dark: Record<string, string> } = {
+  light: {
+    background: "hsl(0 0% 100%)", foreground: "hsl(20 15% 10%)", card: "hsl(30 10% 96%)", "card-foreground": "hsl(20 15% 10%)",
+    popover: "hsl(0 0% 100%)", "popover-foreground": "hsl(20 15% 10%)", primary: "hsl(20 70% 50%)", "primary-foreground": "hsl(0 0% 100%)",
+    secondary: "hsl(30 10% 96%)", "secondary-foreground": "hsl(20 15% 10%)", muted: "hsl(30 10% 96%)", "muted-foreground": "hsl(20 5% 37%)",
+    accent: "hsl(25 30% 88%)", "accent-foreground": "hsl(20 15% 10%)", border: "hsl(30 8% 90%)", input: "hsl(30 8% 90%)", ring: "hsl(20 70% 50%)",
+    sidebar: "hsl(30 10% 96%)", "sidebar-foreground": "hsl(20 15% 10%)", "sidebar-primary": "hsl(20 70% 50%)", "sidebar-primary-foreground": "hsl(0 0% 100%)",
+    "sidebar-accent": "hsl(30 10% 89%)", "sidebar-accent-foreground": "hsl(20 15% 10%)", "sidebar-border": "hsl(30 8% 90%)", "sidebar-ring": "hsl(20 70% 50%)",
+    "chart-1": "hsl(20 70% 50%)", "chart-2": "hsl(30 60% 55%)", "chart-3": "hsl(40 50% 50%)", "chart-4": "hsl(15 60% 45%)", "chart-5": "hsl(25 55% 60%)",
+  },
+  dark: {
+    background: "hsl(20 10% 7%)", foreground: "hsl(30 15% 95%)", card: "hsl(20 8% 12%)", "card-foreground": "hsl(30 15% 95%)",
+    popover: "hsl(20 8% 12%)", "popover-foreground": "hsl(30 15% 95%)", primary: "hsl(20 75% 55%)", "primary-foreground": "hsl(20 10% 7%)",
+    secondary: "hsl(20 8% 12%)", "secondary-foreground": "hsl(30 15% 95%)", muted: "hsl(20 8% 12%)", "muted-foreground": "hsl(20 5% 66%)",
+    accent: "hsl(25 15% 22%)", "accent-foreground": "hsl(30 15% 95%)", border: "hsl(20 6% 20%)", input: "hsl(20 6% 20%)", ring: "hsl(20 75% 55%)",
+    sidebar: "hsl(20 8% 12%)", "sidebar-foreground": "hsl(30 15% 95%)", "sidebar-primary": "hsl(20 75% 55%)", "sidebar-primary-foreground": "hsl(20 10% 7%)",
+    "sidebar-accent": "hsl(20 8% 20%)", "sidebar-accent-foreground": "hsl(30 15% 95%)", "sidebar-border": "hsl(20 6% 20%)", "sidebar-ring": "hsl(20 75% 55%)",
+    "chart-1": "hsl(20 75% 55%)", "chart-2": "hsl(30 65% 60%)", "chart-3": "hsl(40 55% 55%)", "chart-4": "hsl(15 65% 50%)", "chart-5": "hsl(25 60% 65%)",
+  },
+};
+
+function parseHsl(c: string): [number, number, number] {
+  const m = /^hsl\(\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%\s*\)$/.exec(c.trim());
+  if (!m) throw new Error(`not an hsl() colour: ${c}`);
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+/** WCAG relative luminance of an hsl() colour. */
+export function luminance(c: string): number {
+  const [h, s, l] = parseHsl(c);
+  const a = (s / 100) * Math.min(l / 100, 1 - l / 100);
+  const f = (n: number) => {
+    const k = (n + h / 30) % 12;
+    return l / 100 - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+  };
+  const lin = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * lin(f(0)) + 0.7152 * lin(f(8)) + 0.0722 * lin(f(4));
+}
+
+/** WCAG contrast ratio of two hsl() colours (1 to 21). */
+export function contrastRatio(a: string, b: string): number {
+  const x = luminance(a);
+  const y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+/**
+ * The colour with its lightness moved away from the surfaces (darker in light
+ * mode, lighter in dark) until it reads at every ratio asked; unchanged if it
+ * already does. Hue and saturation stay.
+ */
+function fit(colour: string, needs: [string, number][], dark: boolean): string {
+  const reads = (c: string) => needs.every(([bg, min]) => contrastRatio(c, bg) >= min);
+  if (reads(colour)) return colour;
+  const [h, s] = parseHsl(colour);
+  let l = Math.round(parseHsl(colour)[2]);
+  while (!reads(hsl(h, s, l)) && (dark ? l < 100 : l > 0)) l += dark ? 1 : -1;
+  return hsl(h, s, l);
+}
+
+/**
+ * A palette's variables with text placed for the contrast level: secondary
+ * text always; with High also the main text and the accent, which is text in
+ * links and on buttons (with the text on it).
+ */
+export function readable(v: Record<string, string>, dark: boolean, level: TextContrast): Record<string, string> {
+  const { surface, hover } = CONTRAST_TARGETS[level];
+  const needs = (min: number, minHover: number): [string, number][] => [
+    ...SURFACES.map((k): [string, number] => [v[k], min]),
+    ...HOVER_SURFACES.map((k): [string, number] => [v[k], minHover]),
+  ];
+  const out: Record<string, string> = { ...v, "muted-foreground": fit(v["muted-foreground"], needs(surface, hover), dark) };
+  if (level === "standard") return out;
+  for (const k of TEXT_TOKENS) out[k] = fit(out[k], needs(surface, surface), dark);
+  const primary = fit(v.primary, [...SURFACES.map((k): [string, number] => [v[k], surface]), [v["primary-foreground"], surface]], dark);
+  return { ...out, primary, ring: primary, "sidebar-primary": primary, "sidebar-ring": primary };
+}
+
 /** Parameters of a custom palette from an accent colour and a tone. */
 export function customParams(accentHex: string, tint: Tint): Params {
   const { h, s, l } = hexToHsl(accentHex);
@@ -172,20 +286,30 @@ export interface PaletteChoice {
   palette: PaletteId;
   accent: string;
   tint: Tint;
+  /** Text contrast (default standard). */
+  contrast?: TextContrast;
 }
 
-/** The variables for light and dark mode (null: the stylesheet's own, "rave"). */
+/** The variables for light and dark mode (null: the stylesheet's own, "rave" with standard contrast). */
 export function paletteVars(c: PaletteChoice): { light: Record<string, string>; dark: Record<string, string> } | null {
-  if (c.palette === "rave") return null;
-  if (c.palette === "contrast") return { light: contrast(false), dark: contrast(true) };
-  const p = c.palette === "custom" ? customParams(c.accent, c.tint) : PRESETS[c.palette];
-  return { light: build(p, false), dark: build(p, true) };
+  const level = c.contrast ?? "standard";
+  let base: { light: Record<string, string>; dark: Record<string, string> };
+  if (c.palette === "rave") {
+    if (level === "standard") return null;
+    base = RAVE_VARS;
+  } else if (c.palette === "contrast") {
+    base = { light: contrast(false), dark: contrast(true) };
+  } else {
+    const p = c.palette === "custom" ? customParams(c.accent, c.tint) : PRESETS[c.palette];
+    base = { light: build(p, false), dark: build(p, true) };
+  }
+  return { light: readable(base.light, false, level), dark: readable(base.dark, true, level) };
 }
 
-/** Swatch colours for the picker: accent and background in light mode. */
+/** Swatch colours for the picker: accent and background in light mode (standard contrast). */
 export function paletteSwatch(c: PaletteChoice): { accent: string; surface: string } {
-  if (c.palette === "rave") return { accent: "hsl(20 70% 50%)", surface: "hsl(30 10% 96%)" };
-  const v = paletteVars(c)!.light;
+  if (c.palette === "rave") return { accent: RAVE_VARS.light.primary, surface: RAVE_VARS.light.card };
+  const v = paletteVars({ ...c, contrast: "standard" })!.light;
   return { accent: v.primary, surface: v.card };
 }
 
@@ -197,6 +321,9 @@ export function applyPalette(c: PaletteChoice): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   const vars = paletteVars(c);
+  const high = c.contrast === "high";
+  if (high) root.dataset.contrast = "high";
+  else delete root.dataset.contrast;
   const paint = () => {
     // Only the palette's own variables (other code sets variables here too).
     for (const name of Object.keys(contrast(false))) root.style.removeProperty(`--${name}`);
@@ -209,7 +336,7 @@ export function applyPalette(c: PaletteChoice): void {
   observer = new MutationObserver(paint);
   observer.observe(root, { attributes: true, attributeFilter: ["class"] });
   try {
-    if (vars) localStorage.setItem(PALETTE_STORAGE_KEY, JSON.stringify(vars));
+    if (vars) localStorage.setItem(PALETTE_STORAGE_KEY, JSON.stringify(high ? { ...vars, high: true } : vars));
     else localStorage.removeItem(PALETTE_STORAGE_KEY);
   } catch {
     // only the head start is lost
@@ -218,6 +345,7 @@ export function applyPalette(c: PaletteChoice): void {
 
 /**
  * Inline script for the page head: applies the remembered palette before the
- * app has loaded (the theme class is set the same way the app does).
+ * app has loaded (the theme class is set the same way the app does), and the
+ * High text contrast's marker.
  */
-export const PALETTE_BOOT_SCRIPT = `(function(){try{var v=JSON.parse(localStorage.getItem("${PALETTE_STORAGE_KEY}")||"null");if(!v)return;var t=localStorage.getItem("rav-theme");var d=t==="dark"||(t!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);var r=document.documentElement;if(d)r.classList.add("dark");var s=d?v.dark:v.light;for(var k in s)r.style.setProperty("--"+k,s[k]);}catch(e){}})();`;
+export const PALETTE_BOOT_SCRIPT = `(function(){try{var v=JSON.parse(localStorage.getItem("${PALETTE_STORAGE_KEY}")||"null");if(!v)return;var t=localStorage.getItem("rav-theme");var d=t==="dark"||(t!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);var r=document.documentElement;if(v.high)r.setAttribute("data-contrast","high");if(d)r.classList.add("dark");var s=d?v.dark:v.light;for(var k in s)r.style.setProperty("--"+k,s[k]);}catch(e){}})();`;

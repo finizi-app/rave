@@ -1,13 +1,15 @@
 [package]
 name = "rav-email-server"
-version = "0.13.1"
+version = "0.24.0"
 edition = "2024"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio = { version = "1", features = ["full"] }
+socket2 = { version = "0.6", features = ["all"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+jsonwebtoken = "9"
 figment = { version = "0.10", features = ["env", "toml"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
@@ -29,15 +31,29 @@ rusqlite = { version = "0.41", features = ["bundled", "functions", "fallible_uin
 refinery = { version = "0.10", features = ["rusqlite"] }
 async-trait = "0.1.89"
 mail-parser = "0.11.2"
+# Contacts CSV import/export (Gmail, Outlook and spreadsheet layouts): quoted
+# fields with commas and line breaks, and Windows-1252 / UTF-16 files
+# (encoding_rs is already in the tree via axum's multipart).
+csv = "1"
+encoding_rs = "0.8"
 futures = "0.3.32"
+# Files uploads: the multipart parser axum uses, on a metered body, so text
+# fields and part headers are bounded while file parts stream (already in
+# the tree via axum's multipart).
+multer = "3"
 # Administration → Users → Export: the .tar.gz streamed to the browser.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+# Files: Google Takeout archives (import into Files). Deflate only, through
+# flate2 (already here); no encryption or other codecs.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-native-tls", "smtp-transport", "builder"] }
 uuid = { version = "1", features = ["v4"] }
 tantivy = "0.26"
 ical = "0.11"
 regex = "1.12.3"
+# Where a note's Markdown has code (sanitiser, backlinks); no HTML output.
+pulldown-cmark = { version = "0.13", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rrule = "0.11"
 chrono-tz = "0.8"
@@ -58,9 +74,21 @@ p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 hkdf = "0.12"
 sha2_10 = { package = "sha2", version = "0.10" }
 psl = "2"
+# Files (#79): names compared and stored in Unicode NFC (a name typed on a
+# Mac and one from Windows are the same name); already in the tree via the
+# Matrix SDK.
+unicode-normalization = "0.1"
+# Files: a type for an uploaded file from its name (the browser's is only a
+# hint); already in the tree via tower-http.
+mime_guess = "2"
+# Sender trust: international (punycode) domains decoded for the look-alike check.
+idna = "1"
 # ARGON2ID hashes for the built-in passwd-file user directory (users/directory.rs).
 argon2 = "0.5"
 roxmltree = "0.20"
+# HTML an AI agent writes into a draft (MCP create_draft/draft_reply), sanitized
+# on the server: the agent is not the browser's editor.
+ammonia = "4"
 md-5 = "0.10"
 # Matrix chat (feature `matrix`, docs/design/matrix-chat.md): the SDK runs one
 # client per user who connects an account. Not `bundled-sqlite`: rusqlite above
@@ -69,6 +97,68 @@ matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encr
 matrix-sdk-ui = { version = "0.20", default-features = false, optional = true }
 # The file types the SDK takes for chat attachments (already in the tree via axum).
 mime = { version = "0.3", optional = true }
+# The language of a mail's text or of what the OCR read, to read a scan in
+# its own language first (src/ocr/order.rs): offline trigram profiles, MIT.
+whatlang = "0.18"
+# OCR for the search index (backend/src/ocr/, docs/search.md): the
+# inputs are decoded in Rust, in the OCR worker process. Images: PNG, JPEG,
+# WebP and TIFF (every page); scanned PDF pages: lopdf for the page tree and
+# the embedded images. CCITT G3/G4 (fax TIFFs, CCITTFaxDecode) through
+# hayro-ccitt and JBIG2Decode through hayro-jbig2: pure Rust, no unsafe code,
+# MIT/Apache (jbig2dec, the C alternative, is AGPL).
+# The same crate does the quick edits of pictures in Files (rotate, flip,
+# resize, crop: src/files/image_edit.rs); `gif` so a GIF can be edited too
+# (saved as PNG next to it).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "webp", "gif"] }
+tiff = "0.11"
+lopdf = { version = "0.48", default-features = false }
+hayro-ccitt = "0.6"
+hayro-jbig2 = { version = "0.5", default-features = false, features = ["std"] }
+# JPEG 2000 (JPXDecode in scanned PDFs, JP2/J2K files): hayro-jpeg2000, the
+# decoder the PDF renderer below already uses. Pure Rust, MIT/Apache, unsafe
+# code forbidden (its `simd` feature, which would bring some, is left off).
+# Pinned: a decoder of untrusted data. (OpenJPEG, the C alternative, is
+# BSD-2 but a C library with a long CVE history.)
+hayro-jpeg2000 = { version = "=0.6.0", default-features = false, features = ["std"] }
+# Attachment text for the search index without Tika (src/search/builtin/,
+# docs/search.md): OOXML and OpenDocument are zip + XML, read
+# with quick-xml (streamed, no DTDs or entity expansion); the legacy binary
+# Office files (doc, xls, ppt) are OLE compound files, read with cfb; PDF
+# text layers through hayro-interpret, which runs the page's content and
+# maps glyphs to Unicode (ToUnicode, encodings, CID fonts; the standard 14
+# fonts and CMaps are embedded). All pure Rust, MIT or MIT/Apache.
+quick-xml = "0.42"
+cfb = "0.17"
+hayro-syntax = "0.10"
+hayro-interpret = "0.10"
+# Readers from craft-libs (src/search/builtin/craft.rs) for what Rave's own
+# readers do not take: .xlsb (craft-xlsx) and, run in the worker process,
+# the Word and PowerPoint files Rave's doc/ppt readers give up on (Word 6/95
+# among them). Pure Rust, MIT OR Apache-2.0, unsafe code forbidden; not on
+# crates.io, so pinned to a commit of main: bump on purpose, with the corpus
+# run in docs/development.md as the check.
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", rev = "267703d20b9ed3d28beecf1582fcff032810d621" }
+craft-opc = { git = "https://github.com/storytold/craft-libs", rev = "267703d20b9ed3d28beecf1582fcff032810d621" }
+craft-doc-binary = { git = "https://github.com/storytold/craft-libs", rev = "267703d20b9ed3d28beecf1582fcff032810d621" }
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", rev = "267703d20b9ed3d28beecf1582fcff032810d621" }
+craft-ppt-binary = { git = "https://github.com/storytold/craft-libs", rev = "267703d20b9ed3d28beecf1582fcff032810d621" }
+craft-pptx = { git = "https://github.com/storytold/craft-libs", rev = "267703d20b9ed3d28beecf1582fcff032810d621" }
+# First-page thumbnails of PDFs in Files (src/ocr/pdf_thumb.rs), rendered in
+# the OCR worker process only: hayro, the renderer on top of
+# hayro-interpret (vello_cpu for the rasterising). Pure Rust, MIT/Apache.
+# Pinned: a renderer of untrusted data.
+hayro = "=0.10.0"
+# Tesseract and Leptonica (feature `ocr`), linked statically from
+# scripts/build-tesseract.sh: the safe wrapper under the `tesseract` crate,
+# which takes Leptonica images (cleaned up with Leptonica first).
+tesseract-plumbing = { version = "0.11", optional = true }
+# HEIC/HEIF photos (feature `heic`: iPhone photos) for the OCR, Files
+# thumbnails and JPEG previews, decoded only in the OCR worker process:
+# zune-heic (MIT/Apache/Zlib, its own HEVC decoder), with heic-rs
+# (MIT/Apache, no unsafe code) for what zune-heic does not decode (10-bit).
+# Pure Rust, no libheif/libde265 (LGPL). Pinned: decoders of untrusted data.
+zune-heic = { version = "=0.5.1", optional = true }
+heic-rs = { version = "=0.1.5", optional = true, default-features = false, features = ["std"] }
 
 [features]
 default = ["stickers"]
@@ -77,15 +167,47 @@ stickers = []
 # crate. Off by default: zero footprint in the release binary. Enabled only
 # when regenerating frontend/src/types/generated/ (`cargo test --features ts-export`).
 ts-export = ["dep:ts-rs"]
-# Matrix chat (beta). Off in a plain cargo build; the Dockerfile, and so the
+# Matrix chat. Off in a plain cargo build; the Dockerfile, and so the
 # published image and release tarballs, build with it.
 matrix = ["dep:matrix-sdk", "dep:matrix-sdk-ui", "dep:mime"]
+# Built-in OCR (Tesseract) for the search index. Off in a plain cargo build (it
+# needs Leptonica and Tesseract from scripts/build-tesseract.sh and libclang);
+# the Dockerfile, and so the published image and release tarballs, build with it.
+ocr = ["dep:tesseract-plumbing"]
+# HEIC/HEIF decoding (pure Rust, no system libraries). Off in a plain cargo
+# build; the Dockerfile, and so the published image and release tarballs,
+# build with it. HEVC may be covered by patents in some countries: whoever
+# distributes a build with it decides whether that matters to them.
+heic = ["dep:zune-heic", "dep:heic-rs"]
 
 [dev-dependencies]
 http-body-util = "0.1"
+# CCITT Group 4 encoder for the OCR tests' fax fixtures (the decoder is in the tree via tiff).
+fax = "0.2"
 tempfile = "3"
+# The tests copy a database migrated once instead of migrating each one
+# (auth::user_data::test_template).
+rusqlite = { version = "0.41", features = ["backup"] }
 
 # async-imap 0.11.2 with one patch: a per-command limit on how large a single
 # response may make its read buffer (see vendor/async-imap/RAVE-PATCH.md).
 [patch.crates-io]
 async-imap = { path = "vendor/async-imap" }
+
+# Lighter debug and test builds: line tables keep backtraces readable but cut memory use, disk
+# and link time a lot (the Matrix SDK makes full debug info very large). See
+# docs/development.md, "Building on modest hardware".
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
+# The HEIC decoders as in a release build: zune-heic has debug assertions on
+# damaged data where a release build returns an error (the damaged-file
+# tests would otherwise stop at them).
+[profile.dev.package.zune-heic]
+debug-assertions = false
+
+[profile.dev.package.heic-rs]
+debug-assertions = false

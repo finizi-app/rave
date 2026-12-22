@@ -6,11 +6,11 @@ const SKIP_NAMES = ["spam", "junk", "trash"];
 /**
  * Unread messages to show in the tab and on the Mail icon: every subscribed folder
  * except spam and trash (by special-use attribute, or by name for servers without
- * one), drafts and sent (by special-use attribute).
+ * one), drafts and sent (by special-use attribute), and shared mailboxes' folders.
  */
 export function totalUnread(folders: Folder[]): number {
   return folders
-    .filter((f) => f.is_subscribed)
+    .filter((f) => f.is_subscribed && !f.shared)
     .filter((f) => !f.attributes.some((a) => SKIP_ATTRIBUTES.includes(a.toLowerCase())))
     .filter((f) => {
       const leaf = f.name.split(f.delimiter ?? "/").pop()?.toLowerCase() ?? "";

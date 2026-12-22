@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+
+import { expectFocusTrapped, expectModalDialog, expectNoAxeViolations } from "@/test/dialog";import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoomView } from "../RoomView";
@@ -36,9 +37,10 @@ const msg = (n: number, over: Partial<ChatMessage>): ChatMessage => ({
 
 const enc = encodeURIComponent(ROOM.id);
 
-function setup(messages: ChatMessage[], older: ChatMessage[] = [], room: ChatRoom = ROOM, chatLayout?: string) {
+function setup(messages: ChatMessage[], older: ChatMessage[] = [], room: ChatRoom = ROOM, chatLayout?: string, capabilities?: string[]) {
   const timeline = [...messages];
   const fetchMock = stubChatServer({
+    ...(capabilities ? { "GET /health": () => json(200, { status: "ok", capabilities }) } : {}),
     ...(chatLayout ? { "GET /settings/display": () => json(200, { chat_layout: chatLayout }) } : {}),
     [`GET /chat/rooms/${enc}/timeline?back=50`]: () => json(200, { messages: timeline, utd: 0, prev_available: older.length > 0 }),
     [`GET /chat/rooms/${enc}/timeline?back=100`]: () => json(200, { messages: [...older, ...timeline], utd: 0, prev_available: false }),
@@ -233,6 +235,49 @@ describe("RoomView", () => {
     await screen.findByText("live one");
   });
 
+  it("shows a slow room's cached page at once, marked updating, and merges the fresh page in without moving it", async () => {
+    const fetchMock = stubChatServer({
+      [`GET /chat/rooms/${enc}/timeline?back=50`]: () =>
+        json(200, { messages: [msg(1, {}), msg(2, {}), msg(3, {})], utd: 0, prev_available: true, stale: true, as_of: T0 }),
+      [`POST /chat/rooms/${enc}/read`]: () => json(200, { status: "ok" }),
+      "POST /chat/viewing": () => json(200, { status: "ok" }),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <RoomView room={ROOM} />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("message 1");
+    expect(screen.getByTestId("chat-updating").textContent).toBe("Updating…");
+    const first = screen.getByText("message 1").closest("[data-event-id]");
+    const scroller = screen.getByTestId("chat-timeline");
+    // The reader is up in the room, not at the newest message.
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2000 });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 500 });
+    scroller.scrollTop = 300;
+    fireEvent.scroll(scroller);
+
+    act(() =>
+      applyChatEvent(client, {
+        type: "ChatTimelineFresh",
+        data: { room: ROOM.id, back: 50, base: T0, messages: ["$e2", msg(3, { body: "message 3 (edited)" }), msg(4, {})], utd: 0, prev_available: true },
+      }),
+    );
+    await screen.findByText("message 4");
+    expect(screen.queryByTestId("chat-updating")).toBeNull();
+    expect(screen.getAllByTestId("chat-message").map((r) => r.textContent?.match(/message \d( \(edited\))?/)?.[0])).toEqual([
+      "message 1",
+      "message 2",
+      "message 3 (edited)",
+      "message 4",
+    ]);
+    // Kept in place: the same row above, the same scroll position, no reload.
+    expect(screen.getByText("message 1").closest("[data-event-id]")).toBe(first);
+    expect(scroller.scrollTop).toBe(300);
+    expect(callsTo(fetchMock, "GET", `/chat/rooms/${enc}/timeline?back=50`)).toHaveLength(1);
+  });
+
   it("shows media as a placeholder with its file name and caption, and other kinds by name", async () => {
     setup([
       msg(1, { kind: "media", msgtype: "m.image", filename: "IMG_1.jpg", body: null }),
@@ -247,6 +292,14 @@ describe("RoomView", () => {
     expect(screen.getByText("Message deleted")).toBeTruthy();
     expect(screen.getByText("This kind of message is not shown in Rave yet")).toBeTruthy();
     expect(screen.queryByText("This message could not be decrypted")).toBeNull();
+  });
+
+  it.each(["bubbles", "compact"])("shows receipts only on outgoing messages in %s", async (layout) => {
+    const delivery_status = { state: "read" as const, read: 1, delivered: 2, total: 2 };
+    const own = { sender: "@alice:chat.example.com", own: true, delivery_status };
+    setup([msg(1, { delivery_status }), msg(2, own), msg(3, own)], [], ROOM, layout);
+    await waitFor(() => expect(screen.getByTestId("chat-timeline").dataset.layout).toBe(layout));
+    await waitFor(() => expect(screen.getAllByTitle("Read by 1 of 2")).toHaveLength(2));
   });
 
   it("lays a Matrix room out compactly: all on the left, a header per run of one sender", async () => {
@@ -296,12 +349,24 @@ describe("RoomView", () => {
     const video = screen.getByTestId("chat-video") as HTMLVideoElement;
     expect(video.getAttribute("src")).toBe(`${base}%24e2`);
     expect(video.getAttribute("preload")).toBe("none");
+    // A format the browser cannot decode (HEVC from a phone) says so and
+    // offers the file; the player is gone.
+    Object.defineProperty(video, "error", { value: { code: 4 } });
+    fireEvent.error(video);
+    const unplayable = screen.getByTestId("chat-video-unplayable");
+    expect(unplayable.textContent).toContain("can't be played in this browser");
+    expect(unplayable.querySelector("a")?.getAttribute("href")).toBe(`${base}%24e2?download=1&name=clip.mp4`);
+    expect(screen.queryByTestId("chat-video")).toBeNull();
     expect(screen.getByTestId("chat-audio").querySelector("audio")?.getAttribute("preload")).toBe("none");
     // Files and SVG pictures are downloads, never shown in the page.
     const cards = screen.getAllByTestId("chat-file");
     expect(cards.map((c) => c.getAttribute("href"))).toEqual([`${base}%24e4?download=1&name=report.pdf`, `${base}%24e5?download=1&name=logo.svg`]);
     expect(cards[0].textContent).toContain("report.pdf");
     expect(cards[0].textContent).toContain("2.0 kB");
+    // A file card dragged out of the browser is saved there (#123).
+    const data = new Map<string, string>();
+    fireEvent.dragStart(cards[0], { dataTransfer: { effectAllowed: "uninitialized", setData: (k: string, v: string) => void data.set(k, v), getData: () => "" } });
+    expect(data.get("DownloadURL")).toBe(`application/pdf:report.pdf:${window.location.origin}${base}%24e4?download=1&name=report.pdf`);
 
     // A click opens the picture itself, large.
     fireEvent.click(screen.getByRole("button", { name: "Open IMG_1.jpg" }));
@@ -309,6 +374,62 @@ describe("RoomView", () => {
     expect(box.querySelector("img")?.getAttribute("src")).toBe(`${base}%24e1`);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByTestId("chat-lightbox")).toBeNull());
+  });
+
+  it("a video shows its poster and keeps its size before Play and through the conversion", async () => {
+    // The sender's thumbnail, and the size as shown (a phone video given as stored, landscape,
+    // while its thumbnail is upright: the thumbnail's shape wins).
+    const upright = { msgtype: "m.video", mimetype: "video/quicktime", size: 1000, width: 1920, height: 1080, duration: null, mxc: "mxc://chat.example.com/v", encrypted: true, thumbnail: { mimetype: "image/jpeg", width: 180, height: 320 } };
+    // No thumbnail: the server's frame, where it makes video thumbnails.
+    const plain = { ...upright, mxc: "mxc://chat.example.com/w", width: 1280, height: 720, thumbnail: null };
+    setup(
+      [msg(2, { kind: "media", msgtype: "m.video", filename: "IMG_1.MOV", body: null, media: upright }), msg(3, { kind: "media", msgtype: "m.video", filename: "clip.mp4", body: null, media: plain })],
+      [],
+      ROOM,
+      undefined,
+      ["video_transcode", "video_thumbs"],
+    );
+    const base = `/api/chat/rooms/${enc}/media/`;
+    await screen.findAllByTestId("chat-video");
+    await waitFor(() => expect((screen.getAllByTestId("chat-video")[1] as HTMLVideoElement).getAttribute("poster")).toBe(`${base}%24e3?thumbnail=frame`));
+    const [first, second] = screen.getAllByTestId("chat-video") as HTMLVideoElement[];
+    expect(first.getAttribute("poster")).toBe(`${base}%24e2?thumbnail=1`);
+    expect(first.style.aspectRatio).toBe("203 / 360");
+    expect(first.style.width).toBe("203px");
+    expect(second.style.aspectRatio).toBe("360 / 203");
+    // The conversion is a new element of the same size.
+    Object.defineProperty(first, "error", { value: { code: 4 }, configurable: true });
+    fireEvent.error(first);
+    const converted = screen.getAllByTestId("chat-video")[0] as HTMLVideoElement;
+    expect(converted.dataset.converted).toBe("1");
+    expect(converted.style.aspectRatio).toBe("203 / 360");
+    expect(converted.getAttribute("poster")).toBe(`${base}%24e2?thumbnail=1`);
+  });
+
+  it("a video the browser cannot decode plays as the server's conversion, else says so", async () => {
+    const media = { msgtype: "m.video", mimetype: "video/quicktime", size: 1000, width: 1920, height: 1080, duration: null, mxc: "mxc://chat.example.com/v", encrypted: true, thumbnail: null };
+    const { client } = setup([msg(2, { kind: "media", msgtype: "m.video", filename: "IMG_1.MOV", body: null, media })], [], ROOM, undefined, ["video_transcode"]);
+    const base = `/api/chat/rooms/${enc}/media/`;
+    const original = (await screen.findByTestId("chat-video")) as HTMLVideoElement;
+    expect(original.getAttribute("src")).toBe(`${base}%24e2`);
+    // The capability comes with the health answer.
+    await waitFor(() => expect(client.getQueryData(["health"])).toBeTruthy());
+    expect(original.getAttribute("preload")).toBe("none");
+    fireEvent.play(original);
+    Object.defineProperty(original, "error", { value: { code: 4 }, configurable: true });
+    fireEvent.error(original);
+    const converted = screen.getByTestId("chat-video") as HTMLVideoElement;
+    expect(converted.getAttribute("src")).toBe(`${base}%24e2/video.mp4`);
+    expect(converted.autoplay).toBe(true);
+    expect(converted.getAttribute("preload")).toBe("auto");
+    expect(screen.getByTestId("chat-video-converting").textContent).toContain("Converting the video");
+    fireEvent.loadedData(converted);
+    expect(screen.queryByTestId("chat-video-converting")).toBeNull();
+    // The conversion failing too: the card with the download.
+    Object.defineProperty(converted, "error", { value: { code: 4 }, configurable: true });
+    fireEvent.error(converted);
+    expect(screen.getByTestId("chat-video-unplayable")).toBeTruthy();
+    expect(screen.queryByTestId("chat-video")).toBeNull();
   });
 
   it("sends picked and pasted files, one request each, and refuses what the network does not take", async () => {
@@ -425,6 +546,10 @@ describe("RoomView", () => {
     });
     expect(JSON.parse(String((directCalls()[0][1] as RequestInit).body))).toEqual({ user_id: "@whatsapp_bo:chat.example.com", room: ROOM.id, create: false });
     // A new chat is started only after the user says so.
+    const ask = await screen.findByRole("alertdialog", { name: "Start a chat with whatsapp_bo:chat.example.com?" });
+    expectModalDialog(ask, { name: "Start a chat with whatsapp_bo:chat.example.com?", role: "alertdialog" });
+    expectFocusTrapped(ask);
+    await expectNoAxeViolations(ask);
     fireEvent.click(await screen.findByTestId("chat-direct-start"));
     await waitFor(() => expect(useUiStore.getState().chatRoomId).toBe(dmRoom));
     expect(JSON.parse(String((directCalls()[1][1] as RequestInit).body))).toEqual({ user_id: "@whatsapp_bo:chat.example.com", room: ROOM.id, create: true });
@@ -434,16 +559,33 @@ describe("RoomView", () => {
     expect(useUiStore.getState().chatRoomId).toBe(dmRoom);
   });
 
-  it("opens the chat with the sender from their picture or name", async () => {
+  it("opens the sender's profile from their picture: the Matrix ID to copy, the network, Send message", async () => {
     const { useUiStore } = await import("@/stores/useUiStore");
+    const writeText = vi.fn(async () => {});
+    Object.assign(navigator, { clipboard: { writeText } });
     const dmRoom = "!bo:chat.example.com";
+    const bo = "@whatsapp_bo:chat.example.com";
     const fetchMock = stubChatServer({
       [`GET /chat/rooms/${enc}/timeline?back=50`]: () =>
         json(200, {
-          messages: [msg(1, { sender: "@whatsapp_bo:chat.example.com", sender_name: "Bo", own: false, body: "Hi" })],
+          messages: [msg(1, { sender: bo, sender_name: "Bo", own: false, body: "Hi" })],
           utd: 0,
           prev_available: false,
         }),
+      [`GET /chat/rooms/${enc}/members/${encodeURIComponent(bo)}`]: () =>
+        json(200, {
+          user_id: bo,
+          name: "Bo Example",
+          avatar: null,
+          own: false,
+          bot: false,
+          membership: "join",
+          network: "whatsapp",
+          bridge: { id: "whatsapp", name: "WhatsApp" },
+          identifiers: ["tel:+46700000002"],
+          server: "chat.example.com",
+        }),
+      "GET /chat/links": () => json(200, { links: [] }),
       [`POST /chat/rooms/${enc}/read`]: () => json(200, { status: "ok" }),
       "POST /chat/viewing": () => json(200, { status: "ok" }),
       "GET /chat/rooms": () => json(200, { rooms: [ROOM, { ...ROOM, id: dmRoom, name: "Bo", is_group: false }], invite_list: [] }),
@@ -455,16 +597,51 @@ describe("RoomView", () => {
         <RoomView room={ROOM} />
       </QueryClientProvider>,
     );
-    const directCalls = () => callsTo(fetchMock, "POST", "/chat/direct");
-    await screen.findAllByRole("button", { name: "Open chat with Bo" });
-    await waitFor(() => {
-      if (directCalls().length === 0) fireEvent.click(screen.getAllByRole("button", { name: "Open chat with Bo" })[0]);
-      expect(directCalls()).toHaveLength(1);
-    });
+    fireEvent.click(await screen.findByRole("button", { name: "View profile of Bo" }));
+    const panel = await screen.findByTestId("chat-profile");
+    expect(within(panel).getByTestId("chat-profile-id").textContent).toBe(bo);
+    await within(panel).findByText("Bo Example");
+    expect(within(panel).getByText("+46700000002")).toBeTruthy();
+    expect(within(panel).getByTestId("chat-profile-network").textContent).toContain("WhatsApp");
+    // No chat opened just by looking.
+    expect(callsTo(fetchMock, "POST", "/chat/direct")).toHaveLength(0);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Copy Matrix ID" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(bo));
+
+    fireEvent.click(within(panel).getByTestId("chat-profile-message"));
     await waitFor(() => expect(useUiStore.getState().chatRoomId).toBe(dmRoom));
-    // An existing chat opens without asking.
-    expect(JSON.parse(String((directCalls()[0][1] as RequestInit).body))).toEqual({ user_id: "@whatsapp_bo:chat.example.com", room: ROOM.id, create: false });
-    expect(screen.queryByTestId("chat-direct-confirm")).toBeNull();
+    expect(JSON.parse(String((callsTo(fetchMock, "POST", "/chat/direct")[0][1] as RequestInit).body))).toEqual({ user_id: bo, room: ROOM.id, create: false });
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Close profile" }));
+    expect(screen.queryByTestId("chat-profile")).toBeNull();
+  });
+
+  it("a click on the sender's name mentions them in the composer, at the cursor", async () => {
+    const { fetchMock } = setup([msg(1, {})], [], ROOM, "compact");
+    const field = (await screen.findByLabelText("Write a message")) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Hi there" } });
+    field.setSelectionRange(2, 2);
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Mention Bob" }).length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByRole("button", { name: "Mention Bob" })[0]);
+    await waitFor(() => expect(field.value).toBe("Hi @Bob there"));
+    fireEvent.click(screen.getByTestId("chat-send"));
+    await waitFor(() => expect(callsTo(fetchMock, "POST", `/chat/rooms/${enc}/messages`)).toHaveLength(1));
+    const sent = JSON.parse(String((callsTo(fetchMock, "POST", `/chat/rooms/${enc}/messages`)[0][1] as RequestInit).body));
+    expect(sent.mentions).toEqual(["@bob:chat.example.com"]);
+    expect(sent.formatted).toContain('href="https://matrix.to/#/@bob:chat.example.com"');
+  });
+
+  it("a sender's menu copies their Matrix ID", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.assign(navigator, { clipboard: { writeText } });
+    setup([msg(1, {})]);
+    await screen.findByText("message 1");
+    const avatar = await screen.findByRole("button", { name: "View profile of Bob" });
+    fireEvent.contextMenu(avatar, { clientX: 10, clientY: 10 });
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy Matrix ID" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("@bob:chat.example.com"));
   });
 });
 

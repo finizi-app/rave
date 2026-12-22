@@ -1,15 +1,17 @@
 "use client";
 
-import { formatListDate } from "@/lib/i18n/format";
+import { formatListDate, formatCompactListDate, formatDateTime } from "@/lib/i18n/format";
+import { SELECTED_BG, SELECTED_BG_INTERACTIVE } from "@/lib/selectionTint";
 import { memo, useState, useCallback, useMemo, useRef } from "react";
 import { motion } from "framer-motion";
-import { Star, Paperclip, ChevronDown, ChevronRight } from "lucide-react";
+import { Star, Paperclip, ChevronDown, ChevronRight, BellOff, BellRing } from "lucide-react";
+import type { FollowUp } from "@/hooks/useFollowUps";
 import { cn } from "@/lib/utils";
 import { usePrefetchMessage, useUpdateFlags } from "@/hooks/useMessages";
 import { createScaleFadeVariants } from "@/lib/motion/variants";
 import type { AnimationMode } from "@/lib/motion/config";
 import { TagChips } from "./TagChips";
-import { MailSourceIcon } from "./MailSource";
+import { AccountDot, MailSourceIcon } from "./MailSource";
 import type { MessageHeader } from "@/types/message";
 import { AvatarSelectToggle } from "./SenderAvatar";
 import { formatSnoozeTime } from "@/lib/snooze";
@@ -34,6 +36,11 @@ interface MessageListItemProps {
   mobile?: boolean;
   /** In the Snoozed folder: when the conversation comes back (shown instead of the date). */
   snoozedUntil?: Date;
+  /** The conversation is muted (new replies skip the inbox). */
+  muted?: boolean;
+  /** The message's follow-up reminder: a note once it is back without a reply
+   *  (shown instead of the date), a bell while it waits. */
+  followUp?: FollowUp;
   /** A draft scheduled with "Send later": when it goes (shown instead of the date). */
   scheduledFor?: Date;
   /** Phone layout: swiping the row right or left (off in bulk selection). */
@@ -45,15 +52,37 @@ interface MessageListItemProps {
   expanded?: boolean;
   /** Conversation view: the count badge expands or collapses the conversation. */
   onToggleExpand?: (message: MessageHeader) => void;
+  /** The list mixes accounts: the row's account colour dot, in its left padding. */
+  accountDots?: boolean;
 }
 
-export function messageRowHeight(density: MessageListItemProps["density"], mobile = false, tags?: MessageHeader["tags"]) {
-  if (density === "compact") return 36;
-  const baseHeight = mobile ? 84 : 64;
-  return baseHeight + (tags?.length ? 18 : 0);
+export function messageRowHeight(density: MessageListItemProps["density"], mobile = false) {
+  // Compact is a desktop list; phones keep their three-line layout.
+  if (density === "compact" && !mobile) return 36;
+  return mobile ? 84 : 64;
 }
 
 const formatDate = (dateStr: string) => formatListDate(dateStr);
+
+/** Small marks beside the attachment clip: muted, and a follow-up reminder waiting. */
+function RowMarks({ muted, followUp }: { muted: boolean; followUp?: FollowUp }) {
+  const t = useTranslations("mailList");
+  const waiting = followUp && !followUp.returned_at && followUp.remind_at ? new Date(followUp.remind_at) : null;
+  return (
+    <>
+      {muted && (
+        <span title={t("mutedHint")} className="shrink-0">
+          <BellOff aria-label={t("muted")} className="size-3.5 text-muted-foreground" />
+        </span>
+      )}
+      {waiting && (
+        <span title={t("followUpWaiting", { time: formatSnoozeTime(waiting) })} className="shrink-0">
+          <BellRing aria-label={t("followUpWaiting", { time: formatSnoozeTime(waiting) })} className="size-3.5 text-muted-foreground" />
+        </span>
+      )}
+    </>
+  );
+}
 
 const CHECK_PATH = "M2.5 6l2.5 2.5 4.5-5";
 
@@ -177,11 +206,14 @@ export const MessageListItem = memo(function MessageListItem({
   effectiveAnimationMode,
   mobile = false,
   snoozedUntil,
+  muted = false,
+  followUp,
   scheduledFor,
   swipe,
   showAvatar = mobile,
   expanded = false,
   onToggleExpand,
+  accountDots = false,
 }: MessageListItemProps) {
   // Also re-renders this memoized row when the language changes.
   const t = useTranslations("mailList");
@@ -191,7 +223,8 @@ export const MessageListItem = memo(function MessageListItem({
   const sender = message.from_name || message.from_address;
   const formattedDate = scheduledFor
     ? t("scheduledFor", { time: formatSendTime(scheduledFor) })
-    : snoozedUntil ? t("snoozedUntil", { time: formatSnoozeTime(snoozedUntil) }) : formatDate(message.date);
+    : snoozedUntil ? t("snoozedUntil", { time: formatSnoozeTime(snoozedUntil) })
+    : followUp?.returned_at ? t("noReplyIn", { days: followUp.days }) : formatDate(message.date);
   const subject = message.subject || t("noSubject");
   const updateFlags = useUpdateFlags();
   const prefetch = usePrefetchMessage();
@@ -288,7 +321,10 @@ export const MessageListItem = memo(function MessageListItem({
     );
   };
 
-  if (density === "compact") {
+  // Desktop rows: one short date form keeps the date column even (reminder and snooze notes stay as they are).
+  const listDate = formattedDate === formatDate(message.date) ? formatCompactListDate(message.date) : formattedDate;
+
+  if (density === "compact" && !mobile) {
     const compactRow = withSwipe(
       <div
         role="row"
@@ -305,15 +341,16 @@ export const MessageListItem = memo(function MessageListItem({
         draggable
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
-        style={{ height: messageRowHeight(density, mobile, message.tags) }}
+        style={{ height: messageRowHeight(density, mobile) }}
         className={cn(
-          "group/row flex cursor-pointer items-center gap-2 border-b border-border px-3 text-sm outline-none transition-colors",
-          !suppressHover && "hover:bg-accent active:bg-accent/70",
-          isUnread ? "bg-background font-semibold" : "bg-transparent font-normal",
-          isSelected && "bg-primary/10 hover:bg-primary/10 active:bg-primary/15",
+          "group/row relative flex cursor-pointer items-center gap-2 border-b border-border px-3 text-sm outline-none transition-colors",
+          !suppressHover && "hover:bg-accent active:bg-accent/70 dark:hover:bg-accent dark:active:bg-accent/70",
+          isUnread ? "bg-background font-bold" : "bg-muted font-normal dark:bg-muted/40",
+          isSelected && SELECTED_BG_INTERACTIVE,
           isDragging && "opacity-50",
         )}
       >
+        {accountDots && <AccountDot message={message} />}
         {/* Selection checkbox (rows without circles) */}
         {showCheckbox && (
           <RowCheckbox selected={isBulkSelected} onToggle={toggleBulk} title={selectHint} />
@@ -356,22 +393,40 @@ export const MessageListItem = memo(function MessageListItem({
             onToggle={toggleBulk}
             animationMode={effectiveAnimationMode}
             title={selectHint}
-            className="size-6 text-[11px]"
+            className="mx-1.5 size-6 text-[11px]"
             checkClassName="size-3.5"
           />
         )}
 
         {/* Sender */}
-        <span className={cn("w-32 shrink-0 truncate font-normal", "text-muted-foreground")}>{sender}</span>
-
-        {/* Separator */}
-        <span className="shrink-0 text-muted-foreground/50">&middot;</span>
+        <span
+          className={cn(
+            "w-[clamp(6rem,22%,12rem)] shrink-0 truncate",
+            isUnread ? "font-bold text-foreground" : "font-normal text-muted-foreground",
+          )}
+        >
+          {sender}
+        </span>
 
         {/* Subject */}
-        <div className="@container/compact-tags min-w-0 flex-1">
-          <div className="flex items-center gap-1">
-            <span className="min-w-[min(50%,6rem)] truncate">{subject}</span>
+        <div className="@container/compact-tags min-w-0 flex-1 pr-[clamp(0.5rem,3%,2.5rem)]">
+          <div className="flex items-center gap-1.5">
+            <span
+              className={cn(
+                "min-w-[min(50%,6rem)] truncate",
+                // Leave room for the snippet only where it is shown.
+                message.snippet && "@min-[24rem]/compact-tags:max-w-[75%]",
+                isUnread ? "text-foreground" : "text-foreground/80",
+              )}
+            >
+              {subject}
+            </span>
             <TagChips tags={message.tags} compact className="max-w-[40%] shrink-0 @min-[16rem]/compact-tags:max-w-none" />
+            {message.snippet && (
+              <span className="hidden min-w-0 flex-1 truncate font-normal text-muted-foreground @min-[24rem]/compact-tags:block">
+                &mdash; {message.snippet}
+              </span>
+            )}
           </div>
         </div>
 
@@ -388,16 +443,23 @@ export const MessageListItem = memo(function MessageListItem({
         )}
 
         {/* The account it came through */}
-        <MailSourceIcon fetchedFrom={message.fetched_from} />
+        <RowMarks muted={muted} followUp={followUp} />
 
         {/* Attachment icon */}
         {message.has_attachments && (
           <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
         )}
+        <MailSourceIcon fetchedFrom={message.fetched_from} />
 
         {/* Date */}
-        <span className={cn("shrink-0 text-xs", "text-muted-foreground")}>
-          {formattedDate}
+        <span
+          title={formatDateTime(message.date)}
+          className={cn(
+            "min-w-[3rem] shrink-0 text-right text-xs tabular-nums",
+            isUnread ? "font-bold text-foreground" : "font-normal text-muted-foreground",
+          )}
+        >
+          {listDate}
         </span>
       </div>,
     );
@@ -428,13 +490,14 @@ export const MessageListItem = memo(function MessageListItem({
         tabIndex={0}
         onClick={onClick}
       {...prefetchHandlers}
-        style={{ height: messageRowHeight(density, mobile, message.tags) }}
+        style={{ height: messageRowHeight(density, mobile) }}
         className={cn(
-          "group/row flex cursor-pointer items-start gap-3 border-b border-border px-3 py-2.5 outline-none transition-colors",
+          "group/row relative flex cursor-pointer items-start gap-3 border-b border-border px-3 py-2.5 outline-none transition-colors",
           !suppressHover && "active:bg-accent/70",
-          isSelected && "bg-primary/10",
+          isSelected && SELECTED_BG,
         )}
       >
+        {accountDots && <AccountDot message={message} />}
         {/* Avatar: tap to select for bulk actions (without circles, a small box does that) */}
         {showAvatar ? (
           <AvatarSelectToggle
@@ -476,37 +539,39 @@ export const MessageListItem = memo(function MessageListItem({
             {isThread && (
               <ThreadBadge count={message.thread_count} expanded={expanded} onToggle={toggleExpand} className="px-2 py-1" />
             )}
-            <MailSourceIcon fetchedFrom={message.fetched_from} />
+            <RowMarks muted={muted} followUp={followUp} />
             {message.has_attachments && <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />}
+            <MailSourceIcon fetchedFrom={message.fetched_from} />
             {isUnread && (
               <button type="button" aria-label={t("markAsRead")} onClick={toggleRead} className="flex size-4 shrink-0 items-center justify-center">
                 <span className="size-2 rounded-full bg-primary" />
               </button>
             )}
-            <span className={cn("shrink-0 text-xs", isUnread ? "font-medium text-primary" : "text-muted-foreground")}>
-              {formattedDate}
+            <span title={formatDateTime(message.date)} className={cn("shrink-0 text-xs", isUnread ? "font-medium text-primary" : "text-muted-foreground")}>
+              {listDate}
             </span>
           </div>
 
-          {/* Subject, reaction, star */}
+          {/* Subject, reaction */}
           <div className="flex items-center gap-1.5">
             <span className={cn("min-w-0 flex-1 truncate text-sm", isUnread ? "font-medium text-foreground" : "text-foreground/80")}>
               {subject}
             </span>
             {message.reaction && <span className="shrink-0 text-sm leading-none">{message.reaction}</span>}
+          </div>
+          {/* Preview, the labels (truncated, as in Gmail), then the star */}
+          <div className="flex items-center gap-2">
+            <p className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">{message.snippet || "\u00a0"}</p>
+            <TagChips tags={message.tags} className="max-w-[45%] shrink-0" />
             <button
               type="button"
               aria-label={isFlagged ? t("unstar") : t("star")}
               onClick={toggleStar}
-              className="flex size-5 shrink-0 items-center justify-center"
+              className="ml-2 flex size-5 shrink-0 items-center justify-center"
             >
               <Star className={cn("size-4", isFlagged ? "fill-amber-400 text-amber-400" : "text-muted-foreground/40")} />
             </button>
           </div>
-          <TagChips tags={message.tags} className="mt-0.5" />
-
-          {/* Preview */}
-          <p className="truncate text-[13px] text-muted-foreground">{message.snippet || "\u00a0"}</p>
         </div>
       </div>,
     );
@@ -542,15 +607,16 @@ export const MessageListItem = memo(function MessageListItem({
       draggable
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
-      style={{ height: messageRowHeight(density, mobile, message.tags) }}
+      style={{ height: messageRowHeight(density, mobile) }}
       className={cn(
-        "group/row flex cursor-pointer items-center gap-3 border-b border-border px-3 py-1.5 outline-none transition-colors",
-        !suppressHover && "hover:bg-accent active:bg-accent/70",
-        isUnread ? "bg-background" : "bg-transparent",
-        isSelected && "bg-primary/10 hover:bg-primary/10 active:bg-primary/15",
+        "group/row relative flex cursor-pointer items-center gap-3 border-b border-border px-3 py-1.5 outline-none transition-colors",
+        !suppressHover && "hover:bg-accent active:bg-accent/70 dark:hover:bg-accent dark:active:bg-accent/70",
+        isUnread ? "bg-background" : "bg-muted dark:bg-muted/40",
+        isSelected && SELECTED_BG_INTERACTIVE,
         isDragging && "opacity-50",
       )}
     >
+      {accountDots && <AccountDot message={message} />}
       {showAvatar && (
         <AvatarSelectToggle
           name={message.from_name}
@@ -564,60 +630,83 @@ export const MessageListItem = memo(function MessageListItem({
         />
       )}
       {showCheckbox && <RowCheckbox selected={isBulkSelected} onToggle={toggleBulk} title={selectHint} />}
-      <div className="min-w-0 flex-1">
-      {/* Top row: sender + date + star */}
-      <div className="flex items-center gap-2 pl-6">
+
+      {/* Star, on the left as in the compact list (keeps the right side to the date and the counts) */}
+      <button
+        type="button"
+        aria-label={isFlagged ? t("unstar") : t("star")}
+        onClick={toggleStar}
+        className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:bg-muted-foreground/20"
+      >
+        {isFlagged ? (
+          <Star className="size-[18px] fill-amber-400 text-amber-400" />
+        ) : (
+          <Star className="size-[18px] text-muted-foreground/40" />
+        )}
+      </button>
+
+      {/* Unread indicator dot, in the left column with the checkbox and the star */}
+      <button
+        type="button"
+        aria-label={isUnread ? t("markAsRead") : t("markAsUnread")}
+        onClick={toggleRead}
+        className="flex size-6 shrink-0 items-center justify-center rounded-full hover:bg-muted-foreground/20"
+      >
+        <span
+          className={cn(
+            "size-2.5 rounded-full",
+            isUnread ? "bg-primary" : "bg-border",
+          )}
+        />
+      </button>
+
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+      {/* Top row: sender + date */}
+      <div className="flex items-center gap-2">
         {/* Sender name */}
-        <span className={cn("min-w-0 flex-1 truncate text-xs font-normal", "text-muted-foreground")}>{sender}</span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-xs",
+            isUnread ? "font-bold text-foreground" : "font-normal text-muted-foreground",
+          )}
+        >
+          {sender}
+        </span>
 
         {/* Date */}
-        <span className={cn("shrink-0 text-xs font-normal", "text-muted-foreground")}>
-          {formattedDate}
-        </span>
-
-        {/* Star */}
-        <button
-          type="button"
-          aria-label={isFlagged ? t("unstar") : t("star")}
-          onClick={toggleStar}
-          className="flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted-foreground/20"
-        >
-          {isFlagged ? (
-            <Star className="size-3.5 fill-amber-400 text-amber-400" />
-          ) : (
-            <Star className="size-3.5 text-muted-foreground/40" />
+        <span
+          title={formatDateTime(message.date)}
+          className={cn(
+            "shrink-0 text-right text-xs tabular-nums",
+            isUnread ? "font-bold text-foreground" : "font-normal text-muted-foreground",
           )}
-        </button>
+        >
+          {listDate}
+        </span>
       </div>
 
-      {/* Bottom row: checkbox/dot + subject + snippet */}
+      {/* Bottom row: subject + tags + snippet */}
       <div className="flex items-center gap-2">
-        {/* Unread indicator dot */}
-        <button
-          type="button"
-          aria-label={isUnread ? t("markAsRead") : t("markAsUnread")}
-          onClick={toggleRead}
-          className="flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-muted-foreground/20"
-        >
-          <span
-            className={cn(
-              "size-2 rounded-full",
-              isUnread ? "bg-primary" : "bg-border",
-            )}
-          />
-        </button>
-
-        <span className="min-w-0 flex-1 truncate text-sm">
-          <span className={cn(isUnread ? "font-medium" : "font-normal", "text-foreground")}>
-            {subject}
-          </span>
-          {message.snippet && (
-            <span className="font-normal text-muted-foreground">
-              {" "}
-              &mdash; {message.snippet}
+        <div className="@container/comfortable-subject min-w-0 flex-1 pr-[clamp(0.5rem,3%,2.5rem)] text-sm">
+          <div className="flex items-center gap-1.5">
+            <span
+              className={cn(
+                "min-w-[min(50%,6rem)] truncate",
+                // As in compact rows: room for the snippet only where it is shown.
+                message.snippet && "@min-[24rem]/comfortable-subject:max-w-[75%]",
+                isUnread ? "font-bold text-foreground" : "font-normal text-foreground/80",
+              )}
+            >
+              {subject}
             </span>
-          )}
-        </span>
+            <TagChips tags={message.tags} className="max-w-[40%] shrink-0" />
+            {message.snippet && (
+              <span className="hidden min-w-0 flex-1 truncate font-normal text-muted-foreground @min-[24rem]/comfortable-subject:block">
+                &mdash; {message.snippet}
+              </span>
+            )}
+          </div>
+        </div>
 
         {/* Thread count badge (expands the conversation) */}
         {isThread && (
@@ -632,14 +721,14 @@ export const MessageListItem = memo(function MessageListItem({
         )}
 
         {/* The account it came through */}
-        <MailSourceIcon fetchedFrom={message.fetched_from} />
+        <RowMarks muted={muted} followUp={followUp} />
 
         {/* Attachment icon */}
         {message.has_attachments && (
           <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
         )}
+        <MailSourceIcon fetchedFrom={message.fetched_from} />
       </div>
-      <TagChips tags={message.tags} className="mt-0.5 ml-6" />
       </div>
     </div>
   );

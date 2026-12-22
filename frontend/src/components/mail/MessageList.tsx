@@ -4,7 +4,7 @@ import { isPhoneLayout } from "@/lib/layout";
 import { showListAvatars } from "@/lib/senderImages";
 import { setSenderImageLookupsPaused } from "@/hooks/useSenderImage";
 import { recallDraft } from "@/lib/recentDrafts";
-import { useRef, useCallback, useEffect, useMemo, useState, useLayoutEffect } from "react";
+import { useRef, useCallback, useEffect, useMemo, useState, useLayoutEffect, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { AnimatePresence } from "framer-motion";
@@ -13,6 +13,8 @@ import { PenLine, PanelBottom, PanelRight, Inbox, Tag, RefreshCw } from "lucide-
 import { useMessages, useMessage, useMessageByMessageId, useRefreshFolder } from "@/hooks/useMessages";
 import { usePullToRefresh } from "@/hooks/usePullToRefresh";
 import { useSnoozedFolder, useSnoozeTimes } from "@/hooks/useSnooze";
+import { mutedKey, useMutedMessages } from "@/hooks/useMute";
+import { useFollowUps } from "@/hooks/useFollowUps";
 import { useTags, useTagMessages } from "@/hooks/useTags";
 import { useGetDraftAttachments, useOutboxList } from "@/hooks/useCompose";
 import { extractHeader, buildReplyQuoteHtml, buildReplyQuoteText } from "@/lib/email-utils";
@@ -24,6 +26,7 @@ import { useUiStore } from "@/stores/useUiStore";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLayoutPrefs } from "@/hooks/useLayoutPrefs";
 import { useComposeStore } from "@/stores/useComposeStore";
+import { parseDraftPgp } from "@/lib/pgp/draftPgp";
 import { MessageListItem, messageRowHeight } from "./MessageListItem";
 import { ConversationSubRow, newestFirst } from "./ConversationSubRow";
 import type { MessageHeader, ThreadMessage } from "@/types/message";
@@ -36,8 +39,10 @@ import { useListScope, useListTitle } from "@/hooks/useFolderSources";
 import { QuickFilterChips } from "@/components/mail/QuickFilterChips";
 import { BulkActionBar } from "./BulkActionBar";
 import { SelectAllCheckbox } from "./SelectAllCheckbox";
+import { SelectAllMatchingBanner } from "./SelectAllMatchingBanner";
 import { EmptyFolderButton, EmptyFolderDialog } from "./EmptyFolderDialog";
 import { useFolders } from "@/hooks/useFolders";
+import { mixesAccounts, useMailSourcesState } from "@/hooks/useMailSources";
 import { emptiableKind } from "@/lib/swipe";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -116,7 +121,16 @@ function ToggleReadingPaneButton() {
     <button
       type="button"
       aria-label={visible ? t("hideReadingPane") : t("showReadingPane")}
-      onClick={() => setReadingPane(visible ? "off" : last)}
+      onClick={() => {
+        if (!visible) {
+          setReadingPane(last);
+          return;
+        }
+        // Hiding the pane closes the open message, so the list takes the width
+        // (with the pane off, an open message would fill the view instead).
+        useUiStore.getState().closeMessage();
+        setReadingPane("off");
+      }}
       className={cn(
         "hidden md:flex size-6 items-center justify-center rounded transition-colors hover:bg-accent active:bg-accent/70",
         !visible && "text-primary",
@@ -127,7 +141,7 @@ function ToggleReadingPaneButton() {
   );
 }
 
-export function MessageList() {
+export function MessageList({ banner }: { banner?: ReactNode } = {}) {
   const t = useTranslations("mailList");
   const tc = useTranslations("common");
   const activeFolder = useUiStore((s) => s.activeFolder);
@@ -138,6 +152,8 @@ export function MessageList() {
   const listTitle = useListTitle();
   const snoozedFolder = useSnoozedFolder();
   const snoozeTimes = useSnoozeTimes();
+  const mutedMessages = useMutedMessages();
+  const followUps = useFollowUps();
   // Drafts scheduled with "Send later": shown as scheduled and not opened for
   // editing, so the message can't be sent a second time from Drafts.
   const { data: outboxData } = useOutboxList();
@@ -197,6 +213,9 @@ export function MessageList() {
     () => (isTagView ? (tagData?.messages ?? []) : folderMessages),
     [isTagView, tagData, folderMessages],
   );
+  // Account colour dots only where the rows come from more than one account.
+  const mailSources = useMailSourcesState();
+  const accountDots = useMemo(() => mixesAccounts(messages, mailSources), [messages, mailSources]);
   const totalCount = isTagView
     ? (tagQuery.data?.total_count ?? 0)
     : (data?.pages[0]?.total_count ?? 0);
@@ -284,6 +303,7 @@ export function MessageList() {
         references: null,
         attachments: [],
         isHtml: !!detail.html,
+        pgp: parseDraftPgp(extractHeader(detail.raw_headers, "X-Rave-Pgp")),
       });
     }
   }, [pendingDraft, messageDetail.data, openDraft]);
@@ -328,6 +348,7 @@ export function MessageList() {
       isHtml: local?.isHtml ?? !!detail.html,
       source: { folder: detail.folder_name, uid: detail.uid },
       fromAddress: detail.from_address,
+      pgp: parseDraftPgp(local ? local.pgp : extractHeader(detail.raw_headers, "X-Rave-Pgp")),
       quotedHtml: orig && hasOrigHtml
         ? buildReplyQuoteHtml(orig.html!, orig.from_address, orig.date)
         : null,
@@ -386,6 +407,10 @@ export function MessageList() {
   // message of it in this folder, so an older message of the conversation
   // (opened from the thread view) is shown by that row, expanded.
   const conversationView = useUiStore((s) => s.conversationView);
+  // In conversation view the server counts a folder's conversations, not its
+  // messages (a change of the setting resets the lists, so the count is never
+  // the other kind). A tag's list has a row per message.
+  const countsConversations = conversationView && !isTagView;
   const openDetailQuery = useMessage(isTagView ? "" : activeFolder, scrollTargetUid ?? 0);
   const openDetail =
     openDetailQuery.data && openDetailQuery.data.uid === scrollTargetUid && openDetailQuery.data.folder_name === activeFolder
@@ -468,10 +493,10 @@ export function MessageList() {
   const sizeOf = useCallback(
     (row: DisplayRow | undefined) => row && row.kind !== "message"
       ? subRowHeight
-      : messageRowHeight(density, isMobile, row?.message.tags),
+      : messageRowHeight(density, isMobile),
     [density, isMobile, subRowHeight],
   );
-  // Where each line starts, including the extra height for tagged messages.
+  // Where each line starts (conversation sub-rows are shorter than message rows).
   const rowStarts = useMemo(() => {
     const starts: number[] = [];
     let top = 0;
@@ -845,7 +870,9 @@ export function MessageList() {
         {!desktopSelecting && (
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="text-xs text-muted-foreground">
-            {isLoading && !data ? "\u2026" : t("messageCount", { count: totalCount })}
+            {isLoading && !data
+              ? "\u2026"
+              : t(countsConversations ? "conversationCount" : "messageCount", { count: totalCount })}
           </span>
           <button
             type="button"
@@ -860,6 +887,18 @@ export function MessageList() {
         </div>
         )}
       </div>
+
+      {/* Warnings from the page above the rows, e.g. a connected account whose sign-in failed (#145) */}
+      {banner}
+
+      {/* "Select all N matching" once the loaded rows are all selected (not on a tag's list) */}
+      {!isTagView && !showingPrevious && (
+        <SelectAllMatchingBanner
+          loaded={messages.length}
+          allLoadedSelected={allSelected}
+          more={!!hasNextPage || totalCount > messages.length}
+        />
+      )}
 
       {/* Quick filters (not on a tag's list) */}
       {!isTagView && (
@@ -1051,6 +1090,8 @@ export function MessageList() {
                       onClick={rowClick(message)}
                       mobile={isMobile}
                       snoozedUntil={message.folder_name === snoozedFolder ? snoozeTimes.get(message.uid) : undefined}
+                      muted={mutedMessages.has(mutedKey(message.folder_name, message.uid))}
+                      followUp={followUps.get(mutedKey(message.folder_name, message.uid))}
                       scheduledFor={isDraftMessage && isActiveFolder ? scheduledDrafts.get(message.uid) : undefined}
                       bulkSelectMode={isMobile ? phoneSelecting : bulkSelectMode}
                       isBulkSelected={selectedMessageUids.includes(row.key)}
@@ -1061,6 +1102,7 @@ export function MessageList() {
                       showAvatar={showAvatars}
                       expanded={row.expanded}
                       onToggleExpand={canExpand ? toggleConversation : undefined}
+                      accountDots={accountDots}
                     />
                   </AnimatedDiv>
                 );

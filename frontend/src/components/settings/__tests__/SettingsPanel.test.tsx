@@ -48,7 +48,7 @@ describe("SettingsPanel", () => {
     const buttons = screen.getAllByTestId("settings-sign-out");
     expect(buttons[0].textContent).toBe("Sign out");
     fireEvent.click(buttons[0]);
-    await waitFor(() => expect(signOut.push).toHaveBeenCalledWith("/"));
+    await waitFor(() => expect(signOut.push).toHaveBeenCalledWith("/?signed_out=1"));
     expect(signOut.logout).toHaveBeenCalledWith("/auth/logout", {}, { "X-Push-Endpoint": "https://push.example.com/e" });
     expect(signOut.unsubscribe).toHaveBeenCalled();
     expect(useAuthStore.getState().accounts).toEqual([]);

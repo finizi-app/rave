@@ -1,7 +1,8 @@
 //! Calendar reminders as push notifications: every minute, the reminders that
 //! came due since the last check are pushed to the user's browsers and app
 //! devices (`web_push::WebPush::push_reminder`). Reminders come from Rave's own
-//! calendar (`reminder_minutes`, with each occurrence of a series), from the
+//! calendars (`reminder_minutes`, with each occurrence of a series), from
+//! calendars other users share with the user (`calendar::sharing`), from the
 //! selected Google calendars and from subscribed calendars that were asked to
 //! remind (`store::due_reminders`); a meeting found in several reminds once.
 
@@ -45,13 +46,27 @@ const MAX_REMINDER_MINUTES: i64 = 28 * 24 * 60;
 /// Floating times are read in the event's zone, else the zone the user's
 /// browser last reported, else UTC.
 pub fn due_local_reminders(conn: &Connection, from: i64, to: i64) -> Result<Vec<DueReminder>, String> {
-    let events = db::calendar::events_with_reminders(conn, from, to)?;
+    due_local_reminders_in(conn, from, to, None, None)
+}
+
+/// [`due_local_reminders`] of some calendars only; `every`: this many
+/// minutes before every timed event instead of each event's own reminder
+/// (a shared calendar's member's choice).
+pub fn due_local_reminders_in(conn: &Connection, from: i64, to: i64, calendars: Option<&[i64]>, every: Option<i64>) -> Result<Vec<DueReminder>, String> {
+    let mut events = db::calendar::events_with_reminders_in(conn, from, to, calendars, every.is_some())?;
+    if let Some(m) = every {
+        for e in &mut events {
+            e.reminder_minutes = Some(m);
+        }
+    }
     if events.is_empty() {
         return Ok(Vec::new());
     }
     let fallback = db::calendar::saved_time_zone(conn);
     // Removed and changed occurrences (a changed one reminds as its own row).
     let skip = db::calendar::series_exceptions(conn)?;
+    // Occurrences RDATEs add (objects CalDAV apps stored).
+    let rdates = db::calendar::series_rdates(conn, calendars)?;
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     let mut out = Vec::new();
     for ev in events {
@@ -79,25 +94,29 @@ pub fn due_local_reminders(conn: &Connection, from: i64, to: i64) -> Result<Vec<
         };
         // Starts whose reminder fires in (from, to].
         let (lo, hi) = (from + m * 60, to + m * 60);
-        let starts: Vec<NaiveDateTime> = match &ev.recurrence_rule {
-            None => vec![start],
-            Some(rule) => {
-                // The window in wall-clock time, wide enough for any zone.
-                let slack = chrono::Duration::hours(15);
-                let wall = |t: i64| DateTime::from_timestamp(t, 0).unwrap_or_default().naive_utc();
-                match db::calendar::occurrence_starts(&ev.id, rule, start, form, wall(lo) - slack, wall(hi) + slack, deadline) {
-                    Ok(s) => s.into_iter().filter(|s| skip.get(&ev.id).is_none_or(|k| !k.contains(s))).collect(),
-                    Err(_) => vec![start],
-                }
+        let extra = rdates.get(&ev.id).map(Vec::as_slice).unwrap_or_default();
+        let series = ev.recurrence_rule.is_some() || !extra.is_empty();
+        let starts: Vec<NaiveDateTime> = if series {
+            // The window in wall-clock time, wide enough for any zone.
+            let slack = chrono::Duration::hours(15);
+            let wall = |t: i64| DateTime::from_timestamp(t, 0).unwrap_or_default().naive_utc();
+            // Starts only: a long occurrence that began before the window has nothing to remind of.
+            let (from_wall, to_wall) = (wall(lo) - slack, wall(hi) + slack);
+            match db::calendar::series_occurrences(&ev, extra, from_wall, to_wall, deadline, skip.get(&ev.id)) {
+                Ok(s) => s.into_iter().map(|(s, _)| s).filter(|s| *s >= from_wall).collect(),
+                Err(_) => vec![start],
             }
+        } else {
+            vec![start]
         };
         for s in starts {
             let Some(at) = instant(s) else { continue };
             if at.timestamp() > lo && at.timestamp() <= hi {
                 // Each occurrence of a series by its own id (what the calendar shows).
-                let id = match &ev.recurrence_rule {
-                    Some(_) => db::calendar::occurrence_id(&ev.id, &db::calendar::format_stored_time(s, form)),
-                    None => ev.id.clone(),
+                let id = if series {
+                    db::calendar::occurrence_id(&ev.id, &db::calendar::format_stored_time(s, form))
+                } else {
+                    ev.id.clone()
                 };
                 out.push(DueReminder {
                     id,
@@ -116,8 +135,16 @@ pub fn due_local_reminders(conn: &Connection, from: i64, to: i64) -> Result<Vec<
 
 /// All reminders firing in `(from, to]`: Rave's own calendar first, then
 /// other calendars', a meeting with the same UID, start and lead time only once.
+#[cfg(test)]
 pub fn due_reminders(conn: &Connection, from: i64, to: i64) -> Result<Vec<DueReminder>, String> {
+    due_reminders_with(conn, from, to, Vec::new())
+}
+
+/// [`due_reminders`] and `shared` (those of calendars shared with the user,
+/// `calendar::sharing::due_reminders`), a meeting the user has twice once.
+pub fn due_reminders_with(conn: &Connection, from: i64, to: i64, shared: Vec<DueReminder>) -> Result<Vec<DueReminder>, String> {
     let mut all = due_local_reminders(conn, from, to)?;
+    all.extend(shared);
     all.extend(crate::calendar::store::due_reminders(conn, from, to)?);
     all.extend(crate::tasks::store::due_reminders(conn, from, to)?);
     let mut seen = HashSet::new();
@@ -168,7 +195,8 @@ impl Fired {
 /// Start the reminder loop when Web Push is set up. Users with a push
 /// subscription or an app device get their reminders; Google calendars are
 /// kept fresh for them every ten minutes when Google is set up.
-pub fn spawn(pool: Arc<db::pool::DbPoolManager>) {
+pub fn spawn(pool: Arc<db::pool::DbPoolManager>, server_db: Arc<db::server::ServerDb>) {
+    let shares = crate::calendar::sharing::Env { server_db, pool: Arc::clone(&pool) };
     let Some(push) = crate::web_push::global().cloned() else {
         return;
     };
@@ -192,7 +220,10 @@ pub fn spawn(pool: Arc<db::pool::DbPoolManager>) {
                 {
                     google.sync_soon(Arc::clone(&pool), &user);
                 }
-                let due = db::pool::with_user_db(&pool, &user, move |conn| due_reminders(conn, last, now))
+                // Calendars shared with the user, by their choice per calendar
+                // (read again every minute: a removed member gets none after).
+                let shared = crate::calendar::sharing::due_reminders(&shares, &user, last, now).await;
+                let due = db::pool::with_user_db(&pool, &user, move |conn| due_reminders_with(conn, last, now, shared))
                     .await
                     .unwrap_or_else(|e| {
                         tracing::warn!(error = %e, "Calendar reminders could not be read");

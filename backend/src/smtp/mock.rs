@@ -100,6 +100,7 @@ mod tests {
         SmtpCredentials {
             host: "smtp.example.com".to_string(),
             connect_host: "smtp.example.com".to_string(),
+            connect_hosts: Vec::new(),
             port: 587,
             tls: true,
             email: "user@example.com".to_string(),
@@ -214,6 +215,7 @@ mod tests {
         let creds = SmtpCredentials {
             host: "invalid.host.test".to_string(),
             connect_host: "invalid.host.test".to_string(),
+            connect_hosts: Vec::new(),
             port: 587,
             tls: true,
             email: "user@invalid.host.test".to_string(),

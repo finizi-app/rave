@@ -90,6 +90,7 @@ pub(super) struct GetArgs {
 async fn find(ctx: &ToolCtx, id: Option<String>, email: Option<String>) -> Result<Contact, ToolError> {
     let id = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let email = email.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let asked = id.clone();
     let found = match (id, email) {
         (Some(id), None) => user_db(ctx, move |c| db::contacts::get_contact(c, &id)).await?,
         (None, Some(email)) => user_db(ctx, move |c| {
@@ -99,6 +100,13 @@ async fn find(ctx: &ToolCtx, id: Option<String>, email: Option<String>) -> Resul
         .await?,
         _ => return Err("Give either contact_id or email".into()),
     };
+    if found.is_none()
+        && let Some(id) = asked
+        && let Some(into) = user_db(ctx, move |c| crate::contacts::merge::merged_into(c, &id)).await?
+    {
+        // Merged into another contact (Contacts → Duplicates): that one has it all now.
+        return Err(ToolError::from(format!("No such contact: it was merged into contact_id {into}")));
+    }
     found.ok_or_else(|| ToolError::from("No such contact (search_contacts finds contacts)"))
 }
 

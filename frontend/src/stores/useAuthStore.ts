@@ -41,6 +41,8 @@ export interface Account {
   isAdmin?: boolean;
   /** Must choose a new password before using anything else. */
   mustChangePassword?: boolean;
+  /** Provider ID when this session signed in through SSO, for provider re-confirmation. */
+  ssoProvider?: string | null;
 }
 
 interface AuthState {

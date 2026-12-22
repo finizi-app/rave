@@ -144,6 +144,9 @@ pub async fn server_db_cli(config: &crate::config::AppConfig, args: &[String]) -
                 } else {
                     login_case::orphan_leftovers(c, &data_dir, &login, now)?
                 };
+                if cmd != "restore" {
+                    server::revoke_sso_invitations_for_login(c, &login, now)?;
+                }
                 let (n, action) = match cmd.as_str() {
                     "restore" => (server::clear_deletion(c, &login)?, "restore_user"),
                     "purged" => (server::forget_user(c, &login)?, "purge_user"),
@@ -378,7 +381,7 @@ mod tests {
     async fn server_db_forget_takes_every_spelling_in_both_modes() {
         assert_eq!(forget_in("lower").await, ["bob@example.com"]);
         assert_eq!(forget_in("exact").await, ["bob@example.com"], "unchanged");
-        let config: crate::config::AppConfig = figment::Figment::new().extract().unwrap();
+        let config = crate::config::AppConfig::test_defaults();
         assert_eq!(server_db_cli(&config, &["forget".into()]).await, 2);
     }
 

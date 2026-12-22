@@ -1,6 +1,7 @@
 import { afterEach, vi } from "vitest";
 import { resetI18nForTests } from "@/lib/i18n/runtime";
 import { refreshLayout } from "@/lib/layout";
+import { cancelAllConfirms } from "@/components/shared/confirmStore";
 
 // (No window in a test that runs with the node environment, e.g. the service worker.)
 if (typeof window !== "undefined" && !window.matchMedia) {
@@ -37,6 +38,8 @@ vi.mock("@testing-library/react", async (importOriginal) => {
 
 afterEach(() => {
   resetI18nForTests("en");
+  // A question a test left open would otherwise show in the next one.
+  cancelAllConfirms();
   // The layout (lib/layout) outlives a test: take it again from the matchMedia
   // the test's own afterEach put back (those run first), as a resize would.
   if (typeof window !== "undefined") refreshLayout();

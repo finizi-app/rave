@@ -1,8 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useMemo } from "react";
-import { createPortal } from "react-dom";
-import { AnimatePresence } from "framer-motion";
+import { useState, useRef, useEffect } from "react";
 import {
   ShieldCheck,
   ShieldOff,
@@ -12,7 +10,6 @@ import {
   Fingerprint,
   Plus,
   Trash2,
-  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
@@ -29,20 +26,21 @@ import {
 import { useServerCapability } from "@/hooks/usePgp";
 import { apiPost } from "@/lib/api";
 import { ChangePasswordCard } from "@/components/settings/ChangePasswordCard";
+import { SsoAccountLinkingCard } from "./SsoSettingsCard";
 import { SessionsSettings } from "./SessionsSettings";
 import { AppTokensSettings } from "./AppTokensSettings";
+import { WebdavSettings } from "./WebdavSettings";
+import { CaldavSettings } from "./CaldavSettings";
 import { SettingsLoading, SettingsPage, SettingsSection, StatusBadge } from "./SettingsUi";
 import { Button } from "@/components/ui/button";
-import { AnimatedDiv } from "@/lib/motion/AnimatedDiv";
-import { createFadeSlideVariants, createScaleFadeVariants } from "@/lib/motion/variants";
-import { useUiStore } from "@/stores/useUiStore";
+import { AlertDialog } from "@/components/ui/AlertDialog";
 import type {
   TotpSetupResponse,
   PasskeyRegisterBeginResponse,
   PasskeyRegisterCompleteResponse,
 } from "@/types/mfa";
 import { ApiRequestError } from "@/lib/apiErrors";
-import { prepareCreationOptions, prfSupport, serializeCreationCredential } from "@/lib/webauthn";
+import { enrolFailedKey, prepareCreationOptions, prfSupport, serializeCreationCredential } from "@/lib/webauthn";
 import { SecondFactorPasskeysCard } from "./SecondFactorPasskeysCard";
 import { SecurityReauthDialog } from "./ReauthDialog";
 import { securityCall } from "@/hooks/useReauth";
@@ -50,6 +48,7 @@ import { cn } from "@/lib/utils";
 import { useTranslations } from "@/lib/i18n";
 import { formatDate } from "@/lib/i18n/format";
 import { copyText } from "@/lib/clipboard";
+import { useAuthStore } from "@/stores/useAuthStore";
 
 type TotpStep = "idle" | "setup";
 type PkStep = "idle" | "naming" | "confirm_delete";
@@ -58,18 +57,10 @@ export function SecuritySettings() {
   const t = useTranslations("settings.security");
   const tc = useTranslations("common");
   const queryClient = useQueryClient();
-  const effectiveAnimationMode = useUiStore((s) => s.effectiveAnimationMode);
-  const overlayMotionProps = useMemo(
-    () => createFadeSlideVariants(effectiveAnimationMode, "y"),
-    [effectiveAnimationMode],
-  );
-  const contentMotionProps = useMemo(
-    () => createScaleFadeVariants(effectiveAnimationMode),
-    [effectiveAnimationMode],
-  );
 
   const { data: status, isLoading } = useMfaStatus();
   const canChangePassword = useServerCapability("password_change");
+  const ssoProvider = useAuthStore((s) => s.accounts.find((a) => a.id === s.activeAccountId)?.ssoProvider ?? null);
   const setup = useTotpSetup();
   const confirm = useTotpConfirm();
   const remove = useTotpDelete();
@@ -118,16 +109,6 @@ export function SecuritySettings() {
       codeInputRef.current.focus();
     }
   }, [step]);
-
-  // Close remove dialog on Escape
-  useEffect(() => {
-    if (!showRemoveDialog) return;
-    function handleKey(e: KeyboardEvent) {
-      if (e.key === "Escape") setShowRemoveDialog(false);
-    }
-    document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
-  }, [showRemoveDialog]);
 
   async function handleStartSetup() {
     try {
@@ -186,8 +167,8 @@ export function SecuritySettings() {
         cred = (await navigator.credentials.create({
           publicKey: prepareCreationOptions(begin.options.publicKey),
         })) as PublicKeyCredential;
-      } catch {
-        setPkError(t("passkeyCancelled"));
+      } catch (e) {
+        setPkError(t(enrolFailedKey(e)));
         setPkLoading(false);
         return;
       }
@@ -259,10 +240,20 @@ export function SecuritySettings() {
         title={t("signIn")}
         description={t("signInDescription")}
       >
-      {canChangePassword && (
+      {ssoProvider && (
+        <div role="status" className="rounded-md border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+          {t("ssoManaged")}
+        </div>
+      )}
+
+      {!ssoProvider && canChangePassword && (
         <ChangePasswordCard passkeyCount={passkeyCount} passkeyOnly={status?.passkey_only ?? false} />
       )}
 
+      <SsoAccountLinkingCard />
+
+      {!ssoProvider && (
+      <>
       {/* TOTP status card */}
       <div id="setting-authenticator" className="scroll-mt-6 p-4">
         <div className="flex items-start gap-3">
@@ -560,79 +551,32 @@ export function SecuritySettings() {
       </div>
 
       <SecondFactorPasskeysCard naming={sfNaming} onNamingChange={setSfNaming} totpEnabled={totpEnabled} />
+      </>
+      )}
 
       </SettingsSection>
+
 
       <SessionsSettings />
 
       <AppTokensSettings />
 
+      <WebdavSettings />
+
+      <CaldavSettings />
+
       <SecurityReauthDialog />
 
-      {/* TOTP removal dialog */}
-      {typeof document !== "undefined" &&
-        createPortal(
-          <AnimatePresence>
-            {showRemoveDialog && (
-              <div className="fixed inset-0 z-50 flex items-center justify-center">
-                <AnimatedDiv
-                  variants={overlayMotionProps}
-                  initial={overlayMotionProps.initial}
-                  animate={overlayMotionProps.animate}
-                  exit={overlayMotionProps.exit}
-                  className="absolute inset-0 bg-black/50"
-                  onClick={() => setShowRemoveDialog(false)}
-                />
-                <AnimatedDiv
-                  variants={contentMotionProps}
-                  initial={contentMotionProps.initial}
-                  animate={contentMotionProps.animate}
-                  exit={contentMotionProps.exit}
-                  className="relative z-10 w-full max-w-sm rounded-lg border border-border bg-background p-6 shadow-xl"
-                >
-                  <div className="flex items-center justify-between mb-4">
-                    <h2 className="text-base font-semibold">{t("disableTotpTitle")}</h2>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      onClick={() => setShowRemoveDialog(false)}
-                      className="text-muted-foreground"
-                      aria-label={tc("close")}
-                    >
-                      <X className="size-4" />
-                    </Button>
-                  </div>
-
-                  <p className="text-sm text-muted-foreground mb-4">
-                    {t("disableTotpDescription")}
-                  </p>
-
-                  <div className="space-y-4">
-                    <div className="flex gap-2">
-                      <Button
-                        variant="destructive"
-                        className="flex-1"
-                        onClick={handleRemove}
-                        disabled={remove.isPending}
-                      >
-                        {remove.isPending && <Loader2 className="size-4 animate-spin" />}
-                        {t("disable")}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        onClick={() => setShowRemoveDialog(false)}
-                        disabled={remove.isPending}
-                      >
-                        {tc("cancel")}
-                      </Button>
-                    </div>
-                  </div>
-                </AnimatedDiv>
-              </div>
-            )}
-          </AnimatePresence>,
-          document.body,
-        )}
+      <AlertDialog
+        open={showRemoveDialog}
+        onCancel={() => setShowRemoveDialog(false)}
+        title={t("disableTotpTitle")}
+        description={t("disableTotpDescription")}
+        destructive
+        confirmLabel={t("disable")}
+        onConfirm={() => void handleRemove()}
+        pending={remove.isPending}
+      />
     </SettingsPage>
   );
 }

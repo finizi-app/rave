@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     fn config(host: &str, port: u16, base: Option<&str>) -> AppConfig {
-        let mut c: AppConfig = figment::Figment::new().extract().unwrap();
+        let mut c = AppConfig::test_defaults();
         c.host = host.into();
         c.port = port;
         c.base_path = base.map(Into::into);

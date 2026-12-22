@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 import { translate } from "@/lib/i18n/runtime";
 import { isNativeApp, postToApp } from "@/lib/nativeBridge";
-import { stripRemoteResources } from "@/lib/remoteResources";
+import { stripMetaRefresh, stripRemoteResources } from "@/lib/remoteResources";
 
 export interface PrintableEmail {
   subject: string;
@@ -163,9 +163,3 @@ export function printEmail(email: PrintableEmail, options: PrintOptions = {}): P
   return "frame";
 }
 
-function stripMetaRefresh(html: string): string {
-  return html.replace(
-    /<meta\b[^>]*\bhttp-equiv\s*=\s*["']?refresh["']?[^>]*>/gi,
-    "<!-- blocked meta refresh -->",
-  );
-}

@@ -390,3 +390,35 @@ fn hostile_google_tasks_are_cut_or_refused() {
     assert!(todo.due.is_none() && todo.parent_uid.is_none());
     assert!(raw.len() < vtodo::MAX_RAW_BYTES);
 }
+
+#[tokio::test]
+async fn a_board_keeps_google_columns_in_rave_and_writes_done_to_google() {
+    use crate::tasks::board::{self, Spot};
+    let (f, mock) = fixture(standard(), Some(ALL_SCOPES)).await;
+    f.tasks().set_enabled(&f.pool, USER, 1, true, true).await.unwrap();
+    let b = Backends { caldav: None, google: Some(f.tasks()) };
+    let taxes = f.all().await.into_iter().find(|x| x.title == "File taxes").unwrap();
+    let list = taxes.list_id;
+    let calls = mock.lock().unwrap().calls.len();
+    // In progress: Google has no such status; nothing sent, the column kept in Rave, also over a sync.
+    let v = board::move_card(&b, &f.pool, USER, &taxes.id, "doing", Spot::default()).await.unwrap();
+    assert_eq!(v.cards.iter().find(|c| c.task.id == taxes.id).unwrap().column, "doing");
+    assert_eq!(mock.lock().unwrap().calls.len(), calls, "nothing asked of Google");
+    f.tasks().sync_account(&f.pool, USER, 1).await.unwrap();
+    let column = |v: &board::BoardView, title: &str| v.cards.iter().find(|c| c.task.title == title).unwrap().column.clone();
+    let v = db::pool::with_user_db(&f.pool, USER, move |c| board::load(c, list)).await.unwrap().unwrap();
+    assert_eq!(column(&v, "File taxes"), "doing");
+    // Done: completed at Google, notes and due as they were.
+    let v = board::move_card(&b, &f.pool, USER, &taxes.id, "done", Spot::default()).await.unwrap();
+    assert_eq!(column(&v, "File taxes"), "done");
+    {
+        let m = mock.lock().unwrap();
+        let t = &m.lists["L1"].1["t1"];
+        assert_eq!((t["status"].as_str(), t["notes"].as_str(), t["due"].as_str()), (Some("completed"), Some("Before May"), Some("2027-04-30T00:00:00.000Z")));
+    }
+    // Reopened at Google: back in To do (the status wins over the column Rave kept).
+    mock.lock().unwrap().task("L1", "t1", json!({ "title": "File taxes", "notes": "Before May", "status": "needsAction" }));
+    f.tasks().sync_account(&f.pool, USER, 1).await.unwrap();
+    let v = db::pool::with_user_db(&f.pool, USER, move |c| board::load(c, list)).await.unwrap().unwrap();
+    assert_eq!(column(&v, "File taxes"), "todo");
+}

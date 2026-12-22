@@ -105,6 +105,24 @@ pub async fn remove_recent(
     Ok(Json(v).into_response())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post};
+
+    Routes::new()
+        .route(
+            "/search/recent",
+            get(get_recent).post(add_recent),
+        )
+        .demo(Method::POST, Demo::Write)
+        .route("/search/recent/remove", post(remove_recent))
+        .demo(Method::POST, Demo::Write)
+        .authed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

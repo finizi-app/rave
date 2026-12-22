@@ -64,7 +64,7 @@ function FilterButton({ active, onClick, children, testId }: { active: boolean; 
       onClick={onClick}
       data-testid={testId}
       className={cn(
-        "rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+        "shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
         active ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
       )}
     >
@@ -246,7 +246,7 @@ export function RoomList({
           <h1 className="text-lg font-semibold">{t("title")}</h1>
           {actions}
         </div>
-        <div role="group" aria-label={t("filters")} className="flex flex-wrap gap-1.5">
+        <div role="group" aria-label={t("filters")} className="flex flex-wrap gap-1.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none]">
           <FilterButton active={filter === "people"} onClick={() => toggle("people")}>
             {t("people")}
           </FilterButton>
@@ -278,7 +278,7 @@ export function RoomList({
           ))}
         </div>
         {logins.length > 0 && (
-          <div role="group" aria-label={t("filterAccounts", { network: networkName(activeNetwork) })} className="flex flex-wrap gap-1.5 pl-2" data-testid="chat-login-filters">
+          <div role="group" aria-label={t("filterAccounts", { network: networkName(activeNetwork) })} className="flex flex-wrap gap-1.5 pl-2 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none]" data-testid="chat-login-filters">
             {logins.map((l) => (
               <FilterButton
                 key={l.key}
@@ -323,7 +323,7 @@ export function RoomList({
             }}
             placeholder={messageSearch ? t("searchPlaceholder") : t("filterPlaceholder")}
             aria-label={messageSearch ? t("searchPlaceholder") : t("filterPlaceholder")}
-            className="w-full rounded-md border border-border bg-background py-1.5 pl-8 pr-20 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 [&::-webkit-search-cancel-button]:hidden"
+            className={`w-full text-ellipsis rounded-md border border-border bg-background py-1.5 pl-8 ${query ? "pr-20" : "pr-9"} text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 [&::-webkit-search-cancel-button]:hidden`}
           />
           <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
             {current && (

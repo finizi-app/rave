@@ -4,7 +4,7 @@ import { useCallback, useState } from "react";
 import { Monitor, Moon, Sun } from "lucide-react";
 import { useDisplayPreferences, type ReadingPaneButtons } from "@/hooks/useDisplayPreferences";
 import { getDateFormat, setDateFormat, type DateFormat } from "@/lib/dateLocale";
-import { applyPalette } from "@/lib/palette";
+import { applyPalette, type PaletteId, type TextContrast, type Tint } from "@/lib/palette";
 import { runThemeSpreadTransition } from "@/lib/motion/theme-spread";
 import type { AnimationMode } from "@/lib/motion/config";
 import { useUiStore, type ThemeMode } from "@/stores/useUiStore";
@@ -61,14 +61,26 @@ export function AppearanceSettings() {
     save({ language });
   };
 
+  // Works with any palette: applied at once (text colours and the faded text
+  // classes), then saved with the account.
+  const changeTextContrast = (text_contrast: TextContrast) => {
+    applyPalette({
+      palette: (prefs?.palette ?? "rave") as PaletteId,
+      accent: prefs?.custom_accent ?? "#d9772b",
+      tint: (prefs?.custom_tint ?? "warm") as Tint,
+      contrast: text_contrast,
+    });
+    save({ text_contrast });
+  };
+
   const reset = () => {
     setDensity("comfortable");
     setTheme("system");
-    applyPalette({ palette: "rave", accent: prefs?.custom_accent ?? "#d9772b", tint: "warm" });
+    applyPalette({ palette: "rave", accent: prefs?.custom_accent ?? "#d9772b", tint: "warm", contrast: "standard" });
     const dateChanges = dateFormat !== "browser";
     void setLanguagePref("auto");
     save(
-      { density: "comfortable", theme: "system", language: "auto", animation_mode: null, palette: "rave", date_format: "browser", reading_pane_buttons: "auto" },
+      { density: "comfortable", theme: "system", language: "auto", animation_mode: null, palette: "rave", text_contrast: "standard", date_format: "browser", reading_pane_buttons: "auto" },
       dateChanges
         ? () => {
             setDateFormat("browser");
@@ -99,6 +111,17 @@ export function AppearanceSettings() {
         <SettingsBlock id="setting-palette" label={t("colours")} description={t("coloursDescription")}>
           <PalettePicker prefs={prefs} />
         </SettingsBlock>
+        <SettingsRow id="setting-text-contrast" label={t("textContrast")} description={t("textContrastDescription")}>
+          <SegmentedControl<TextContrast>
+            ariaLabel={t("textContrast")}
+            value={prefs.text_contrast === "high" ? "high" : "standard"}
+            options={[
+              { value: "standard", label: t("textContrastStandard") },
+              { value: "high", label: t("textContrastHigh") },
+            ]}
+            onChange={changeTextContrast}
+          />
+        </SettingsRow>
       </SettingsSection>
 
       <SettingsSection title={t("layoutSection")}>

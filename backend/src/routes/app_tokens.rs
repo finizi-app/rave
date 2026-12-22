@@ -2,10 +2,17 @@
 //!
 //! - `GET /api/tokens`: the signed-in user's tokens (never a secret), each
 //!   with `expired` (an agent token unused for 90 days no longer works).
-//! - `POST /api/tokens` `{name, scope?}`: make a badge token, or
+//! - `POST /api/tokens` `{name, scope?}`: make a badge token (`scope`
+//!   absent or `unread:read`), an app password (`files:webdav` with
+//!   `FILES_ENABLED`, `calendar:dav` with `CALDAV_SERVER_ENABLED`, or both
+//!   space-separated on one token; never in the demo; see `crate::webdav`
+//!   and `crate::caldav_server`), or
 //!   `{name, scopes: [...]}` an MCP token for AI agents (`crate::mcp`; scopes
 //!   from `app_tokens::MCP_SCOPES`, refused when `MCP_ENABLED` is off). The
-//!   token is in this response only (`Cache-Control: no-store`).
+//!   token is in this response only (`Cache-Control: no-store`). An app
+//!   password, or an MCP token with `files.write`, needs a recent
+//!   re-authentication (`POST /api/mfa/reauth`): both can change or delete
+//!   the user's files or calendars.
 //! - `PATCH /api/tokens/{id}` `{scopes: [...]}`: change an MCP token's
 //!   scopes (never a badge token's). Adding a scope needs a recent
 //!   re-authentication (`POST /api/mfa/reauth`, as for sign-in changes);
@@ -13,11 +20,12 @@
 //! - `DELETE /api/tokens/{id}`: revoke one; an open badge stream with it ends.
 //!
 //! Tokens are also revoked when an administrator disables the user, resets
-//! their password or deletes their data (`users::shutdown`). Not when the
-//! user changes their own password: a badge token reads only the unread
-//! count, is listed and revoked on the same page, and a password change would
-//! otherwise silently break the badge script on every desktop. MCP tokens do
-//! read mail, so a password change revokes those (`routes::auth`).
+//! their password or deletes their data (`users::shutdown`). A badge token
+//! survives the user's own password change: it reads only the unread count,
+//! is listed and revoked on the same page, and a password change would
+//! otherwise silently break the badge script on every desktop. MCP tokens
+//! read mail and WebDAV app passwords read and change files, so a password
+//! change revokes those (`routes::auth`).
 
 use std::sync::Arc;
 
@@ -50,6 +58,11 @@ pub async fn list_tokens(
     Ok(Json(serde_json::json!({ "tokens": tokens })).into_response())
 }
 
+/// The refusal of a Files scope on a server without Files.
+const FILES_OFF: &str = "Files are not enabled on this server";
+const NOTES_OFF: &str = "Notes are not enabled on this server";
+const CALDAV_OFF: &str = "Calendars on your phone (CalDAV) are not enabled on this server";
+
 #[derive(Deserialize)]
 pub struct CreateTokenRequest {
     pub name: String,
@@ -60,10 +73,18 @@ pub struct CreateTokenRequest {
     pub scopes: Option<Vec<String>>,
 }
 
+/// Whether a new token with `scope` needs the user to have signed in again
+/// lately: it can change or delete their files or calendars (an app
+/// password, an agent with `files.write`).
+fn create_needs_reauth(scope: &str) -> bool {
+    app_tokens::is_app_password(scope) || app_tokens::has_scope(scope, app_tokens::SCOPE_FILES_WRITE)
+}
+
 pub async fn create_token(
     Extension(session): Extension<SessionState>,
     Extension(server_db): Extension<Arc<ServerDb>>,
     Extension(config): Extension<Arc<crate::config::AppConfig>>,
+    Extension(admin): Extension<Arc<AdminState>>,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Response, AppError> {
     let name = req.name.trim().to_string();
@@ -82,6 +103,12 @@ pub async fn create_token(
                 return Err(AppError::BadRequest("Give either scope or scopes".into()));
             }
             let list = app_tokens::mcp_scope_list(&scopes).map_err(AppError::BadRequest)?;
+            if !config.files_enabled && list.split(' ').any(|s| s.starts_with("files.")) {
+                return Err(AppError::BadRequest(FILES_OFF.into()));
+            }
+            if !config.notebook_on() && list.split(' ').any(|s| s.starts_with("notes.")) {
+                return Err(AppError::BadRequest(NOTES_OFF.into()));
+            }
             // Chat scopes only where the user is offered chat.
             #[cfg(feature = "matrix")]
             if list.split(' ').any(|s| s.starts_with("chat."))
@@ -93,12 +120,33 @@ pub async fn create_token(
         }
         None => {
             let scope = req.scope.unwrap_or_else(|| app_tokens::SCOPE_UNREAD.to_string());
-            if scope != app_tokens::SCOPE_UNREAD {
-                return Err(AppError::BadRequest(format!("Unknown scope; only {} is offered", app_tokens::SCOPE_UNREAD)));
+            if scope.trim() == app_tokens::SCOPE_UNREAD {
+                app_tokens::SCOPE_UNREAD.to_string()
+            } else {
+                // App passwords: files:webdav, calendar:dav or both on one
+                // token (one DAVx⁵ account syncing both), each only where
+                // its part of /dav/ answers.
+                let list = app_tokens::dav_scope_list(&scope).map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "Unknown scope; {}, {} or {} is offered",
+                        app_tokens::SCOPE_UNREAD,
+                        app_tokens::SCOPE_FILES_WEBDAV,
+                        app_tokens::SCOPE_CALENDAR_DAV
+                    ))
+                })?;
+                if app_tokens::is_webdav(&list) && (!config.files_enabled || config.demo.mode) {
+                    return Err(AppError::BadRequest(FILES_OFF.into()));
+                }
+                if app_tokens::is_caldav(&list) && !config.caldav_server_on() {
+                    return Err(AppError::BadRequest(CALDAV_OFF.into()));
+                }
+                list
             }
-            scope
         }
     };
+    if create_needs_reauth(&scope) && !admin.session_recently_authenticated(&session) {
+        return Ok(json_error(StatusCode::UNAUTHORIZED, codes::REAUTH_REQUIRED, "Enter your password again to continue"));
+    }
 
     let minted = app_tokens::mint();
     let now = chrono::Utc::now().timestamp();
@@ -135,6 +183,8 @@ pub async fn create_token(
         "created_at": now,
         "last_used_at": null,
         "token": minted.token,
+        // The user name a WebDAV client signs in with (with the token as its password).
+        "login": session.email,
     });
     let mut resp = (StatusCode::CREATED, Json(body)).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -184,6 +234,14 @@ pub async fn update_token(
     if !app_tokens::is_mcp(&stored.scope) {
         return Err(AppError::BadRequest("Only an agent token's permissions can be changed".into()));
     }
+    // New Files scopes only with Files on (as when creating).
+    if !config.files_enabled && scope.split(' ').any(|s| s.starts_with("files.") && !stored.scope.split(' ').any(|o| o == s)) {
+        return Err(AppError::BadRequest(FILES_OFF.into()));
+    }
+    // New notes scopes only with Notes on.
+    if !config.notebook_on() && scope.split(' ').any(|s| s.starts_with("notes.") && !stored.scope.split(' ').any(|o| o == s)) {
+        return Err(AppError::BadRequest(NOTES_OFF.into()));
+    }
     // New chat scopes only where the user is offered chat (as when creating).
     #[cfg(feature = "matrix")]
     if scope.split(' ').any(|s| s.starts_with("chat.") && !stored.scope.split(' ').any(|o| o == s))
@@ -195,7 +253,7 @@ pub async fn update_token(
     if stored.scope == scope {
         return Ok(Json(unchanged).into_response());
     }
-    if app_tokens::widens(&stored.scope, &scope) && !admin.recently_authenticated(&session.account_id) {
+    if app_tokens::widens(&stored.scope, &scope) && !admin.session_recently_authenticated(&session) {
         return Ok(json_error(StatusCode::UNAUTHORIZED, codes::REAUTH_REQUIRED, "Enter your password again to continue"));
     }
     let (user_hash, token_id, old, new) = (session.user_hash.clone(), id.clone(), stored.scope.clone(), scope.clone());
@@ -237,3 +295,16 @@ async fn audit_scope_change(pool: &crate::db::pool::DbPoolManager, user_hash: &s
 
 /// The activity log's name for a change of a token's scopes (not a tool).
 pub const SCOPES_CHANGED: &str = "scopes_changed";
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, patch};
+
+    Routes::new()
+        .route("/tokens", get(list_tokens).post(create_token))
+        .demo_hidden()
+        .route("/tokens/{id}", patch(update_token).delete(revoke_token))
+        .demo_hidden()
+        .authed()
+}

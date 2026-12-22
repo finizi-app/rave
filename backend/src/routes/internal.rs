@@ -435,10 +435,13 @@ async fn create_fetch_account(
         smtp_host: config.smtp_host.clone().unwrap_or_default(),
         smtp_port: config.smtp_port,
         smtp_tls: config.tls_enabled,
+        created_at: chrono::Utc::now().timestamp_millis(),
         last_accessed: std::time::Instant::now(),
         timeout_override: None,
         folder_key,
         auth_method: AuthMethod::Password,
+        local_step_up: None,
+        // A machine-to-machine session belongs to no b4b session.
         sid: None,
     };
     match fetch_accounts::create_account(&fetch, &config, &services.smtp_client, &session, body.account).await {
@@ -464,7 +467,7 @@ async fn list_fetch_accounts(
     let Some(user_hash) = config_user_hash(&services, &login).await else {
         return (StatusCode::NOT_FOUND, Json(json!({"code": "user_not_found"}))).into_response();
     };
-    match crate::routes::fetch_accounts::list_views(&services.db_pool_manager, &user_hash).await {
+    match crate::routes::fetch_accounts::list_views(&services.db_pool_manager, &user_hash, None).await {
         Ok(accounts) => Json(json!({"accounts": accounts})).into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,

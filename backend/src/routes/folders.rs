@@ -37,6 +37,32 @@ struct FolderEntry {
     unread_count: u32,
     /// Top N most recent messages, ready to seed the client cache.
     recent_messages: Vec<MessageSummary>,
+    /// With the previews: the folder's conversations, counted as its list
+    /// counts them (`total_count` counts messages), for the seeded list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    thread_total: Option<u32>,
+    /// In a shared mailbox (Administration → Shared mailboxes): which one,
+    /// the folder's place in it and what this member may do there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    shared: Option<SharedFolder>,
+}
+
+/// A shared mailbox folder's extras in `GET /api/folders`.
+#[derive(Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+struct SharedFolder {
+    mailbox_id: i64,
+    mailbox_name: String,
+    /// `inbox`, `sent`, `drafts`, `junk`, `trash` or `archive`; none for
+    /// the mailbox's other folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    kind: Option<&'static str>,
+    /// `read` or `send` (the member's role).
+    rights: &'static str,
 }
 
 /// How many seconds the folder list cache is considered fresh.
@@ -65,6 +91,7 @@ pub async fn list_folders(
     Extension(session): Extension<SessionState>,
     Extension(imap_client): Extension<Arc<dyn ImapClient>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
+    Extension(server_db): Extension<Arc<db::server::ServerDb>>,
     axum::extract::Query(query): axum::extract::Query<ListFoldersQuery>,
 ) -> Result<Response, AppError> {
     let want_previews = query.previews;
@@ -78,11 +105,14 @@ pub async fn list_folders(
     if !cache_fresh {
         let creds = session.imap_creds();
 
-        // Fetch folders from IMAP server.
-        let imap_folders = imap_client
+        // Fetch folders from IMAP server. A shared mailbox's folders only
+        // for its members (Rave's check, not only Dovecot's: a member being
+        // removed is refused before the mail server caught up).
+        let mut imap_folders = imap_client
             .list_folders(&creds)
             .await
             .map_err(|e| AppError::ServiceUnavailable(format!("IMAP error: {e}")))?;
+        imap_folders.retain(|f| crate::shared_mailbox::guard(&session.email, &f.name).is_ok());
 
         let flags: Vec<(String, String)> =
             imap_folders.iter().map(|f| (f.name.clone(), f.attributes.join(","))).collect();
@@ -117,7 +147,7 @@ pub async fn list_folders(
 
     struct FoldersPage {
         cached: Vec<db::folders::CachedFolder>,
-        folder_previews: Vec<(String, Vec<db::messages::ThreadedMessage>)>,
+        folder_previews: Vec<(Vec<db::messages::ThreadedMessage>, Option<u32>)>,
         tags_map: std::collections::HashMap<(u32, String), Vec<db::tags::MessageTag>>,
     }
 
@@ -129,20 +159,21 @@ pub async fn list_folders(
         let cached = db::folders::get_all_folders(conn)?;
 
         // Fetch threaded message previews for every folder, then batch-fetch their tags.
-        let mut folder_previews: Vec<(String, Vec<db::messages::ThreadedMessage>)> = Vec::new();
+        let mut folder_previews: Vec<(Vec<db::messages::ThreadedMessage>, Option<u32>)> = Vec::new();
         for f in &cached {
             let previews = if want_previews {
-                db::messages::get_threaded_messages(conn, &f.name, 0, FOLDER_PREVIEW_LIMIT)?
+                let previews = db::messages::get_threaded_messages(conn, &f.name, 0, FOLDER_PREVIEW_LIMIT)?;
+                (previews, Some(db::messages::count_threads(conn, &f.name)?))
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
-            folder_previews.push((f.name.clone(), previews));
+            folder_previews.push(previews);
         }
 
         // One tags lookup covering all preview messages across all folders.
         let all_refs: Vec<(u32, &str, &str)> = folder_previews
             .iter()
-            .flat_map(|(_, msgs)| msgs.iter().map(|t| (t.msg.uid, t.msg.folder.as_str(), t.msg.flags.as_str())))
+            .flat_map(|(msgs, _)| msgs.iter().map(|t| (t.msg.uid, t.msg.folder.as_str(), t.msg.flags.as_str())))
             .collect();
         let tags_map = db::tags::get_tags_for_messages(conn, &all_refs).unwrap_or_default();
 
@@ -152,11 +183,27 @@ pub async fn list_folders(
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
     let cipher = crate::folder_cipher::FolderCipher::new(&session.folder_key);
+    let memberships = if cached.iter().any(|f| crate::shared_mailbox::is_shared(&f.name)) {
+        crate::shared_mailbox::memberships(&server_db, &session.email).await.map_err(AppError::InternalError)?
+    } else {
+        Vec::new()
+    };
+    let shared_of = |name: &str| {
+        let root = crate::shared_mailbox::root_of(name)?;
+        let role = memberships.iter().find(|(r, _)| r.owner == root.owner).map(|(_, role)| *role)?;
+        Some(SharedFolder {
+            mailbox_id: root.mailbox_id,
+            kind: root.kind_of(name).map(|k| k.as_str()),
+            mailbox_name: root.name,
+            rights: role.as_str(),
+        })
+    };
 
     let folders: Vec<FolderEntry> = cached
         .into_iter()
         .zip(folder_previews)
-        .map(|(f, (_, previews))| {
+        .filter(|(f, _)| !crate::shared_mailbox::is_shared(&f.name) || shared_of(&f.name).is_some())
+        .map(|(f, (previews, thread_total))| {
             let attributes: Vec<String> = if f.flags.is_empty() {
                 vec![]
             } else {
@@ -191,6 +238,7 @@ pub async fn list_folders(
                 })
                 .collect();
             FolderEntry {
+                shared: shared_of(&f.name),
                 id: cipher.encrypt(&f.name),
                 name: f.name,
                 delimiter: f.delimiter,
@@ -199,9 +247,36 @@ pub async fn list_folders(
                 total_count: f.total_count,
                 unread_count: f.unread_count,
                 recent_messages,
+                thread_total,
             }
         })
         .collect();
 
     Ok(Json(FoldersResponse { folders }).into_response())
+}
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, patch};
+
+    Routes::new()
+        .route(
+            "/folders",
+            get(list_folders).post(super::folder_mgmt::create_folder),
+        )
+        .demo_capped(Method::POST, Demo::Write, "folders", 60)
+        .route(
+            "/folders/{name}",
+            patch(super::folder_mgmt::rename_folder).delete(super::folder_mgmt::delete_folder),
+        )
+        .demo(Method::PATCH, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        .route(
+            "/folders/{name}/subscribe",
+            patch(super::folder_mgmt::subscribe_folder),
+        )
+        .demo(Method::PATCH, Demo::Write)
+        .authed()
 }

@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { useTranslations } from "@/lib/i18n";
 import { UnreadBadge } from "@/components/mail/UnreadBadge";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
 
 const PRESET_COLORS = TAG_COLORS;
 
@@ -108,11 +109,11 @@ export function TagSection() {
   const rows = useMemo(() => flattenTagTree(buildTagTree(shown), collapsed), [shown, collapsed]);
   const job = runningJob(jobs?.jobs);
 
-  const deleteOne = (tag: Tag) => {
+  const deleteOne = async (tag: Tag) => {
     // The tag is an IMAP keyword: deleting it takes it off all its
     // messages on the server (in every folder, also ones Rave hasn't
     // loaded), so other mail programs lose it too.
-    if (tag.message_count > 0 && !window.confirm(t("confirmDelete", { name: tag.name, count: tag.message_count }))) {
+    if (tag.message_count > 0 && !(await confirmDialog({ message: t("confirmDelete", { name: tag.name, count: tag.message_count }), confirmLabel: tc("delete"), destructive: true }))) {
       return;
     }
     deleteTag.mutate(tag.id, {
@@ -183,7 +184,7 @@ export function TagSection() {
           tabIndex={-1}
           onClick={(e) => {
             e.stopPropagation();
-            deleteOne(tag);
+            void deleteOne(tag);
           }}
           className="hidden rounded p-0.5 text-muted-foreground hover:text-destructive group-hover:block"
           title={t("deleteTag")}

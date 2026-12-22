@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerStatus } from "@/hooks/useStatus";
 import { StatusSettings, RELEASES_URL } from "../StatusSettings";
+import { answerConfirm } from "@/test/confirm";
+import { useUiStore } from "@/stores/useUiStore";
 
 const h = vi.hoisted(() => ({
   rebuild: vi.fn(),
@@ -59,14 +61,30 @@ describe("StatusSettings", () => {
     expect(screen.getByRole("link", { name: /Open on GitHub/ }).getAttribute("href")).toBe(RELEASES_URL);
   });
 
-  it("rebuilds the search index only after confirming", () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  it("links each connected account to its Activity log", () => {
+    h.status = {
+      ...status(),
+      other_accounts: [
+        { id: 3, name: "Work", enabled: true, last_ok_at: now - 60, last_error: null, last_error_code: null, last_error_at: null, fetched_today: 4, not_delivered: 0, last_not_delivered: null },
+      ],
+    };
+    renderIt();
+    const link = screen.getByTestId("activity-link-3");
+    expect(link.getAttribute("href")).toBe("#/settings/activity?source=account:3");
+    fireEvent.click(link);
+    expect(useUiStore.getState().viewMode).toBe("settings");
+    expect(useUiStore.getState().settingsTab).toBe("activity");
+    expect(useUiStore.getState().settingsQuery).toBe("source=account:3");
+  });
+
+  it("rebuilds the search index only after confirming", async () => {
     renderIt();
     const button = screen.getByRole("button", { name: /Rebuild search index/ });
     fireEvent.click(button);
+    expect(await answerConfirm("Cancel")).toMatch(/^Rebuild the search index\?/);
     expect(h.rebuild).not.toHaveBeenCalled();
     fireEvent.click(button);
-    expect(confirm).toHaveBeenCalledTimes(2);
+    await answerConfirm("Rebuild search index");
     expect(h.rebuild).toHaveBeenCalled();
   });
 
@@ -78,11 +96,11 @@ describe("StatusSettings", () => {
   });
 
   it("clears the local cache and reloads after confirming", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     const reload = vi.fn();
     vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, reload } as Location);
     renderIt();
     fireEvent.click(screen.getByRole("button", { name: /Clear local cache/ }));
+    await answerConfirm("Clear local cache");
     await waitFor(() => expect(reload).toHaveBeenCalled());
     expect(h.clear).toHaveBeenCalled();
   });
@@ -90,46 +108,73 @@ describe("StatusSettings", () => {
   it("shows attachment indexing and whether the mail server is still searched", () => {
     h.status = {
       ...status(),
+      sign_in: [],
       search: {
-        tika: "connected",
+        builtin_text: true,
         attachments: { messages: 400, done: 150, failed: 2, retrying: 1, attachments: 230 },
         ocr: true,
+        builtin_ocr: true,
+        ocr_langs: "eng+swe",
         recheck: { checked: 120, requeued: 7 },
+        files_text: { files: 120, pending: 35, with_text: 80 },
         server_search: "auto",
         index_complete: false,
       },
     };
     const { unmount } = renderIt();
-    expect(screen.getByText(/Scanned pages and images are read too \(OCR\)\./)).toBeDefined();
+    expect(screen.getByText("Read by Rave")).toBeDefined();
+    expect(screen.getByText(/read by Rave itself\..*read by Rave itself \(built-in OCR\)\./)).toBeDefined();
+    expect(screen.getByText(/OCR languages: eng, swe\./)).toBeDefined();
+    expect(screen.getByText(/Files: 35 of 120 files are waiting to have their text read for search\./)).toBeDefined();
     expect(screen.getByText(/looking for attachments to read again \(120 of 400 messages checked, 7 queued\)/)).toBeDefined();
-    expect(screen.getByText("Tika connected")).toBeDefined();
     expect(screen.getByText(/150 of 400 messages with attachments read, 230 attachments indexed/)).toBeDefined();
     expect(screen.getByText(/2 could not be read\. 1 will be tried again\./)).toBeDefined();
     expect(screen.getByText("Also asked until Rave's own index covers the mailbox")).toBeDefined();
+    // Tika is gone: nothing about it, not even for administrators.
+    expect(screen.queryByText(/Tika/)).toBeNull();
     unmount();
 
     h.status = {
       ...status(),
       search: {
-        tika: "unreachable",
+        builtin_text: true,
         attachments: { messages: 400, done: 400, failed: 0, retrying: 0, attachments: 512 },
+        files_text: { files: 9, pending: 0, with_text: 7 },
         server_search: "auto",
         index_complete: true,
       },
     };
     const second = renderIt();
-    expect(screen.getByText("Tika unreachable")).toBeDefined();
+    expect(screen.getByText(/Files: all 9 files have been read, 7 of them with text that search finds\./)).toBeDefined();
     expect(screen.getByText(/All 400 messages with attachments read, 512 attachments indexed/)).toBeDefined();
+    expect(screen.queryByText(/Scanned pages and images/)).toBeNull();
     expect(screen.getByText("Not needed")).toBeDefined();
     second.unmount();
 
-    h.status = { ...status(), search: { tika: "off", attachments: null, server_search: "off", index_complete: false } };
+    // Only the built-in OCR reads attachments.
+    h.status = {
+      ...status(),
+      search: {
+        builtin_text: false,
+        attachments: { messages: 40, done: 40, failed: 0, retrying: 0, attachments: 12 },
+        ocr: true,
+        builtin_ocr: true,
+        server_search: "auto",
+        index_complete: true,
+      },
+    };
+    const third = renderIt();
+    expect(screen.getByText("Built-in OCR")).toBeDefined();
+    expect(screen.queryByText("Read by Rave")).toBeNull();
+    third.unmount();
+
+    h.status = { ...status(), search: { attachments: null, server_search: "off", index_complete: false } };
     renderIt();
-    expect(screen.getByText(/Not set up on this server \(TIKA_URL\)/)).toBeDefined();
+    expect(screen.getByText(/Attachment contents are not read on this server/)).toBeDefined();
     expect(screen.getByText("Not used (SERVER_SEARCH=off)")).toBeDefined();
   });
 
-  it("shows the body cache and reclaims space after confirming", () => {
+  it("shows the body cache and reclaims space after confirming", async () => {
     h.status = status({
       body_cache: {
         recent_days: 30,
@@ -142,15 +187,15 @@ describe("StatusSettings", () => {
         reclaim: null,
       },
     });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
     renderIt();
     expect(screen.getByText(/40\.0 MB kept\. Mail from the last 30 days and mail opened in the last 14 days stays/)).toBeDefined();
     expect(screen.getByText(/12 still to be read for the search index/)).toBeDefined();
     const button = screen.getByRole("button", { name: "Reclaim 3.00 GB" });
     fireEvent.click(button);
+    expect(await answerConfirm("Cancel")).toMatch(/needs about 2\.00 GB of free disk space/);
     expect(h.reclaim).not.toHaveBeenCalled();
-    expect(confirm.mock.calls[0][0]).toMatch(/needs about 2\.00 GB of free disk space/);
     fireEvent.click(button);
+    await answerConfirm("Reclaim 3.00 GB");
     expect(h.reclaim).toHaveBeenCalled();
   });
 
@@ -226,5 +271,47 @@ describe("StatusSettings", () => {
     renderIt();
     expect(screen.getByText("Reconnecting")).toBeDefined();
     expect(screen.getByText(/connection refused/)).toBeDefined();
+  });
+
+  it("shows administrators which sign-ins are offered, and why not", () => {
+    h.status = {
+      ...status(),
+      sign_in: [
+        { provider: "google", state: "incomplete", missing: ["GOOGLE_REDIRECT_URI"], redirect_var: "GOOGLE_REDIRECT_URI", redirect_problem: null },
+        { provider: "microsoft", state: "offered", missing: [], redirect_var: "MICROSOFT_REDIRECT_URI", redirect_problem: null },
+      ],
+    };
+    renderIt();
+    expect(screen.getByText("Sign in with Google / Microsoft")).toBeDefined();
+    expect(screen.getByText("Google")).toBeDefined();
+    expect(screen.getByText("Not offered")).toBeDefined();
+    expect(screen.getByText("Half set up, so not offered: missing GOOGLE_REDIRECT_URI.")).toBeDefined();
+    expect(screen.getByText("Microsoft")).toBeDefined();
+    expect(screen.getByText("Offered")).toBeDefined();
+    expect(screen.getByText("Offered when connecting accounts and calendars.")).toBeDefined();
+  });
+
+  it("names a redirect URI the provider would refuse, and a provider not set up", () => {
+    h.status = {
+      ...status(),
+      sign_in: [
+        { provider: "google", state: "incomplete", missing: ["GOOGLE_CLIENT_SECRET"], redirect_var: "GOOGLE_REDIRECT_URI", redirect_problem: "no_host" },
+        { provider: "microsoft", state: "off", missing: [], redirect_var: "MICROSOFT_REDIRECT_URI", redirect_problem: null },
+      ],
+    };
+    renderIt();
+    expect(
+      screen.getByText("Half set up, so not offered: missing GOOGLE_CLIENT_SECRET; GOOGLE_REDIRECT_URI has no host (is RAVE_DOMAIN empty?)."),
+    ).toBeDefined();
+    expect(screen.getByText("Not set up")).toBeDefined();
+    expect(
+      screen.getByText("Not set up on this server: none of MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET is set."),
+    ).toBeDefined();
+  });
+
+  it("has no sign-in section for others than administrators", () => {
+    h.status = { ...status(), sign_in: null };
+    renderIt();
+    expect(screen.queryByText("Sign in with Google / Microsoft")).toBeNull();
   });
 });

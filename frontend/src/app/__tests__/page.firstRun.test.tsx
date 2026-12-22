@@ -12,7 +12,7 @@ const { apiPost, apiGet, router } = vi.hoisted(() => ({
   router: { replace: vi.fn(), push: vi.fn() },
 }));
 
-vi.mock("next/navigation", () => ({ useRouter: () => router }));
+vi.mock("next/navigation", () => ({ useRouter: () => router, useSearchParams: () => new URLSearchParams(window.location.search) }));
 vi.mock("@/lib/api", () => ({
   apiPost,
   apiGet,

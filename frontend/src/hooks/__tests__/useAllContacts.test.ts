@@ -83,6 +83,17 @@ describe("filterContacts", () => {
     expect(ids("70 123")).toEqual(["c"]);
   });
 
+  it("matches the notes and the postal address", () => {
+    const more = indexContacts([
+      contact("d", "Dora", { notes: "My wife's sister" }),
+      contact("e", "Erik", { addresses: [{ street: "Storgatan 1", city: "Uppsala", region: "", postal_code: "753 20", country: "", types: [] }] }),
+    ]);
+    const found = (q: string) => filterContacts(more, q).map((r) => r.contact.id);
+    expect(found("wife")).toEqual(["d"]);
+    expect(found("uppsala")).toEqual(["e"]);
+    expect(found("753 20")).toEqual(["e"]);
+  });
+
   it("is everyone for an empty search and no one for no match", () => {
     expect(ids("  ")).toEqual(["a", "b", "c"]);
     expect(ids("nobody")).toEqual([]);

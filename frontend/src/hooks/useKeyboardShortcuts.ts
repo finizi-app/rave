@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useCallback, useMemo, useRef } from "react";
-import { useUiStore } from "@/stores/useUiStore";
+import { useUiStore, type OpenedBy } from "@/stores/useUiStore";
 import { useUpdateFlags, useMessages } from "@/hooks/useMessages";
 import { messageSelectionKey, selectsAcrossFolders } from "@/lib/messageSelection";
 import { useTagMessages } from "@/hooks/useTags";
@@ -11,10 +11,12 @@ import { useReplyToOpenMessage } from "@/hooks/useReplyToOpenMessage";
 import { isValidCommittedSearch, normalizeSearchQuery } from "@/lib/search-parser";
 import type { MessageHeader } from "@/types/message";
 import { useComposeStore } from "@/stores/useComposeStore";
-import { createMatcher, isTypingTarget } from "@/lib/shortcuts/engine";
-import { ALLOWED_WHILE_TYPING, resolveBindings, type ShortcutAction } from "@/lib/shortcuts/presets";
+import { createMatcher, eventMatchesAny, isMacPlatform, isTypingTarget } from "@/lib/shortcuts/engine";
+import { ALLOWED_WHILE_TYPING, NOTES_ONLY, type ShortcutAction } from "@/lib/shortcuts/presets";
+import { useShortcutBindings } from "@/lib/shortcuts/useShortcutBindings";
 import { runLastUndo, runShortcutHandler } from "@/lib/shortcuts/handlers";
 import { snoozedFolderName } from "@/lib/snoozedFolder";
+import { focusMailSearch } from "@/lib/crossView";
 import { useConversationRowsStore } from "@/stores/useConversationRowsStore";
 
 /** Focus the settings search on screen; on a phone's tab page, go to the list first. */
@@ -43,12 +45,12 @@ function isPressable(el: Element | null): boolean {
 const MAIL_ONLY = new Set<ShortcutAction>([
   "reply", "replyAll", "forward", "next", "prev", "nextInThread", "prevInThread", "open", "archive",
   "archivePrev", "archiveNext", "delete", "spam", "star", "markRead", "markUnread", "toggleRead",
-  "moveTo", "label", "snooze", "makeTask", "select", "selectAll", "selectNone", "selectRead", "selectUnread",
+  "moveTo", "label", "snooze", "mute", "makeTask", "select", "selectAll", "selectNone", "selectRead", "selectUnread",
   "selectStarred", "selectUnstarred",
 ]);
 
 /** While messages are selected, these act on the selection instead of the open message. */
-const BULK_ACTIONS = new Set<ShortcutAction>(["archive", "delete", "star", "markRead", "markUnread", "moveTo", "label", "snooze"]);
+const BULK_ACTIONS = new Set<ShortcutAction>(["archive", "delete", "star", "markRead", "markUnread", "moveTo", "label", "snooze", "mute"]);
 
 type Target = { folder: string; uid: number };
 
@@ -58,7 +60,7 @@ type Target = { folder: string; uid: number };
  * an action bar does run that bar's own code (lib/shortcuts/handlers.ts).
  */
 export function useKeyboardShortcuts() {
-  const preset = useUiStore((s) => s.shortcutPreset);
+  const bindings = useShortcutBindings();
   const activeFolder = useUiStore((s) => s.activeFolder);
   const scope = useListScope();
   const activeTagId = useUiStore((s) => s.activeTagId);
@@ -85,12 +87,12 @@ export function useKeyboardShortcuts() {
   }, [activeTagId, tagData, data?.pages, isPlaceholderData]);
 
   const selectSearchResult = useCallback(
-    (result: Target) => {
+    (result: Target, openedBy: OpenedBy = "open") => {
       // A selection in the results stays (its keys carry each hit's folder).
       const kept = useUiStore.getState().selectedMessageUids;
       setActiveFolder(result.folder);
       if (kept.length > 0) useUiStore.getState().selectAllMessages(kept);
-      selectMessage(result.uid);
+      selectMessage(result.uid, undefined, openedBy);
       (document.activeElement as HTMLElement)?.blur?.();
       useUiStore.getState().setKeyboardNav(true);
     },
@@ -150,18 +152,20 @@ export function useKeyboardShortcuts() {
   );
 
   const goTo = useCallback(
-    (target: Target | null) => {
+    // openedBy "step" for j/k and the arrows (and archive-then-next): with "On
+    // open" the message waits a moment before it is marked read; Enter opens.
+    (target: Target | null, openedBy: OpenedBy) => {
       if (!target) return;
       if (hasActiveSearch) {
         // A hit, or a message listed under one (useConversationRowsStore.searchOrder).
         const onScreen =
           searchResults.some((x) => x.folder_name === target.folder && x.uid === target.uid) ||
           !!useConversationRowsStore.getState().searchOrder?.some((x) => x.folder === target.folder && x.uid === target.uid);
-        if (onScreen) selectSearchResult(target);
+        if (onScreen) selectSearchResult(target, openedBy);
         return;
       }
-      if (activeTagId) selectMessage(target.uid, target.folder);
-      else selectMessage(target.uid);
+      if (activeTagId) selectMessage(target.uid, target.folder, openedBy);
+      else selectMessage(target.uid, undefined, openedBy);
       (document.activeElement as HTMLElement)?.blur?.();
       useUiStore.getState().setKeyboardNav(true);
     },
@@ -176,8 +180,8 @@ export function useKeyboardShortcuts() {
   });
 
   const matcher = useMemo(
-    () => createMatcher(resolveBindings(preset), { allowWhileTyping: ALLOWED_WHILE_TYPING }),
-    [preset],
+    () => createMatcher(bindings, { allowWhileTyping: ALLOWED_WHILE_TYPING }),
+    [bindings],
   );
 
   useEffect(() => {
@@ -207,6 +211,12 @@ export function useKeyboardShortcuts() {
       const ui = useUiStore.getState();
       const { activeFolder, selectedMessageUid: uid, folderMessages, searchResults, hasActiveSearch, neighbour, goTo, reply } = state.current;
       if (MAIL_ONLY.has(action) && ui.viewMode !== "mail") return false;
+      if (NOTES_ONLY.has(action)) {
+        if (ui.viewMode !== "notes") return false;
+        // ⌥+←/→ moves by word in a text field on a Mac: it keeps doing that there.
+        if ((action === "noteTabNext" || action === "noteTabPrev") && isMacPlatform() && isTypingTarget(document.activeElement)) return false;
+        return runShortcutHandler("notes", action);
+      }
 
       if (BULK_ACTIONS.has(action) && ui.selectedMessageUids.length > 0) {
         return runShortcutHandler("bulk", action);
@@ -219,13 +229,17 @@ export function useKeyboardShortcuts() {
         case "commandPalette":
           ui.setCommandPaletteOpen(true);
           return true;
+        case "globalSearch":
+          ui.setGlobalSearchOpen(true);
+          return true;
         case "search":
           // In Settings the mail search is not on screen; the settings search is.
           if (ui.viewMode === "settings") {
             focusSettingsSearch();
             return true;
           }
-          setTimeout(() => (document.querySelector("[data-search-input]") as HTMLElement | null)?.focus(), 0);
+          // The mail search, from any other view too (lib/crossView switches to Mail first).
+          void focusMailSearch();
           return true;
         case "compose":
           useComposeStore.getState().openCompose();
@@ -270,7 +284,7 @@ export function useKeyboardShortcuts() {
         case "next":
         case "prev": {
           const target = neighbour(action);
-          goTo(target);
+          goTo(target, "step");
           return target !== null;
         }
         case "open":
@@ -285,11 +299,11 @@ export function useKeyboardShortcuts() {
                 : folderMessages.some((m) => m.uid === u && m.folder_name === activeFolder) ||
                   (!!order && order.some((r) => r.folder === activeFolder && r.uid === u));
             if (cursor !== null && onScreen(cursor)) {
-              goTo({ folder: activeFolder, uid: cursor });
+              goTo({ folder: activeFolder, uid: cursor }, "open");
               return true;
             }
             const first = neighbour("next");
-            goTo(first);
+            goTo(first, "open");
             return first !== null;
           }
           // Picked by the user: a message shown automatically now counts as opened.
@@ -338,6 +352,7 @@ export function useKeyboardShortcuts() {
           reply?.();
           return !!reply;
         case "makeTask":
+        case "mute":
         case "replyAll":
         case "forward":
         case "archive":
@@ -349,7 +364,7 @@ export function useKeyboardShortcuts() {
           // Gmail: archive, then on to the newer ([) or older (]) conversation.
           const target = neighbour(action === "archiveNext" ? "next" : "prev");
           if (!runShortcutHandler("reader", "archive")) return false;
-          if (target) goTo(target);
+          if (target) goTo(target, "step");
           return true;
         }
         case "nextInThread":
@@ -399,9 +414,10 @@ export function useKeyboardShortcuts() {
       }
 
       // Ctrl/⌘+A in search results selects the search text (Rave's own), unless
-      // the shortcut set selects all with it (Outlook, Thunderbird): then it
-      // selects the results, as in a folder, outside the search field.
-      const ctrlASelectsAll = !inSearchField && !!resolveBindings(ui.shortcutPreset).selectAll?.includes("Ctrl+a");
+      // the keys in use select all with it (Outlook, Thunderbird, or the
+      // user's own key): then it selects the results, as in a folder,
+      // outside the search field.
+      const ctrlASelectsAll = !inSearchField && eventMatchesAny(bindings.selectAll, e);
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === "a" && ui.searchActive && searchInput && !ctrlASelectsAll) {
         e.preventDefault();
         searchInput.focus();
@@ -409,11 +425,11 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      // The shortcut list and the command palette take the keys while open,
+      // The shortcut list, the command palette and the global search take the keys while open,
       // and an attachment preview: arrows page through it or scroll a PDF,
       // not the list behind it (also with the focus out of it, after a click
       // into a PDF).
-      if (ui.shortcutsOpen || ui.commandPaletteOpen) return;
+      if (ui.shortcutsOpen || ui.commandPaletteOpen || ui.globalSearchOpen) return;
       if (document.querySelector("[data-attachment-preview]")) return;
       // Enter and Space on a focused button or link press it.
       if ((e.key === "Enter" || e.key === " ") && isPressable(document.activeElement)) return;
@@ -431,5 +447,5 @@ export function useKeyboardShortcuts() {
       document.removeEventListener("keydown", handleKeyDown);
       matcher.reset();
     };
-  }, [matcher]);
+  }, [matcher, bindings]);
 }

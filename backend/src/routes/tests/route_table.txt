@@ -1,0 +1,622 @@
+# The route table (routes/tests/route_table.rs): method, path, the middleware
+# a request passes (outermost first), the rate limit's burst, and the demo's
+# rule (read, refused, or what a change counts against). `[feature]` lines
+# are only in builds with that feature. Rewrite with
+# `ROUTE_TABLE_UPDATE=1 cargo test --all-features route_table`.
+GET /.well-known/assetlinks.json | - | rate - | demo read
+ANY /.well-known/caldav | - | rate - | demo read / changes refused
+GET /.well-known/oauth-authorization-server | - | rate - | demo read
+GET /.well-known/oauth-protected-resource | - | rate - | demo read
+GET /.well-known/oauth-protected-resource/api/mcp | - | rate - | demo read
+GET /.well-known/openid-configuration | - | rate - | demo read
+GET /api/account/export-notice | restore_sessions csrf auth | rate - | demo read
+POST /api/account/export-notice/dismiss | restore_sessions csrf auth | rate - | demo write
+GET /api/activity | restore_sessions csrf auth | rate - | demo read
+GET /api/activity/sources | restore_sessions csrf auth | rate - | demo read
+GET /api/activity/{id}/messages | restore_sessions csrf auth | rate - | demo read
+GET /api/admin/exports/{token} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/admin/invitations | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/invitations | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+DELETE /api/admin/invitations/{id} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/invitations/{id}/resend | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/admin/log | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/reauth | restore_sessions csrf auth admin | rate 4 | demo refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/autoconfig | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/oauth/{provider}/start | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/test | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/cleanup | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/colour | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/fetch | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/import | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/import/estimate | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/import/source-cleanup | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/import/source-cleanup/start | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/import/source-cleanup/stop | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/import/start | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/import/stop | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/send | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/trash-folder | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+ANY /api/admin/shared-mailbox-accounts/fetch-accounts/{id}/trash-folders | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused / changes refused
+GET /api/admin/shared-mailboxes | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/shared-mailboxes | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+PUT /api/admin/shared-mailboxes/{id} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/admin/shared-mailboxes/{id}/activity | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/shared-mailboxes/{id}/delete | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+DELETE /api/admin/shared-mailboxes/{id}/members/{login} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+PUT /api/admin/shared-mailboxes/{id}/members/{login} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/admin/sso/policy | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+PUT /api/admin/sso/policy | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/admin/sso/providers | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/sso/providers | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+DELETE /api/admin/sso/providers/{id} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+PUT /api/admin/sso/providers/{id} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/admin/users | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/delete | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/disable | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/enable | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/export | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+PUT /api/admin/users/{login}/files-quota | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/purge | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/reset-password | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/reset-two-step | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+POST /api/admin/users/{login}/restore | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/admin/users/{login}/sso-links | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+DELETE /api/admin/users/{login}/sso-links/{provider} | restore_sessions csrf auth admin two_step_session recent_auth | rate - | demo refused
+GET /api/auth/accounts | restore_sessions | rate - | demo read
+DELETE /api/auth/accounts/{id} | restore_sessions csrf | rate - | demo write
+POST /api/auth/demo | restore_sessions csrf | rate 4 | demo write
+GET /api/auth/invitations/{token} | restore_sessions public_file | rate 19 | demo read
+GET /api/auth/invitations/{token}/start | restore_sessions public_file | rate 19 | demo read
+POST /api/auth/login | restore_sessions csrf | rate 4 | demo refused
+POST /api/auth/logout | restore_sessions csrf auth_allow_password_change | rate - | demo write
+POST /api/auth/mfa/passkey/login/begin | restore_sessions csrf | rate 4 | demo refused
+POST /api/auth/mfa/passkey/login/complete | restore_sessions csrf | rate 4 | demo refused
+GET /api/auth/oidc/{provider}/callback | restore_sessions | rate 19 | demo read
+POST /api/auth/oidc/{provider}/link | restore_sessions csrf auth recent_auth | rate - | demo refused
+POST /api/auth/oidc/{provider}/reauth | restore_sessions csrf auth | rate - | demo refused
+GET /api/auth/oidc/{provider}/start | restore_sessions | rate 19 | demo read
+POST /api/auth/oidc/{provider}/unlink | restore_sessions csrf auth recent_auth | rate - | demo refused
+POST /api/auth/password | restore_sessions csrf auth_allow_password_change | rate 4 | demo refused
+GET /api/auth/providers | restore_sessions | rate - | demo read
+GET /api/auth/session | restore_sessions csrf auth_allow_password_change | rate - | demo read
+GET /api/auth/sessions | restore_sessions csrf auth | rate - | demo refused
+POST /api/auth/sessions/sign-out-others | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/auth/sessions/{id} | restore_sessions csrf auth | rate - | demo refused
+GET /api/auth/sso/status | restore_sessions csrf auth | rate - | demo refused
+GET /api/avatars | restore_sessions csrf auth | rate - | demo refused
+GET /api/avatars/img/{key} | restore_sessions csrf auth | rate - | demo refused
+GET /api/badge | restore_sessions | rate - | demo refused
+GET /api/badge/stream | restore_sessions | rate - | demo refused
+POST /api/bulk-jobs | restore_sessions csrf auth | rate - | demo refused
+POST /api/bulk-jobs/count | restore_sessions csrf auth | rate - | demo search
+GET /api/calendar/caldav | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/caldav | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/caldav/probe | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/calendar/caldav/{id} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/caldav/{id} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/caldav/{id}/books/{book} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/caldav/{id}/calendars | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/caldav/{id}/calendars/{cal} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/caldav/{id}/contacts | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/caldav/{id}/refresh | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/caldav/{id}/task-lists/{list} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/caldav/{id}/tasks | restore_sessions csrf auth | rate - | demo refused
+GET /api/calendar/calendars | restore_sessions csrf auth | rate - | demo read
+POST /api/calendar/calendars | restore_sessions csrf auth | rate - | demo write cap calendars 5
+DELETE /api/calendar/calendars/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/calendar/calendars/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/calendar/calendars/{id}/log | restore_sessions csrf auth | rate - | demo refused
+GET /api/calendar/calendars/{id}/members | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/calendars/{id}/members | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/calendar/calendars/{id}/members/{share} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/calendars/{id}/members/{share} | restore_sessions csrf auth | rate - | demo refused
+GET /api/calendar/events | restore_sessions csrf auth | rate - | demo read
+POST /api/calendar/events | restore_sessions csrf auth | rate - | demo write cap calendar_events 150
+POST /api/calendar/events/import-ics | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/calendar/events/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/calendar/events/{id} | restore_sessions csrf auth | rate - | demo read
+PUT /api/calendar/events/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/calendar/events/{id}/details | restore_sessions csrf auth | rate - | demo read
+POST /api/calendar/events/{id}/respond | restore_sessions csrf auth | rate - | demo send
+GET /api/calendar/google | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/calendar/google/accounts/{id} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/google/calendars | restore_sessions csrf auth | rate - | demo refused
+GET /api/calendar/google/callback | restore_sessions | rate - | demo refused
+GET /api/calendar/google/connect | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/google/sync | restore_sessions csrf auth | rate - | demo refused
+GET /api/calendar/meeting-templates | restore_sessions csrf auth | rate - | demo read
+POST /api/calendar/meeting-templates | restore_sessions csrf auth | rate - | demo write cap meeting_templates 20
+DELETE /api/calendar/meeting-templates/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/calendar/microsoft | restore_sessions csrf auth | rate - | demo read
+DELETE /api/calendar/microsoft/{id} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/microsoft/{id}/calendars/{cal} | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/microsoft/{id}/refresh | restore_sessions csrf auth | rate - | demo refused
+GET /api/calendar/scheduling | restore_sessions csrf auth | rate - | demo read
+POST /api/calendar/scheduling/held | restore_sessions csrf auth | rate - | demo refused
+GET /api/calendar/settings | restore_sessions csrf auth | rate - | demo read
+PUT /api/calendar/settings | restore_sessions csrf auth | rate - | demo write
+DELETE /api/calendar/shared/{share} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/shared/{share} | restore_sessions csrf auth | rate - | demo refused
+[stickers] GET /api/calendar/stickers | restore_sessions csrf auth | rate - | demo read
+[stickers] DELETE /api/calendar/stickers/{date} | restore_sessions csrf auth | rate - | demo write
+[stickers] PUT /api/calendar/stickers/{date} | restore_sessions csrf auth | rate - | demo write cap calendar_stickers 100
+GET /api/calendar/subscriptions | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/subscriptions | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/calendar/subscriptions/{id} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/calendar/subscriptions/{id} | restore_sessions csrf auth | rate - | demo refused
+POST /api/calendar/subscriptions/{id}/refresh | restore_sessions csrf auth | rate - | demo refused
+[matrix] POST /api/chat/address | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/address/join | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/avatar | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/bridges | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/bridges/{id}/capabilities | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/bridges/{id}/chats | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/bridges/{id}/login | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/bridges/{id}/login | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/chat/bridges/{id}/login/{login_id} | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/bridges/{id}/login/{login_id}/input | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/chat/bridges/{id}/logins/{user_login_id} | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/bridges/{id}/logins/{user_login_id}/history | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/bridges/{id}/people | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/chat/connect | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/chat/connect/device-code | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/connect/device-code | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/connect/device-code | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/connect/discover | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/chat/connect/external | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/connect/internal | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] GET /api/chat/connect/oauth/callback | restore_sessions | rate - | demo refused
+[matrix] POST /api/chat/connect/oauth/start | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/connect/password | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/crypto/recover | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/crypto/state | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/crypto/verify | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/chat/crypto/verify | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/direct | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/history | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/chat/history | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/keep-deleted | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] PUT /api/chat/keep-deleted | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/chat/kept | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/links | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] PUT /api/chat/links | restore_sessions csrf auth slow_requests | rate - | demo write cap chat_contact_links 100
+[matrix] POST /api/chat/messages/remove | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/new | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/people | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/read-all | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] GET /api/chat/rooms | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/chat/rooms/{id}/attachments | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/chat/rooms/{id}/events/{event_id} | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] PUT /api/chat/rooms/{id}/events/{event_id} | restore_sessions csrf auth slow_requests | rate - | demo chat
+[matrix] POST /api/chat/rooms/{id}/events/{event_id}/follow | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] POST /api/chat/rooms/{id}/events/{event_id}/forward | restore_sessions csrf auth slow_requests | rate - | demo chat
+[matrix] DELETE /api/chat/rooms/{id}/events/{event_id}/reactions | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] POST /api/chat/rooms/{id}/events/{event_id}/reactions | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] GET /api/chat/rooms/{id}/events/{event_id}/source | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/chat/rooms/{id}/join | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/chat/rooms/{id}/leave | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/chat/rooms/{id}/media/{event_id} | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/rooms/{id}/media/{event_id}/preview.pdf | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/rooms/{id}/media/{event_id}/video.mp4 | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/rooms/{id}/members | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/rooms/{id}/members/{user} | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/chat/rooms/{id}/messages | restore_sessions csrf auth slow_requests | rate - | demo chat
+[matrix] PUT /api/chat/rooms/{id}/notify | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] POST /api/chat/rooms/{id}/read | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] GET /api/chat/rooms/{id}/timeline | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] PUT /api/chat/rooms/{id}/typing | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] POST /api/chat/rooms/{id}/unread | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] DELETE /api/chat/saved | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] GET /api/chat/saved | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] PUT /api/chat/saved | restore_sessions csrf auth slow_requests | rate - | demo write
+[matrix] GET /api/chat/search | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/search/status | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] GET /api/chat/state | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/chat/viewing | restore_sessions csrf auth slow_requests | rate - | demo write
+GET /api/contact-groups | restore_sessions csrf auth | rate - | demo read
+POST /api/contact-groups | restore_sessions csrf auth | rate - | demo write cap contact_groups 20
+DELETE /api/contact-groups/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/contact-groups/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/contact-groups/{id}/members | restore_sessions csrf auth | rate - | demo read
+POST /api/contact-groups/{id}/members | restore_sessions csrf auth | rate - | demo write cap contact_group_members 300
+DELETE /api/contact-groups/{id}/members/{contact_id} | restore_sessions csrf auth | rate - | demo write
+GET /api/contacts | restore_sessions csrf auth | rate - | demo read
+POST /api/contacts | restore_sessions csrf auth | rate - | demo write cap contacts 200
+GET /api/contacts/autocomplete | restore_sessions csrf auth | rate - | demo read
+GET /api/contacts/autocomplete/all | restore_sessions csrf auth | rate - | demo read
+GET /api/contacts/books | restore_sessions csrf auth | rate - | demo read
+POST /api/contacts/chat-links/{id}/undo | restore_sessions csrf auth | rate - | demo write
+GET /api/contacts/chat-suggestions | restore_sessions csrf auth | rate - | demo read
+DELETE /api/contacts/chat-suggestions/dismiss | restore_sessions csrf auth | rate - | demo write
+POST /api/contacts/chat-suggestions/dismiss | restore_sessions csrf auth | rate - | demo write cap chat_link_dismissals 100
+POST /api/contacts/chat-suggestions/link | restore_sessions csrf auth | rate - | demo write cap chat_contact_links 100
+GET /api/contacts/duplicates | restore_sessions csrf auth | rate - | demo read
+DELETE /api/contacts/duplicates/dismiss | restore_sessions csrf auth | rate - | demo write
+POST /api/contacts/duplicates/dismiss | restore_sessions csrf auth | rate - | demo write
+GET /api/contacts/export | restore_sessions csrf auth | rate - | demo read
+PUT /api/contacts/google/{account} | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/contacts/google/{account}/summary | restore_sessions csrf auth | rate - | demo refused
+POST /api/contacts/import | restore_sessions csrf auth | rate - | demo refused
+POST /api/contacts/import-cards | restore_sessions csrf auth | rate - | demo refused
+POST /api/contacts/link | restore_sessions csrf auth | rate - | demo write
+POST /api/contacts/merge | restore_sessions csrf auth | rate - | demo write
+POST /api/contacts/merge/all | restore_sessions csrf auth | rate - | demo write
+GET /api/contacts/merge/preview | restore_sessions csrf auth | rate - | demo read
+GET /api/contacts/merges | restore_sessions csrf auth | rate - | demo read
+POST /api/contacts/merges/{id}/abandon | restore_sessions csrf auth | rate - | demo write
+POST /api/contacts/merges/{id}/finish | restore_sessions csrf auth | rate - | demo write
+POST /api/contacts/merges/{id}/undo | restore_sessions csrf auth | rate - | demo write
+DELETE /api/contacts/people/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/contacts/people/{id}/primary | restore_sessions csrf auth | rate - | demo write
+GET /api/contacts/photos | restore_sessions csrf auth | rate - | demo read
+GET /api/contacts/settings | restore_sessions csrf auth | rate - | demo read
+PUT /api/contacts/settings | restore_sessions csrf auth | rate - | demo write
+DELETE /api/contacts/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/contacts/{id} | restore_sessions csrf auth | rate - | demo read
+GET /api/contacts/{id}/export | restore_sessions csrf auth | rate - | demo read
+PUT /api/contacts/{id}/favorite | restore_sessions csrf auth | rate - | demo write
+GET /api/contacts/{id}/photo | restore_sessions csrf auth | rate - | demo read
+POST /api/drafts/reply-for | restore_sessions csrf auth | rate - | demo write
+DELETE /api/drafts/{uuid} | restore_sessions csrf auth | rate - | demo write
+POST /api/drafts/{uuid} | restore_sessions csrf auth | rate - | demo draft
+GET /api/drafts/{uuid}/attachments | restore_sessions csrf auth | rate - | demo read
+POST /api/drafts/{uuid}/attachments | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/drafts/{uuid}/attachments/{attachment_id} | restore_sessions csrf auth | rate - | demo write
+GET /api/drafts/{uuid}/attachments/{attachment_id}/content | restore_sessions csrf auth | rate - | demo read
+POST /api/export/mbox | restore_sessions csrf auth | rate - | demo refused
+GET /api/export/mbox/{token} | restore_sessions csrf auth | rate - | demo refused
+GET /api/fetch-accounts | restore_sessions csrf auth | rate - | demo read
+POST /api/fetch-accounts | restore_sessions csrf auth | rate - | demo refused
+GET /api/fetch-accounts/autoconfig | restore_sessions csrf auth | rate - | demo refused
+GET /api/fetch-accounts/oauth/microsoft/callback | restore_sessions | rate - | demo refused
+POST /api/fetch-accounts/oauth/{provider}/start | restore_sessions csrf auth | rate - | demo refused
+POST /api/fetch-accounts/test | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/fetch-accounts/{id} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/fetch-accounts/{id} | restore_sessions csrf auth | rate - | demo refused
+POST /api/fetch-accounts/{id}/cleanup | restore_sessions csrf auth | rate - | demo refused
+PUT /api/fetch-accounts/{id}/colour | restore_sessions csrf auth | rate - | demo write
+POST /api/fetch-accounts/{id}/fetch | restore_sessions csrf auth | rate - | demo refused
+GET /api/fetch-accounts/{id}/import | restore_sessions csrf auth | rate - | demo refused
+POST /api/fetch-accounts/{id}/import/estimate | restore_sessions csrf auth | rate - | demo refused
+GET /api/fetch-accounts/{id}/import/source-cleanup | restore_sessions csrf auth | rate - | demo refused
+POST /api/fetch-accounts/{id}/import/source-cleanup/start | restore_sessions csrf auth | rate - | demo refused
+POST /api/fetch-accounts/{id}/import/source-cleanup/stop | restore_sessions csrf auth | rate - | demo refused
+POST /api/fetch-accounts/{id}/import/start | restore_sessions csrf auth | rate - | demo refused
+POST /api/fetch-accounts/{id}/import/stop | restore_sessions csrf auth | rate - | demo refused
+PUT /api/fetch-accounts/{id}/send | restore_sessions csrf auth | rate - | demo refused
+PUT /api/fetch-accounts/{id}/trash-folder | restore_sessions csrf auth | rate - | demo refused
+GET /api/fetch-accounts/{id}/trash-folders | restore_sessions csrf auth | rate - | demo refused
+GET /api/files | restore_sessions csrf auth files | rate - | demo read
+POST /api/files | restore_sessions csrf auth files | rate - | demo refused
+POST /api/files/folders | restore_sessions csrf auth files | rate - | demo write cap files 300
+GET /api/files/import | restore_sessions csrf auth files | rate - | demo read
+POST /api/files/import/drive | restore_sessions csrf auth files | rate - | demo refused
+POST /api/files/import/takeout | restore_sessions csrf auth files | rate - | demo refused
+DELETE /api/files/import/{id} | restore_sessions csrf auth files | rate - | demo refused
+POST /api/files/import/{id}/resume | restore_sessions csrf auth files | rate - | demo refused
+POST /api/files/import/{id}/stop | restore_sessions csrf auth files | rate - | demo refused
+DELETE /api/files/links/{link} | restore_sessions csrf auth files | rate - | demo refused
+POST /api/files/new | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/p-id/p-unknown | - | unmatched 200 | demo read
+POST /api/files/p-id/p-unknown | - | unmatched 405 | demo refused
+GET /api/files/search | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/shared-with-me | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/shared-with-me/{share} | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/shared-with-me/{share}/content | restore_sessions csrf auth files | rate - | demo read
+DELETE /api/files/shares/{share} | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/sharing | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/sources/chat-files | restore_sessions csrf auth files | rate - | demo read
+POST /api/files/sources/chat-files/save | restore_sessions csrf auth files | rate - | demo refused
+DELETE /api/files/sources/immich/account | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/sources/immich/account | restore_sessions csrf auth files | rate - | demo read
+PUT /api/files/sources/immich/account | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/sources/immich/albums | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/sources/immich/assets | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/sources/immich/assets/{id}/original | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/sources/immich/assets/{id}/thumb | restore_sessions csrf auth files | rate - | demo read
+POST /api/files/sources/immich/save | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/sources/mail-attachments | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/trash | restore_sessions csrf auth files | rate - | demo read
+POST /api/files/trash/empty | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/usage | restore_sessions csrf auth files | rate - | demo read
+DELETE /api/files/{id} | restore_sessions csrf auth files | rate - | demo write
+GET /api/files/{id} | restore_sessions csrf auth files | rate - | demo read
+PATCH /api/files/{id} | restore_sessions csrf auth files | rate - | demo write
+GET /api/files/{id}/content | restore_sessions csrf auth files | rate - | demo read
+PUT /api/files/{id}/content | restore_sessions csrf auth files | rate - | demo refused
+POST /api/files/{id}/image-edit | restore_sessions csrf auth files | rate - | demo refused
+POST /api/files/{id}/links | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/{id}/preview.jpg | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/{id}/preview.pdf | restore_sessions csrf auth files | rate - | demo read
+POST /api/files/{id}/restore | restore_sessions csrf auth files | rate - | demo write
+POST /api/files/{id}/shares | restore_sessions csrf auth files | rate - | demo refused
+GET /api/files/{id}/sharing | restore_sessions csrf auth files | rate - | demo read
+DELETE /api/files/{id}/tags/{tag_id} | restore_sessions csrf auth files | rate - | demo write
+PUT /api/files/{id}/tags/{tag_id} | restore_sessions csrf auth files | rate - | demo write
+GET /api/files/{id}/thumb | restore_sessions csrf auth files | rate - | demo read
+GET /api/files/{id}/versions | restore_sessions csrf auth files | rate - | demo read
+PUT /api/files/{id}/versions/{v}/pin | restore_sessions csrf auth files | rate - | demo write
+POST /api/files/{id}/versions/{v}/restore | restore_sessions csrf auth files | rate - | demo write cap file_versions 500
+GET /api/files/{id}/video.mp4 | restore_sessions csrf auth files | rate - | demo read
+GET /api/filters | restore_sessions csrf auth | rate - | demo read
+POST /api/filters | restore_sessions csrf auth | rate - | demo write cap filter_rules 20
+POST /api/filters/apply | restore_sessions csrf auth | rate - | demo write
+POST /api/filters/junk-sender | restore_sessions csrf auth | rate - | demo write
+PUT /api/filters/reorder | restore_sessions csrf auth | rate - | demo write
+GET /api/filters/suggestions | restore_sessions csrf auth | rate - | demo read
+PUT /api/filters/suggestions | restore_sessions csrf auth | rate - | demo write
+POST /api/filters/suggestions/dismissed | restore_sessions csrf auth | rate - | demo refused
+POST /api/filters/suggestions/dismissed/remove | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/filters/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/filters/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/folders | restore_sessions csrf auth | rate - | demo read
+POST /api/folders | restore_sessions csrf auth | rate - | demo write cap folders 60
+POST /api/folders/mark-all-read | restore_sessions csrf auth | rate - | demo write
+POST /api/folders/oldest-unread | restore_sessions csrf auth | rate - | demo search
+GET /api/folders/{folder}/archive-as-tags | restore_sessions csrf auth | rate - | demo read
+POST /api/folders/{folder}/archive-as-tags | restore_sessions csrf auth | rate - | demo refused
+POST /api/folders/{folder}/empty | restore_sessions csrf auth | rate - | demo refused
+POST /api/folders/{folder}/mark-all-read | restore_sessions csrf auth | rate - | demo write
+GET /api/folders/{folder}/messages | restore_sessions csrf auth | rate - | demo read
+GET /api/folders/{folder}/sources | restore_sessions csrf auth | rate - | demo read
+GET /api/folders/{folder}/years | restore_sessions csrf auth | rate - | demo read
+DELETE /api/folders/{name} | restore_sessions csrf auth | rate - | demo write
+PATCH /api/folders/{name} | restore_sessions csrf auth | rate - | demo write
+PATCH /api/folders/{name}/subscribe | restore_sessions csrf auth | rate - | demo write
+GET /api/follow-ups | restore_sessions csrf auth | rate - | demo read
+POST /api/follow-ups | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/follow-ups/{id} | restore_sessions csrf auth | rate - | demo refused
+GET /api/health | restore_sessions | rate - | demo read
+GET /api/identities | restore_sessions csrf auth | rate - | demo read
+POST /api/identities | restore_sessions csrf auth | rate - | demo refused
+POST /api/identities/smtp/test | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/identities/{id} | restore_sessions csrf auth | rate - | demo refused
+GET /api/identities/{id} | restore_sessions csrf auth | rate - | demo read
+PUT /api/identities/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/identities/{id}/smtp | restore_sessions csrf auth | rate - | demo refused
+GET /api/img/{user}/{exp}/{sig}/{u} | restore_sessions | rate - | demo refused
+GET /api/inline/{key}/{part}/{name} | restore_sessions csrf auth | rate - | demo read
+GET /api/link/{user} | restore_sessions | rate - | demo refused
+DELETE /api/mcp | restore_sessions | rate - | demo refused
+GET /api/mcp | restore_sessions | rate - | demo read
+POST /api/mcp | restore_sessions | rate - | demo refused
+GET /api/mcp/audit | restore_sessions csrf auth | rate - | demo read
+POST /api/messages/by-message-id | restore_sessions csrf auth | rate - | demo write
+POST /api/messages/move | restore_sessions csrf auth | rate - | demo write
+POST /api/messages/move/bulk | restore_sessions csrf auth | rate - | demo write
+POST /api/messages/pgp-body | restore_sessions csrf auth | rate - | demo refused
+POST /api/messages/send | restore_sessions csrf auth | rate - | demo send
+POST /api/messages/{folder}/conversations | restore_sessions csrf auth | rate - | demo search
+POST /api/messages/{folder}/delete/bulk | restore_sessions csrf auth | rate - | demo write
+PATCH /api/messages/{folder}/flags/bulk | restore_sessions csrf auth | rate - | demo write
+DELETE /api/messages/{folder}/{uid} | restore_sessions csrf auth | rate - | demo write
+GET /api/messages/{folder}/{uid} | restore_sessions csrf auth | rate - | demo read
+GET /api/messages/{folder}/{uid}/attachments/{attachment_id} | restore_sessions csrf auth | rate - | demo read
+GET /api/messages/{folder}/{uid}/attachments/{attachment_id}/preview.jpg | restore_sessions csrf auth | rate - | demo read
+GET /api/messages/{folder}/{uid}/attachments/{attachment_id}/preview.pdf | restore_sessions csrf auth | rate - | demo read
+POST /api/messages/{folder}/{uid}/attachments/{attachment_id}/save-to-files | restore_sessions csrf auth | rate - | demo refused
+GET /api/messages/{folder}/{uid}/attachments/{attachment_id}/thumb | restore_sessions csrf auth | rate - | demo read
+GET /api/messages/{folder}/{uid}/attachments/{attachment_id}/video.mp4 | restore_sessions csrf auth | rate - | demo read
+PATCH /api/messages/{folder}/{uid}/flags | restore_sessions csrf auth | rate - | demo write
+POST /api/messages/{folder}/{uid}/images/save-to-files | restore_sessions csrf auth | rate - | demo refused
+GET /api/messages/{folder}/{uid}/invite | restore_sessions csrf auth | rate - | demo read
+POST /api/messages/{folder}/{uid}/invite | restore_sessions csrf auth | rate - | demo send
+GET /api/messages/{folder}/{uid}/raw | restore_sessions csrf auth | rate - | demo read
+POST /api/messages/{folder}/{uid}/report-ham | restore_sessions csrf auth | rate - | demo write
+POST /api/messages/{folder}/{uid}/report-spam | restore_sessions csrf auth | rate - | demo write
+DELETE /api/messages/{folder}/{uid}/sender-trust | restore_sessions csrf auth | rate - | demo refused
+POST /api/messages/{folder}/{uid}/sender-trust | restore_sessions csrf auth | rate - | demo refused
+GET /api/messages/{folder}/{uid}/tags | restore_sessions csrf auth | rate - | demo read
+GET /api/messages/{folder}/{uid}/thread | restore_sessions csrf auth | rate - | demo read
+POST /api/messages/{folder}/{uid}/unsubscribe | restore_sessions csrf auth | rate - | demo refused
+POST /api/mfa/passkey/register/begin | restore_sessions csrf auth recent_auth | rate 19 | demo refused
+POST /api/mfa/passkey/register/complete | restore_sessions csrf auth recent_auth | rate - | demo refused
+GET /api/mfa/passkeys | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/mfa/passkeys/{id} | restore_sessions csrf auth recent_auth | rate - | demo refused
+POST /api/mfa/reauth | restore_sessions csrf auth | rate 4 | demo refused
+POST /api/mfa/second-factor/challenge | restore_sessions csrf auth | rate 19 | demo refused
+GET /api/mfa/second-factor/keys | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/mfa/second-factor/keys/{id} | restore_sessions csrf auth recent_auth | rate - | demo refused
+POST /api/mfa/second-factor/register/begin | restore_sessions csrf auth recent_auth | rate 19 | demo refused
+POST /api/mfa/second-factor/register/complete | restore_sessions csrf auth recent_auth | rate - | demo refused
+PUT /api/mfa/settings/passkey-only | restore_sessions csrf auth recent_auth | rate - | demo refused
+GET /api/mfa/status | restore_sessions csrf auth | rate - | demo read
+DELETE /api/mfa/totp | restore_sessions csrf auth recent_auth | rate - | demo refused
+POST /api/mfa/totp/confirm | restore_sessions csrf auth recent_auth | rate - | demo refused
+POST /api/mfa/totp/setup | restore_sessions csrf auth recent_auth | rate - | demo refused
+GET /api/mute | restore_sessions csrf auth | rate - | demo read
+POST /api/mute | restore_sessions csrf auth | rate - | demo refused
+POST /api/mute/unmute | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/notebook/attachments/{id} | restore_sessions csrf auth notebook | rate - | demo write
+GET /api/notebook/attachments/{id} | restore_sessions csrf auth notebook | rate - | demo read
+GET /api/notebook/attachments/{id}/preview.pdf | restore_sessions csrf auth notebook | rate - | demo read
+GET /api/notebook/day/{date} | restore_sessions csrf auth notebook | rate - | demo read
+POST /api/notebook/day/{date} | restore_sessions csrf auth notebook | rate - | demo write cap notes 400
+GET /api/notebook/days | restore_sessions csrf auth notebook | rate - | demo read
+DELETE /api/notebook/entries/{entry} | restore_sessions csrf auth notebook | rate - | demo write
+PATCH /api/notebook/entries/{entry} | restore_sessions csrf auth notebook | rate - | demo write
+POST /api/notebook/entries/{entry}/move | restore_sessions csrf auth notebook | rate - | demo write
+GET /api/notebook/export | restore_sessions csrf auth notebook | rate - | demo read
+POST /api/notebook/from-mail | restore_sessions csrf auth notebook | rate - | demo write cap notes 400
+GET /api/notebook/import | restore_sessions csrf auth notebook | rate - | demo read
+POST /api/notebook/import/trilium | restore_sessions csrf auth notebook | rate - | demo refused
+DELETE /api/notebook/import/{id} | restore_sessions csrf auth notebook | rate - | demo refused
+GET /api/notebook/import/{id} | restore_sessions csrf auth notebook | rate - | demo read
+POST /api/notebook/inbox | restore_sessions csrf auth notebook | rate - | demo write cap notes 400
+POST /api/notebook/mail-link | restore_sessions csrf auth notebook | rate - | demo write
+POST /api/notebook/notes | restore_sessions csrf auth notebook | rate - | demo write cap notes 400
+DELETE /api/notebook/notes/{id} | restore_sessions csrf auth notebook | rate - | demo write
+GET /api/notebook/notes/{id} | restore_sessions csrf auth notebook | rate - | demo read
+PATCH /api/notebook/notes/{id} | restore_sessions csrf auth notebook | rate - | demo write
+POST /api/notebook/notes/{id}/attachments | restore_sessions csrf auth notebook | rate - | demo refused
+POST /api/notebook/notes/{id}/attachments/from | restore_sessions csrf auth notebook | rate - | demo write cap note_attachments 100
+GET /api/notebook/notes/{id}/backlinks | restore_sessions csrf auth notebook | rate - | demo read
+POST /api/notebook/notes/{id}/clone | restore_sessions csrf auth notebook | rate - | demo write cap note_tree 600
+POST /api/notebook/notes/{id}/restore | restore_sessions csrf auth notebook | rate - | demo write
+GET /api/notebook/notes/{id}/revisions | restore_sessions csrf auth notebook | rate - | demo read
+GET /api/notebook/notes/{id}/revisions/{rev} | restore_sessions csrf auth notebook | rate - | demo read
+PUT /api/notebook/notes/{id}/revisions/{rev}/pin | restore_sessions csrf auth notebook | rate - | demo write
+POST /api/notebook/notes/{id}/revisions/{rev}/restore | restore_sessions csrf auth notebook | rate - | demo write
+DELETE /api/notebook/notes/{id}/tags/{tag_id} | restore_sessions csrf auth notebook | rate - | demo write
+PUT /api/notebook/notes/{id}/tags/{tag_id} | restore_sessions csrf auth notebook | rate - | demo write
+GET /api/notebook/search | restore_sessions csrf auth notebook | rate - | demo read
+GET /api/notebook/templates | restore_sessions csrf auth notebook | rate - | demo read
+GET /api/notebook/titles | restore_sessions csrf auth notebook | rate - | demo read
+GET /api/notebook/trash | restore_sessions csrf auth notebook | rate - | demo read
+POST /api/notebook/trash/empty | restore_sessions csrf auth notebook | rate - | demo refused
+GET /api/notebook/tree | restore_sessions csrf auth notebook | rate - | demo read
+GET /api/oauth/authorize | restore_sessions | rate 29 | demo read
+GET /api/oauth/consent | restore_sessions csrf auth | rate - | demo read
+POST /api/oauth/consent | restore_sessions csrf auth | rate - | demo refused
+POST /api/oauth/register | restore_sessions | rate 4 | demo refused
+POST /api/oauth/revoke | restore_sessions | rate 29 | demo refused
+POST /api/oauth/token | restore_sessions | rate 29 | demo refused
+GET /api/outbox | restore_sessions csrf auth | rate - | demo read
+POST /api/outbox | restore_sessions csrf auth | rate - | demo send
+DELETE /api/outbox/{id} | restore_sessions csrf auth | rate - | demo write
+POST /api/outbox/{id}/retry | restore_sessions csrf auth | rate - | demo send
+POST /api/outbox/{id}/send-now | restore_sessions csrf auth | rate - | demo send
+GET /api/p-unknown | - | unmatched 200 | demo read
+POST /api/p-unknown | - | unmatched 405 | demo refused
+GET /api/pgp/keyserver | restore_sessions csrf auth | rate - | demo refused
+GET /api/pgp/keys | restore_sessions csrf auth | rate - | demo read
+POST /api/pgp/keys | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/pgp/keys/{id} | restore_sessions csrf auth | rate - | demo refused
+GET /api/pgp/keys/{id} | restore_sessions csrf auth | rate - | demo read
+PUT /api/pgp/keys/{id}/identity | restore_sessions csrf auth | rate - | demo refused
+GET /api/pgp/wkd | restore_sessions csrf auth | rate - | demo refused
+GET /api/public/files/{token} | restore_sessions public_file | rate 59 | demo read
+GET /api/public/files/{token}/content | restore_sessions public_file | rate 59 | demo read
+GET /api/public/files/{token}/preview | restore_sessions public_file | rate 59 | demo read
+POST /api/public/files/{token}/unlock | restore_sessions public_file csrf | rate 4 | demo refused
+GET /api/push/devices | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/push/devices/{id} | restore_sessions csrf auth | rate - | demo refused
+GET /api/push/img/{token} | restore_sessions | rate - | demo refused
+GET /api/push/key | restore_sessions csrf auth | rate - | demo refused
+POST /api/push/native | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/push/native/{device_id} | restore_sessions csrf auth | rate - | demo refused
+POST /api/push/subscribe | restore_sessions csrf auth | rate - | demo refused
+POST /api/push/test | restore_sessions csrf auth | rate - | demo refused
+POST /api/push/unsubscribe | restore_sessions csrf auth | rate - | demo refused
+GET /api/quota | restore_sessions csrf auth | rate - | demo read
+GET /api/relay-senders | restore_sessions csrf auth | rate - | demo read
+POST /api/search | restore_sessions csrf auth | rate - | demo search
+GET /api/search/all | restore_sessions csrf auth | rate - | demo read
+POST /api/search/rebuild | restore_sessions csrf auth | rate - | demo refused
+GET /api/search/recent | restore_sessions csrf auth | rate - | demo read
+POST /api/search/recent | restore_sessions csrf auth | rate - | demo write
+POST /api/search/recent/remove | restore_sessions csrf auth | rate - | demo write
+GET /api/search/saved | restore_sessions csrf auth | rate - | demo read
+POST /api/search/saved | restore_sessions csrf auth | rate - | demo write cap saved_searches 20
+DELETE /api/search/saved/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/search/saved/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/settings/activity | restore_sessions csrf auth | rate - | demo read
+PUT /api/settings/activity | restore_sessions csrf auth | rate - | demo refused
+GET /api/settings/auto-empty | restore_sessions csrf auth | rate - | demo read
+PUT /api/settings/auto-empty | restore_sessions csrf auth | rate - | demo refused
+GET /api/settings/auto-empty/preview | restore_sessions csrf auth | rate - | demo read
+GET /api/settings/display | restore_sessions csrf auth | rate - | demo read
+PUT /api/settings/display | restore_sessions csrf auth | rate - | demo write
+GET /api/settings/notifications | restore_sessions csrf auth | rate - | demo read
+PUT /api/settings/notifications | restore_sessions csrf auth | rate - | demo write
+GET /api/settings/remote-images | restore_sessions csrf auth | rate - | demo read
+PUT /api/settings/remote-images | restore_sessions csrf auth | rate - | demo refused
+POST /api/settings/remote-images/senders | restore_sessions csrf auth | rate - | demo refused
+GET /api/settings/vacation | restore_sessions csrf auth | rate - | demo read
+PUT /api/settings/vacation | restore_sessions csrf auth | rate - | demo write
+GET /api/setup | restore_sessions | rate - | demo read
+POST /api/setup | restore_sessions csrf | rate 4 | demo refused
+GET /api/snooze | restore_sessions csrf auth | rate - | demo read
+POST /api/snooze | restore_sessions csrf auth | rate - | demo write
+POST /api/snooze/unsnooze | restore_sessions csrf auth | rate - | demo write
+GET /api/status | restore_sessions csrf auth | rate - | demo read
+GET /api/status/connection | restore_sessions csrf auth | rate - | demo read
+POST /api/status/reclaim | restore_sessions csrf auth | rate - | demo refused
+GET /api/status/sync-problems | restore_sessions csrf auth | rate - | demo read
+GET /api/tag-jobs | restore_sessions csrf auth | rate - | demo read
+DELETE /api/tag-jobs/{id} | restore_sessions csrf auth | rate - | demo write
+POST /api/tag-jobs/{id}/cancel | restore_sessions csrf auth | rate - | demo write
+POST /api/tag-jobs/{id}/resume | restore_sessions csrf auth | rate - | demo refused
+POST /api/tag-jobs/{id}/undo | restore_sessions csrf auth | rate - | demo refused
+GET /api/tags | restore_sessions csrf auth | rate - | demo read
+POST /api/tags | restore_sessions csrf auth | rate - | demo write cap tags 50
+PUT /api/tags/sidebar | restore_sessions csrf auth | rate - | demo write
+DELETE /api/tags/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/tags/{id} | restore_sessions csrf auth | rate - | demo write
+POST /api/tags/{id}/merge | restore_sessions csrf auth | rate - | demo refused
+GET /api/tags/{id}/messages | restore_sessions csrf auth | rate - | demo read
+POST /api/tags/{id}/messages | restore_sessions csrf auth | rate - | demo write
+POST /api/tags/{id}/messages/bulk | restore_sessions csrf auth | rate - | demo write
+DELETE /api/tags/{id}/messages/{folder}/{uid} | restore_sessions csrf auth | rate - | demo write
+POST /api/tags/{id}/restore | restore_sessions csrf auth | rate - | demo refused
+GET /api/tasks | restore_sessions csrf auth | rate - | demo read
+POST /api/tasks | restore_sessions csrf auth | rate - | demo write cap tasks 300
+[matrix] POST /api/tasks/boards | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/tasks/boards/invites | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/tasks/boards/invites/{room}/decline | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] POST /api/tasks/boards/invites/{room}/join | restore_sessions csrf auth slow_requests | rate - | demo refused
+PUT /api/tasks/google/{account} | restore_sessions csrf auth | rate - | demo refused
+PUT /api/tasks/google/{account}/lists/{list} | restore_sessions csrf auth | rate - | demo refused
+GET /api/tasks/lists | restore_sessions csrf auth | rate - | demo read
+POST /api/tasks/lists | restore_sessions csrf auth | rate - | demo write cap task_lists 20
+DELETE /api/tasks/lists/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/tasks/lists/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/tasks/lists/{id}/activity | restore_sessions csrf auth | rate - | demo read
+GET /api/tasks/lists/{id}/board | restore_sessions csrf auth | rate - | demo read
+PUT /api/tasks/lists/{id}/board | restore_sessions csrf auth | rate - | demo write
+PUT /api/tasks/lists/{id}/labels | restore_sessions csrf auth | rate - | demo write
+[matrix] POST /api/tasks/lists/{id}/leave | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] GET /api/tasks/lists/{id}/members | restore_sessions csrf auth slow_requests | rate - | demo read
+[matrix] POST /api/tasks/lists/{id}/members | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] DELETE /api/tasks/lists/{id}/members/{user} | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] PUT /api/tasks/lists/{id}/members/{user} | restore_sessions csrf auth slow_requests | rate - | demo refused
+PUT /api/tasks/lists/{id}/milestones | restore_sessions csrf auth | rate - | demo write
+GET /api/tasks/lists/{id}/notify | restore_sessions csrf auth | rate - | demo read
+PUT /api/tasks/lists/{id}/notify | restore_sessions csrf auth | rate - | demo refused
+POST /api/tasks/lists/{id}/release | restore_sessions csrf auth | rate - | demo write
+POST /api/tasks/lists/{id}/seen | restore_sessions csrf auth | rate - | demo refused
+[matrix] POST /api/tasks/lists/{id}/share | restore_sessions csrf auth slow_requests | rate - | demo refused
+[matrix] PUT /api/tasks/lists/{id}/sharing | restore_sessions csrf auth slow_requests | rate - | demo refused
+POST /api/tasks/lists/{id}/visit | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/tasks/{id} | restore_sessions csrf auth | rate - | demo write
+PATCH /api/tasks/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/tasks/{id}/comments | restore_sessions csrf auth | rate - | demo read
+POST /api/tasks/{id}/comments | restore_sessions csrf auth | rate - | demo write cap task_comments 300
+POST /api/tasks/{id}/comments/thread | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/tasks/{id}/comments/{comment} | restore_sessions csrf auth | rate - | demo write
+GET /api/tasks/{id}/history | restore_sessions csrf auth | rate - | demo read
+GET /api/tasks/{id}/mail | restore_sessions csrf auth | rate - | demo read
+PUT /api/tasks/{id}/place | restore_sessions csrf auth | rate - | demo write
+POST /api/tasks/{id}/seen | restore_sessions csrf auth | rate - | demo refused
+GET /api/templates | restore_sessions csrf auth | rate - | demo read
+POST /api/templates | restore_sessions csrf auth | rate - | demo write cap templates 20
+DELETE /api/templates/{id} | restore_sessions csrf auth | rate - | demo write
+PUT /api/templates/{id} | restore_sessions csrf auth | rate - | demo write
+GET /api/tokens | restore_sessions csrf auth | rate - | demo refused
+POST /api/tokens | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/tokens/{id} | restore_sessions csrf auth | rate - | demo refused
+PATCH /api/tokens/{id} | restore_sessions csrf auth | rate - | demo refused
+GET /api/webhooks | restore_sessions csrf auth | rate - | demo refused
+POST /api/webhooks | restore_sessions csrf auth | rate - | demo refused
+DELETE /api/webhooks/{id} | restore_sessions csrf auth | rate - | demo refused
+PATCH /api/webhooks/{id} | restore_sessions csrf auth | rate - | demo refused
+GET /api/webhooks/{id}/deliveries | restore_sessions csrf auth | rate - | demo refused
+POST /api/webhooks/{id}/deliveries/{event_id}/redeliver | restore_sessions csrf auth | rate - | demo refused
+POST /api/webhooks/{id}/secret | restore_sessions csrf auth | rate - | demo refused
+POST /api/webhooks/{id}/test | restore_sessions csrf auth | rate - | demo refused
+GET /api/ws | restore_sessions | rate - | demo read
+ANY /dav | - | rate - | demo read / changes refused
+ANY /dav/ | - | rate - | demo read / changes refused
+ANY /dav/{*rest} | - | rate - | demo read / changes refused
+GET /mail | - | rate - | demo read
+GET /mail/ | - | rate - | demo read
+GET /onboarding | public_file | rate - | demo read
+GET /onboarding/ | public_file | rate - | demo read
+GET /p-unknown | - | unmatched 200 | demo read
+POST /p-unknown | - | unmatched 405 | demo refused
+GET /s/{token} | public_file | rate - | demo read
+GET /share-target | - | rate - | demo refused
+POST /share-target | - | rate - | demo refused

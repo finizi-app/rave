@@ -21,6 +21,7 @@ import {
 } from "@/lib/senderImages";
 import { useServerCapability } from "@/hooks/usePgp";
 import { RemoteImagesSection } from "./RemoteImagesSection";
+import { ShortcutKeysEditor } from "./ShortcutKeysEditor";
 
 /** Mark-as-read choices: seconds, 0 = when opened, -1 = never. */
 const MARK_READ_SECONDS = [2, 5, 10];
@@ -59,6 +60,7 @@ export function ReadingSettings() {
     }
     if (prefs?.archive_by_year === false) updatePrefs.mutate({ archive_by_year: true });
     if (prefs?.inbox_by_account === false) updatePrefs.mutate({ inbox_by_account: true });
+    if (prefs?.account_dots === false) updatePrefs.mutate({ account_dots: true });
     if (prefs?.light_emails_dark && prefs.light_emails_dark !== "dim") updatePrefs.mutate({ light_emails_dark: "dim" });
     setEmailDim(DEFAULT_EMAIL_DIM);
     if (prefs?.quick_filters != null) updatePrefs.mutate({ quick_filters: null });
@@ -73,6 +75,7 @@ export function ReadingSettings() {
   if (isLoading) return <SettingsLoading label={t("loading")} />;
   if (!prefs) return null;
 
+  const shortcutPreset = isShortcutPreset(prefs.keyboard_shortcuts) ? prefs.keyboard_shortcuts : DEFAULT_SHORTCUT_PRESET;
   // One setting: no chips = the row off; switched on again, all of them.
   const quickFilters = parseQuickFilterSetting(prefs.quick_filters);
   const quickFilterLabels = { unread: tm("filterUnread"), flagged: tm("filterStarred"), attachments: tm("filterAttachments") };
@@ -124,6 +127,13 @@ export function ReadingSettings() {
             aria-label={t("inboxByAccount")}
             checked={prefs.inbox_by_account !== false}
             onChange={(on) => updatePrefs.mutate({ inbox_by_account: on })}
+          />
+        </SettingsRow>
+        <SettingsRow id="setting-account-dots" label={t("accountDots")} description={t("accountDotsDescription")}>
+          <Switch
+            aria-label={t("accountDots")}
+            checked={prefs.account_dots !== false}
+            onChange={(on) => updatePrefs.mutate({ account_dots: on })}
           />
         </SettingsRow>
         <SettingsRow id="setting-darken-light-emails" label={t("darkenLightEmails")} description={t("darkenLightEmailsDescription")}>
@@ -277,7 +287,7 @@ export function ReadingSettings() {
         <SettingsRow id="setting-shortcut-set" label={t("shortcutSet")} description={t("shortcutSetDescription")}>
           <select
             aria-label={t("shortcutSet")}
-            value={isShortcutPreset(prefs.keyboard_shortcuts) ? prefs.keyboard_shortcuts : DEFAULT_SHORTCUT_PRESET}
+            value={shortcutPreset}
             onChange={(e) => {
               if (isShortcutPreset(e.target.value)) setShortcutPreset(e.target.value);
             }}
@@ -290,6 +300,7 @@ export function ReadingSettings() {
             ))}
           </select>
         </SettingsRow>
+        {shortcutPreset !== "off" && <ShortcutKeysEditor preset={shortcutPreset} />}
         <SettingsRow id="setting-shortcuts" label={t("shortcuts")} description={t("shortcutsDescription")}>
           <Button variant="outline" size="sm" onClick={() => useUiStore.getState().setShortcutsOpen(true)}>
             <Keyboard className="size-4" /> {tc("show")}

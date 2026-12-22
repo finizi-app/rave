@@ -208,10 +208,10 @@ fn err(code: &'static str, msg: &str) -> AppError {
 }
 
 /// Check a server before it is used: allowed port, and (unless allowed) a
-/// host that resolves to public addresses only. Returns the checked address
+/// host that resolves to public addresses only. Returns all checked addresses
 /// to connect to (see `pin`), so a second DNS answer cannot point elsewhere;
 /// `None` when private hosts are allowed anyway.
-pub async fn check_server(host: &str, port: u16, allow_private: bool) -> Result<Option<std::net::IpAddr>, AppError> {
+pub async fn check_server(host: &str, port: u16, allow_private: bool) -> Result<Option<Vec<std::net::SocketAddr>>, AppError> {
     check_server_with(host, port, allow_private, allowed_ports()).await
 }
 
@@ -221,37 +221,40 @@ async fn check_server_with(
     port: u16,
     allow_private: bool,
     ports: &[u16],
-) -> Result<Option<std::net::IpAddr>, AppError> {
-    if !ports.contains(&port) {
-        return Err(err(codes::PORT_NOT_ALLOWED, "This port is not allowed for sending").with_detail(port.to_string()));
-    }
-    if host.trim().is_empty() || host.chars().any(|c| c.is_whitespace() || c == '/' || c == '@') {
-        return Err(err(codes::INVALID, "Check the server").with_detail("host"));
-    }
-    if !allow_private {
-        let addrs = tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| AppError::BadRequest("timeout".into()).with_code(crate::error::codes::SERVER_TIMEOUT))?
-            .map_err(|_| AppError::BadRequest("unreachable".into()).with_code(crate::error::codes::SERVER_UNREACHABLE))?;
-        let addrs: Vec<std::net::SocketAddr> = addrs.collect();
-        if addrs.iter().any(|a| crate::net_guard::is_non_public_ip(a.ip())) {
-            return Err(err(codes::HOST_NOT_ALLOWED, "This server is on a private network"));
+) -> Result<Option<Vec<std::net::SocketAddr>>, AppError> {
+    match crate::net_guard::check_server_addresses(host, port, allow_private, ports).await {
+        Ok(addrs) => Ok(addrs),
+        Err(crate::net_guard::ServerCheckError::InvalidHost) => Err(err(codes::INVALID, "Check the server").with_detail("host")),
+        Err(crate::net_guard::ServerCheckError::PortNotAllowed(port)) => {
+            Err(err(codes::PORT_NOT_ALLOWED, "This port is not allowed for sending").with_detail(port.to_string()))
         }
-        let first = addrs
-            .first()
-            .ok_or_else(|| AppError::BadRequest("unreachable".into()).with_code(crate::error::codes::SERVER_UNREACHABLE))?;
-        return Ok(Some(first.ip()));
+        Err(crate::net_guard::ServerCheckError::PrivateHost) => {
+            Err(err(codes::HOST_NOT_ALLOWED, "This server is on a private network"))
+        }
+        Err(crate::net_guard::ServerCheckError::Timeout) => {
+            Err(AppError::BadRequest("timeout".into()).with_code(crate::error::codes::SERVER_TIMEOUT))
+        }
+        Err(crate::net_guard::ServerCheckError::Unreachable) => {
+            Err(AppError::BadRequest("unreachable".into()).with_code(crate::error::codes::SERVER_UNREACHABLE))
+        }
     }
-    Ok(None)
 }
 
-/// Connect to the checked address, with TLS still verified for the host name
-/// (system roots plus `TLS_CA_CERT_PATH`).
-pub fn pin(creds: &mut SmtpCredentials, ip: Option<std::net::IpAddr>) -> Result<(), AppError> {
-    let Some(ip) = ip else { return Ok(()) };
+/// A checked socket address as a connect host string for lettre, which
+/// takes the host and port separately (so IPv6 literals are not bracketed).
+fn connect_host_string(addr: &std::net::SocketAddr) -> String {
+    addr.ip().to_string()
+}
+
+/// Connect to the checked addresses (trying each in turn), with TLS still
+/// verified for the host name (system roots plus `TLS_CA_CERT_PATH`).
+pub fn pin(creds: &mut SmtpCredentials, addrs: Option<&[std::net::SocketAddr]>) -> Result<(), AppError> {
+    let Some(addrs) = addrs else { return Ok(()) };
+    let Some(first) = addrs.first() else { return Ok(()) };
     let params = crate::extra_ca::smtp_params(crate::extra_ca::global().as_deref(), &creds.host)
         .map_err(|e| AppError::InternalError(format!("TLS parameters: {e}")))?;
-    creds.connect_host = ip.to_string();
+    creds.connect_host = connect_host_string(first);
+    creds.connect_hosts = addrs.iter().map(connect_host_string).collect();
     creds.tls_params = Some(params);
     Ok(())
 }
@@ -283,6 +286,7 @@ fn smtp_credentials_with(
     SmtpCredentials {
         host: host.to_string(),
         connect_host: host.to_string(),
+        connect_hosts: Vec::new(),
         port,
         tls: true,
         email: username.to_string(),
@@ -477,17 +481,17 @@ pub async fn credentials(
     .await
     .map_err(AppError::InternalError)?;
     let Some(s) = settings else { return Ok(None) };
-    let ip = check_server(&s.host, s.port, config.fetch_allow_private_hosts).await?;
+    let addrs = check_server(&s.host, s.port, config.fetch_allow_private_hosts).await?;
     let mut creds = credentials_from(&s, user_hash, fetch).await?;
     if s.mode == "custom" {
         upgrade(db, user_hash, &s).await;
     }
-    pin(&mut creds, ip)?;
+    pin(&mut creds, addrs.as_deref())?;
     Ok(Some(creds))
 }
 
 /// What Settings sends for an identity.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Input {
     /// "default", "account" or "custom".
     pub mode: String,
@@ -504,6 +508,20 @@ pub struct Input {
     /// Custom servers: omitted to keep the stored one.
     #[serde(default)]
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Input")
+            .field("mode", &self.mode)
+            .field("account_id", &self.account_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Turn the form into settings (`None`: the default server). The stored
@@ -646,7 +664,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let config: crate::config::AppConfig = figment::Figment::new().extract().unwrap();
+        let config = crate::config::AppConfig::test_defaults();
         assert!(has_own_transport(&db, "ab12", Some(1), "x", &config).await.unwrap());
         assert!(has_own_transport(&db, "ab12", None, "Anna@example.com", &config).await.unwrap(), "by address");
         assert!(!has_own_transport(&db, "ab12", Some(2), "anna@example.com", &config).await.unwrap(), "the chosen identity decides");
@@ -711,7 +729,7 @@ mod tests {
         old2.extend(file.encrypt(aes_gcm::Nonce::from_slice(&[4u8; 12]), &b"mg-two"[..]).unwrap());
         let stored = old2.clone();
         crate::db::pool::with_user_db(&db, "ab12", move |c| {
-            c.execute("INSERT INTO identities (display_name, email) VALUES ('', 'hek@mysensors.org')", []).unwrap();
+            c.execute("INSERT INTO identities (display_name, email) VALUES ('', 'alex@home.example')", []).unwrap();
             c.execute(
                 "INSERT INTO identity_smtp (identity_id, mode, host, port, security, username, password_enc, updated_at)
                  VALUES (2, 'custom', 'smtp.eu.mailgun.org', 587, 'starttls', 'pm', ?1, 1)",
@@ -804,13 +822,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_checked_address_is_pinned() {
-        let ip = check_server("8.8.8.8", 587, false).await.unwrap();
-        assert_eq!(ip, Some("8.8.8.8".parse().unwrap()));
+        let addrs = check_server("8.8.8.8", 587, false).await.unwrap();
+        assert_eq!(addrs.as_deref().unwrap().iter().map(|a| a.ip()).collect::<Vec<_>>(), vec!["8.8.8.8".parse::<std::net::IpAddr>().unwrap()]);
         let mut c = smtp_credentials("smtp.example.com", 587, "starttls", "u", "p".into(), false);
-        pin(&mut c, ip).unwrap();
+        pin(&mut c, addrs.as_deref()).unwrap();
         assert_eq!((c.host.as_str(), c.connect_host.as_str()), ("smtp.example.com", "8.8.8.8"));
+        assert_eq!(c.connect_hosts, vec!["8.8.8.8".to_string()]);
         assert!(c.tls_params.is_some(), "verified for smtp.example.com, not the address");
         assert_eq!(c.starttls, Some(true));
+        // IPv6 literals stay unbracketed: lettre takes host and port separately.
+        let v6 = vec![std::net::SocketAddr::new("2001:db8::1".parse().unwrap(), 587)];
+        let mut c6 = smtp_credentials("smtp.example.com", 587, "starttls", "u", "p".into(), false);
+        pin(&mut c6, Some(&v6)).unwrap();
+        assert_eq!((c6.host.as_str(), c6.connect_host.as_str()), ("smtp.example.com", "2001:db8::1"));
+        assert_eq!(c6.connect_hosts, vec!["2001:db8::1".to_string()]);
     }
 
     #[tokio::test]

@@ -88,6 +88,27 @@ pub struct SaveDraftRequest {
     /// `send_draft`, see `crate::mcp`) sends it from the same address.
     #[serde(default)]
     pub from_identity_id: Option<i64>,
+    /// OpenPGP picked in compose ("sign" or "encrypt", with " inline" for
+    /// inline PGP), kept in the draft as [`DRAFT_PGP_HEADER`] so reopening it
+    /// keeps the choice. Anything else is not kept.
+    #[serde(default)]
+    pub pgp: Option<String>,
+}
+
+/// Header of a draft in Drafts with its OpenPGP choice (see
+/// `SaveDraftRequest::pgp`). Only in the draft's own copy: a send builds the
+/// message anew.
+pub const DRAFT_PGP_HEADER: &str = "X-Rave-Pgp";
+
+/// The draft's OpenPGP choice when it is one compose makes.
+fn draft_pgp(value: Option<&str>) -> Option<&'static str> {
+    match value?.trim() {
+        "sign" => Some("sign"),
+        "encrypt" => Some("encrypt"),
+        "sign inline" => Some("sign inline"),
+        "encrypt inline" => Some("encrypt inline"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -164,6 +185,37 @@ pub async fn save_draft_handler(
     draft_locks
         .with_lock(&user_hash, &uuid.clone(), || {
             save_draft_locked(session, services, uuid, req)
+        })
+        .await
+}
+
+/// [`save_draft_handler`] for a change made to a copy read earlier from
+/// Drafts at `read_uid` (MCP `update_draft`): None, and nothing saved, when
+/// the draft was saved again since (its stored UID moved on), so a compose
+/// autosave in between is not overwritten by the older copy. The check and
+/// the save hold the draft's lock together.
+pub async fn save_draft_if_at(
+    session: SessionState,
+    services: AppServices,
+    uuid: String,
+    req: SaveDraftRequest,
+    read_uid: u32,
+) -> Result<Option<Response>, AppError> {
+    let uuid = draft_paths::parse_draft_id(&uuid)?.to_string();
+    let user_hash = session.user_hash.clone();
+    let draft_locks = services.draft_locks.clone();
+    draft_locks
+        .with_lock(&user_hash, &uuid.clone(), || async move {
+            let id = uuid.clone();
+            let now = db::pool::with_user_db(&services.db_pool_manager, &session.user_hash, move |conn| {
+                Ok(db::drafts::get_staging(conn, &id)?.and_then(|s| s.imap_uid))
+            })
+            .await
+            .map_err(AppError::InternalError)?;
+            if now != Some(read_uid) {
+                return Ok(None);
+            }
+            save_draft_locked(session, services, uuid, req).await.map(Some)
         })
         .await
 }
@@ -347,6 +399,7 @@ async fn delete_draft_locked(
     })
     .await
     .map_err(AppError::InternalError)?;
+    db_pool_manager.stats().bump(&session.user_hash, crate::internal_stats::Key::DraftsDiscarded);
 
     // Expunge from IMAP: the UID we stored plus every copy carrying this
     // draft's Message-ID (the stored UID can be missing or stale).
@@ -436,7 +489,10 @@ pub fn build_draft_rfc822(req: &SaveDraftRequest, from_email: &str, message_id: 
         .parse()
         .map_err(|e: lettre::address::AddressError| e.to_string())?;
 
+    // keep_bcc: these bytes are only stored in Drafts, never sent, and
+    // reopening the draft reads Bcc back from them; lettre drops it otherwise.
     let mut builder = lettre::Message::builder()
+        .keep_bcc()
         .message_id(Some(message_id.to_string()))
         .from(from_mailbox.clone())
         .subject(&req.subject);
@@ -476,6 +532,11 @@ pub fn build_draft_rfc822(req: &SaveDraftRequest, from_email: &str, message_id: 
     if let Some(ref refs) = req.references {
         builder = builder.references(refs.clone());
     }
+    if let Some(pgp) = draft_pgp(req.pgp.as_deref()) {
+        use lettre::message::header::{HeaderName, HeaderValue};
+        let name = HeaderName::new_from_ascii_str(DRAFT_PGP_HEADER);
+        builder = builder.raw_header(HeaderValue::new(name, pgp.to_string()));
+    }
 
     let email = if let Some(ref html) = req.html_body {
         builder
@@ -502,6 +563,23 @@ pub fn build_draft_rfc822(req: &SaveDraftRequest, from_email: &str, message_id: 
     Ok(email.formatted())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{post, delete};
+
+    Routes::new()
+        .route("/drafts/reply-for", post(get_reply_draft_handler))
+        .demo(Method::POST, Demo::Write)
+        .route("/drafts/{uuid}", post(save_draft_handler))
+        .demo(Method::POST, Demo::Draft)
+        .route("/drafts/{uuid}", delete(delete_draft_handler))
+        .demo(Method::DELETE, Demo::Write)
+        .authed()
+}
+
 #[cfg(test)]
 mod draft_build_tests {
     use super::*;
@@ -523,6 +601,27 @@ mod draft_build_tests {
     }
 
     #[test]
+    fn a_draft_keeps_its_openpgp_choice() {
+        for (pgp, header) in [
+            (Some("encrypt inline"), Some("X-Rave-Pgp: encrypt inline")),
+            (Some("sign"), Some("X-Rave-Pgp: sign")),
+            (Some("sign inline"), Some("X-Rave-Pgp: sign inline")),
+            (Some("off"), None),
+            (Some("encrypt\r\nBcc: eve@example.com"), None),
+            (None, None),
+        ] {
+            let mut r = req("bob@example.com");
+            r.pgp = pgp.map(str::to_string);
+            let bytes = build_draft_rfc822(&r, "anna@example.com", "<x@draft>").unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            match header {
+                Some(h) => assert!(text.contains(&format!("{h}\r\n")), "{pgp:?}: {text}"),
+                None => assert!(!text.contains("X-Rave-Pgp"), "{pgp:?}: {text}"),
+            }
+        }
+    }
+
+    #[test]
     fn unparsable_recipients_alone_still_build() {
         assert!(build_draft_rfc822(&req("not an address"), "anna@example.com", "<x@draft>").is_ok());
     }
@@ -531,6 +630,16 @@ mod draft_build_tests {
     fn recipients_are_kept() {
         let bytes = build_draft_rfc822(&req("bob@example.com"), "anna@example.com", "<x@draft>").unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("To: bob@example.com"));
+    }
+
+    #[test]
+    fn a_draft_keeps_its_bcc() {
+        let mut r = req("bob@example.com");
+        r.bcc = "Carl <carl@example.org>, dana@example.net".into();
+        let bytes = build_draft_rfc822(&r, "anna@example.com", "<x@draft>").unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let bcc = text.lines().find(|l| l.starts_with("Bcc:")).expect("Bcc header kept");
+        assert!(bcc.contains("carl@example.org") && bcc.contains("dana@example.net"), "{bcc}");
     }
 
     #[test]

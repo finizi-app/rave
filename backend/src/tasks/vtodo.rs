@@ -5,10 +5,13 @@
 //!
 //! - **Read** ([`parse`]): the first VTODO without RECURRENCE-ID. SUMMARY,
 //!   DESCRIPTION, DUE (else DTSTART + DURATION), PRIORITY, STATUS and
-//!   COMPLETED, RELATED-TO (RELTYPE=PARENT, the default), the first VALARM's
+//!   COMPLETED, RELATED-TO (RELTYPE=PARENT, the default; DEPENDS-ON,
+//!   X-RAVE-BLOCKS and X-RAVE-RELATED as links, `tasks::links`), the first VALARM's
 //!   TRIGGER, and `X-RAVE-MESSAGE` (the mail the task was made from: its
 //!   Message-ID as the value, folder and UID as `X-RAVE-FOLDER`/`X-RAVE-UID`
-//!   parameters; other clients keep or drop an X- property, never act on it).
+//!   parameters; other clients keep or drop an X- property, never act on it),
+//!   and `X-RAVE-COLUMN` (the board column of a task in a column without a
+//!   STATUS of its own, `tasks::board`).
 //!   Objects over [`MAX_RAW_BYTES`] are not read; texts are cut at
 //!   [`MAX_TITLE_CHARS`] / [`MAX_NOTES_CHARS`]; all cutting is by characters.
 //! - **Write** ([`apply`]): only the properties in the [`Patch`] are touched;
@@ -63,12 +66,91 @@ pub struct Todo {
     pub status: Option<String>,
     pub parent_uid: Option<String>,
     pub mail: Option<MailLink>,
+    /// X-RAVE-COLUMN: the board column (an id), when STATUS alone does not say it.
+    pub column: Option<String>,
     /// Minutes before DUE of the first alarm, when it is relative to DUE.
     pub reminder_minutes: Option<i64>,
     /// When the first alarm fires (unix seconds).
     pub reminder_at: Option<i64>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// CATEGORIES (every line, each value once, as written): on a board the
+    /// ones named as its labels are those labels (`tasks::marks`).
+    pub categories: Vec<String>,
+    /// Links to other tasks of the list (`tasks::links`): RELATED-TO lines
+    /// with RELTYPE=DEPENDS-ON (RFC 9253: this task is blocked by that one),
+    /// X-RAVE-BLOCKS or X-RAVE-RELATED, as (type, UID).
+    pub links: Vec<(String, String)>,
+}
+
+/// The RELTYPE a link of `kind` is written with (`tasks::links` types).
+pub fn link_reltype(kind: &str) -> Option<&'static str> {
+    match kind {
+        "blocked_by" => Some("DEPENDS-ON"),
+        "blocks" => Some("X-RAVE-BLOCKS"),
+        "related" => Some("X-RAVE-RELATED"),
+        _ => None,
+    }
+}
+
+/// A RELATED-TO line's link type, when it is a link Rave reads.
+fn link_kind(line: &Line) -> Option<&'static str> {
+    let t = line.param("RELTYPE")?;
+    ["blocked_by", "blocks", "related"].into_iter().find(|k| link_reltype(k).is_some_and(|r| r.eq_ignore_ascii_case(t.trim())))
+}
+
+/// Links a task keeps at most (more are not read).
+pub const MAX_LINKS: usize = 100;
+
+fn links_of(c: &Component) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for l in c.get_all("RELATED-TO") {
+        let Some(kind) = link_kind(l) else { continue };
+        let uid = l.value().trim().to_string();
+        if uid.is_empty() || uid.len() > MAX_UID_BYTES || uid.chars().any(char::is_control) || out.len() >= MAX_LINKS {
+            continue;
+        }
+        let item = (kind.to_string(), uid);
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Categories a task keeps at most, and the longest one read.
+pub const MAX_CATEGORIES: usize = 100;
+const MAX_CATEGORY_CHARS: usize = 200;
+
+/// The values of CATEGORIES lines (comma-separated, escaped commas kept).
+fn categories_of(c: &Component) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in c.get_all("CATEGORIES") {
+        let raw = line.value();
+        let mut part = String::new();
+        let mut chars = raw.chars().peekable();
+        let mut parts = Vec::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        part.push('\\');
+                        part.push(n);
+                    }
+                }
+                ',' => parts.push(std::mem::take(&mut part)),
+                other => part.push(other),
+            }
+        }
+        parts.push(part);
+        for p in parts {
+            let v = crate::calendar::ics::clip_chars(crate::calendar::feed::unescape(&p).trim(), MAX_CATEGORY_CHARS);
+            if !v.is_empty() && !v.chars().any(char::is_control) && !out.contains(&v) && out.len() < MAX_CATEGORIES {
+                out.push(v);
+            }
+        }
+    }
+    out
 }
 
 fn text_value(line: &Line, max: usize) -> String {
@@ -164,8 +246,11 @@ pub fn parse(raw: &str, zone: Tz) -> Option<Todo> {
         folder: l.param("X-RAVE-FOLDER").map(|f| crate::calendar::ics::clip_chars(&f, MAX_LINK_CHARS)).filter(|f| !f.is_empty()),
         uid: l.param("X-RAVE-UID").and_then(|u| u.trim().parse::<u32>().ok()).filter(|u| *u > 0),
     });
+    t.column = c.value("X-RAVE-COLUMN").map(str::trim).filter(|v| is_column_id(v)).map(str::to_string);
     t.created_at = c.get("CREATED").and_then(|l| cal.dt(l)).map(|p| rfc3339(p.dt));
     t.updated_at = c.get("LAST-MODIFIED").and_then(|l| cal.dt(l)).map(|p| rfc3339(p.dt));
+    t.categories = categories_of(c);
+    t.links = links_of(c);
     if let Some(alarm) = c.subs("VALARM").first() {
         read_alarm(&cal, alarm, start, due_dt, zone, &mut t);
     }
@@ -234,18 +319,42 @@ impl DueInput {
     }
 }
 
+/// The VTODO STATUS values a change can set (RFC 5545 3.8.1.11).
+pub const STATUSES: [&str; 4] = ["NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED"];
+
+/// A board column id: 1 to 64 ASCII letters, digits, `-` or `_` (it is
+/// written into VTODOs and, later, into Matrix state keys).
+pub fn is_column_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// What a change sets (`None`: left as it is).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Patch {
     pub title: Option<String>,
     pub notes: Option<String>,
+    /// Text added to the notes as they are when the change is written (on a
+    /// line of its own, a blank line after notes already there; see
+    /// [`append_notes`]). Not together with `notes`.
+    pub notes_append: Option<String>,
     /// `Some(None)` removes the due date.
     pub due: Option<Option<DueInput>>,
     pub priority: Option<i64>,
     pub completed: Option<bool>,
+    /// One of [`STATUSES`]; COMPLETED and NEEDS-ACTION do what `completed`
+    /// does. Not together with `completed`.
+    pub status: Option<String>,
+    /// X-RAVE-COLUMN; `Some(None)` removes it.
+    pub column: Option<Option<String>>,
     pub parent_uid: Option<Option<String>>,
     pub reminder_minutes: Option<Option<i64>>,
     pub mail: Option<Option<MailLink>>,
+    /// CATEGORIES, all of them (replaces every CATEGORIES line; empty
+    /// removes them).
+    pub categories: Option<Vec<String>>,
+    /// Links to other tasks (type, UID), all of them: replaces the
+    /// RELATED-TO lines of the link types, other RELATED-TO lines stay.
+    pub links: Option<Vec<(String, String)>>,
 }
 
 impl Patch {
@@ -261,6 +370,11 @@ impl Patch {
         if self.notes.as_ref().is_some_and(|t| t.chars().count() > MAX_NOTES_CHARS) {
             return Err("notes");
         }
+        if let Some(add) = &self.notes_append
+            && (self.notes.is_some() || add.trim().is_empty() || add.chars().count() > MAX_NOTES_CHARS)
+        {
+            return Err("notes_append");
+        }
         if let Some(Some(d)) = &self.due
             && d.dt().is_none()
         {
@@ -268,6 +382,16 @@ impl Patch {
         }
         if self.priority.is_some_and(|p| !(0..=9).contains(&p)) {
             return Err("priority");
+        }
+        if let Some(st) = &self.status
+            && (self.completed.is_some() || !STATUSES.contains(&st.as_str()))
+        {
+            return Err("status");
+        }
+        if let Some(Some(c)) = &self.column
+            && !is_column_id(c)
+        {
+            return Err("column");
         }
         if let Some(Some(m)) = self.reminder_minutes
             && m.abs() > MAX_REMINDER_MINUTES
@@ -279,9 +403,30 @@ impl Patch {
         {
             return Err("parent_id");
         }
+        if let Some(cats) = &self.categories
+            && (cats.len() > MAX_CATEGORIES || cats.iter().any(|c| c.trim().is_empty() || c.chars().count() > MAX_CATEGORY_CHARS || c.chars().any(char::is_control)))
+        {
+            return Err("labels");
+        }
+        if let Some(links) = &self.links
+            && (links.len() > MAX_LINKS
+                || links.iter().any(|(k, u)| link_reltype(k).is_none() || u.trim().is_empty() || u.len() > MAX_UID_BYTES || u.chars().any(char::is_control)))
+        {
+            return Err("links");
+        }
         Ok(())
     }
 }
+
+/// The notes with `add` appended: on a line of its own, a blank line
+/// between it and notes already there.
+pub fn append_notes(current: &str, add: &str) -> String {
+    let (current, add) = (current.trim_end(), add.trim_matches(['\r', '\n']).trim_end());
+    if current.trim().is_empty() { add.to_string() } else { format!("{current}\n\n{add}") }
+}
+
+/// The notes a change appends to are over the limit (the field the error names).
+pub const NOTES_TOO_LONG: &str = "notes_append (the notes would be too long)";
 
 fn vtimezone_for(cal: &mut Ical, zone: Tz, around: NaiveDateTime) {
     let tzid = zone.name();
@@ -340,7 +485,11 @@ pub fn apply(raw: &str, patch: &Patch, now: DateTime<Utc>) -> Result<String, App
         if let Some(title) = &patch.title {
             c.set("SUMMARY", &format!("SUMMARY:{}", ie::escape_text(title.trim())));
         }
-        if let Some(notes) = &patch.notes {
+        let appended = patch.notes_append.as_ref().map(|add| append_notes(&c.get("DESCRIPTION").map(|l| text_value(l, usize::MAX)).unwrap_or_default(), add));
+        if appended.as_ref().is_some_and(|n| n.chars().count() > MAX_NOTES_CHARS) {
+            return Err(ApplyError::Invalid(NOTES_TOO_LONG));
+        }
+        if let Some(notes) = patch.notes.as_ref().or(appended.as_ref()) {
             if notes.trim().is_empty() {
                 c.remove("DESCRIPTION");
             } else {
@@ -354,15 +503,52 @@ pub fn apply(raw: &str, patch: &Patch, now: DateTime<Utc>) -> Result<String, App
                 c.set("PRIORITY", &format!("PRIORITY:{p}"));
             }
         }
-        if let Some(done) = patch.completed {
-            if done {
+        let status = patch.status.as_deref().or(match patch.completed {
+            Some(true) => Some("COMPLETED"),
+            Some(false) => Some("NEEDS-ACTION"),
+            None => None,
+        });
+        match status {
+            Some("COMPLETED") => {
                 c.set("STATUS", "STATUS:COMPLETED");
                 c.set("COMPLETED", &format!("COMPLETED:{}", ie::stamp(now)));
                 c.set("PERCENT-COMPLETE", "PERCENT-COMPLETE:100");
-            } else {
+            }
+            Some("NEEDS-ACTION") => {
                 c.set("STATUS", "STATUS:NEEDS-ACTION");
                 c.remove("COMPLETED");
                 c.remove("PERCENT-COMPLETE");
+            }
+            Some(other) => {
+                // IN-PROCESS or CANCELLED: not completed; a progress of
+                // 100 % would say it is.
+                c.set("STATUS", &format!("STATUS:{other}"));
+                c.remove("COMPLETED");
+                if c.value("PERCENT-COMPLETE").is_some_and(|v| v.trim() == "100") {
+                    c.remove("PERCENT-COMPLETE");
+                }
+            }
+            None => {}
+        }
+        if let Some(column) = &patch.column {
+            c.remove("X-RAVE-COLUMN");
+            if let Some(id) = column {
+                c.add(&format!("X-RAVE-COLUMN:{id}"));
+            }
+        }
+        if let Some(cats) = &patch.categories {
+            c.remove("CATEGORIES");
+            if !cats.is_empty() {
+                let v: Vec<String> = cats.iter().map(|x| ie::escape_text(x.trim())).collect();
+                c.add(&format!("CATEGORIES:{}", v.join(",")));
+            }
+        }
+        if let Some(links) = &patch.links {
+            c.retain("RELATED-TO", |l| link_kind(l).is_none());
+            for (kind, uid) in links {
+                if let Some(t) = link_reltype(kind) {
+                    c.add(&format!("RELATED-TO;RELTYPE={t}:{}", uid.trim()));
+                }
             }
         }
         if let Some(parent) = &patch.parent_uid {
@@ -457,6 +643,37 @@ pub fn new_object(uid: &str, patch: &Patch, now: DateTime<Utc>) -> Result<String
     let eol = cal.eol().to_string();
     cal.add_component(Component::from_lines(&lines, &eol));
     apply(&cal.text(), patch, now)
+}
+
+/// Whether a task repeats: a repeat rule or dates on its master, or
+/// overrides of its occurrences.
+pub fn repeats(raw: &str) -> bool {
+    let Some(cal) = Ical::parse(raw) else { return false };
+    let todos: Vec<&Component> = cal.components().filter(|c| c.kind() == "VTODO").collect();
+    todos.iter().any(|c| c.get("RECURRENCE-ID").is_some() || c.get("RRULE").is_some() || c.get("RDATE").is_some())
+}
+
+/// A task's object as a card on a shared board keeps it: everything but
+/// what a card cannot carry, the repeat rule (and the overrides of its
+/// occurrences) and the link to a parent task. `None`: not readable.
+pub fn as_card(raw: &str) -> Option<String> {
+    if raw.len() > MAX_RAW_BYTES {
+        return None;
+    }
+    let mut cal = Ical::parse(raw)?;
+    let i = master_index(&cal)?;
+    let uid = master(&cal)?.uid()?.to_string();
+    {
+        let c = master_mut(&mut cal, i);
+        for name in ["RRULE", "RDATE", "EXDATE", "EXRULE"] {
+            c.remove(name);
+        }
+        // Links name tasks by UID: the card carries them by number.
+        c.retain("RELATED-TO", |l| !is_parent_link(l) && link_kind(l).is_none());
+    }
+    cal.retain_components(|c| !(c.kind() == "VTODO" && c.get("RECURRENCE-ID").is_some() && c.uid() == Some(uid.as_str())));
+    // Only overrides, no master: nothing to keep.
+    cal.components().any(|c| c.kind() == "VTODO").then(|| cal.text())
 }
 
 /// A user's zone, or UTC.

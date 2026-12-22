@@ -3,6 +3,7 @@
 import { useMemo, useRef, useEffect, useLayoutEffect, useState } from "react";
 import { useCalendarStore } from "@/stores/useCalendarStore";
 import { useCalendarEvents } from "@/hooks/useCalendar";
+import { useShownEvents } from "@/hooks/useCalendarQuickList";
 import {
   isRecurringEvent,
   getDayViewRange,
@@ -19,6 +20,7 @@ import { TaskChip, useTasksByDay } from "./TaskChip";
 import { EventListPopover, type EventListPopoverState } from "./EventListPopover";
 import { EventChip } from "./EventChip";
 import { CalendarContextMenu, type CalendarContextMenuState } from "./CalendarContextMenu";
+import { useOpenDayNoteAction } from "./dayNotes";
 import { cn } from "@/lib/utils";
 import { useTranslations } from "@/lib/i18n";
 import type { CalendarEvent } from "@/types/calendar";
@@ -45,8 +47,10 @@ export function DayView({ timeFormat, date, background = false }: DayViewProps) 
     [selectedDate],
   );
   const { data } = useCalendarEvents(range.start, range.end, { background });
+  const openDayNote = useOpenDayNoteAction();
   const dayTasks = useTasksByDay(formatDateISO(selectedDate), formatDateISO(selectedDate), background).get(formatDateISO(selectedDate)) ?? [];
-  const events = useMemo(() => data?.events ?? [], [data]);
+  // Without the calendars hidden in the quick list (Calendars in the header).
+  const events = useShownEvents(data?.events);
 
   const hours = getHours();
 
@@ -102,7 +106,7 @@ export function DayView({ timeFormat, date, background = false }: DayViewProps) 
   const handleEventContextMenu = (x: number, y: number, ev: CalendarEvent) => {
     // Nothing to change or delete in a read-only calendar.
     if (isReadOnlyEvent(ev)) return;
-    setContextMenu({ x, y, type: "event", eventId: ev.id, eventTitle: ev.title, recurring: isRecurringEvent(ev), guestCopy: !!ev.guest_copy });
+    setContextMenu({ x, y, type: "event", eventId: ev.id, eventTitle: ev.title, recurring: isRecurringEvent(ev), guestCopy: !!ev.guest_copy, timesLocked: !!ev.shared?.times_locked });
   };
 
   const [currentMinutes, setCurrentMinutes] = useState(() => {
@@ -271,6 +275,7 @@ export function DayView({ timeFormat, date, background = false }: DayViewProps) 
         state={contextMenu}
         onClose={() => setContextMenu(null)}
         timeFormat={timeFormat}
+        onOpenDayNote={openDayNote}
       />
     </div>
   );

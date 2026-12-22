@@ -266,6 +266,17 @@ pub async fn list(
     Ok(res)
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::get;
+
+    Routes::new()
+        .route("/relay-senders", get(list))
+        .authed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,8 @@ import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 
+vi.mock("@/hooks/useMute", async () => (await import("@/test/muteFollowUpMocks")).muteModule);
+vi.mock("@/hooks/useFollowUps", async () => (await import("@/test/muteFollowUpMocks")).followUpModule);
 vi.mock("framer-motion", () => ({
   AnimatePresence: ({ children }: { children: ReactNode }) => <>{children}</>,
   motion: { div: ({ children, ...props }: React.HTMLAttributes<HTMLDivElement>) => <div {...props}>{children}</div> },
@@ -15,6 +17,7 @@ const { mockUiState, mockUseMessage, mockMutate, mockIsMobile } = vi.hoisted(() 
     effectiveAnimationMode: "off" as "rich" | "medium" | "subtle" | "off",
     conversationView: true,
     markReadDelay: 0,
+    openedBy: "open" as "open" | "step",
     readingBodyMode: "html" as "html" | "plain",
     readingShowHeaders: false,
     selectMessage: vi.fn(),
@@ -59,6 +62,7 @@ vi.mock("@/hooks/useMessages", () => ({
 
 vi.mock("@/hooks/usePgp", () => ({
   usePgpKeys: () => ({ data: null }),
+  useServerHealth: () => ({ data: undefined }),
   useServerCapability: () => false,
 }));
 
@@ -141,12 +145,21 @@ describe("ReadingPane mark as read", () => {
     mockUiState.mobilePanelView = "list";
     mockUiState.conversationView = true;
     mockUiState.markReadDelay = 0;
+    mockUiState.openedBy = "open";
   });
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it("'when opened' marks the message (and its conversation) read after the short dwell", () => {
+  it("'when opened' marks a clicked message (and its conversation) read at once", () => {
+    show(1);
+    render(<ReadingPane />);
+    act(() => vi.advanceTimersByTime(0));
+    expect(markedRead().sort()).toEqual([1, 99]);
+  });
+
+  it("'when opened' waits a moment for a message stepped to with j / k", () => {
+    mockUiState.openedBy = "step";
     show(1);
     render(<ReadingPane />);
     act(() => vi.advanceTimersByTime(1499));
@@ -155,8 +168,47 @@ describe("ReadingPane mark as read", () => {
     expect(markedRead().sort()).toEqual([1, 99]);
   });
 
-  it("'when opened' is immediate on phones", () => {
+  it("stepping past messages leaves them unread, and each step starts the wait again", () => {
+    mockUiState.openedBy = "step";
+    show(1);
+    const { rerender } = render(<ReadingPane />);
+    act(() => vi.advanceTimersByTime(1000));
+    show(2);
+    rerender(<ReadingPane />);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(markedRead()).toEqual([]);
+    act(() => vi.advanceTimersByTime(500));
+    expect(markedRead()).toContain(2);
+    expect(markedRead()).not.toContain(1);
+  });
+
+  it("a click on the message stepped to marks it read at once", () => {
+    mockUiState.openedBy = "step";
+    show(1);
+    const { rerender } = render(<ReadingPane />);
+    act(() => vi.advanceTimersByTime(500));
+    mockUiState.openedBy = "open";
+    rerender(<ReadingPane />);
+    act(() => vi.advanceTimersByTime(0));
+    expect(markedRead()).toContain(1);
+  });
+
+  it("a click after stepping marks the clicked message at once, not the ones passed", () => {
+    mockUiState.openedBy = "step";
+    show(1);
+    const { rerender } = render(<ReadingPane />);
+    act(() => vi.advanceTimersByTime(500));
+    mockUiState.openedBy = "open";
+    show(2);
+    rerender(<ReadingPane />);
+    act(() => vi.advanceTimersByTime(0));
+    expect(markedRead()).toContain(2);
+    expect(markedRead()).not.toContain(1);
+  });
+
+  it("'when opened' is immediate on phones, also for a step", () => {
     mockIsMobile.value = true;
+    mockUiState.openedBy = "step";
     mockUiState.mobilePanelView = "reading";
     show(1);
     render(<ReadingPane />);
@@ -213,7 +265,7 @@ describe("ReadingPane mark as read", () => {
     show(1);
     render(<ReadingPane />);
     expect(screen.queryByTestId("thread-view")).toBeNull();
-    act(() => vi.advanceTimersByTime(1500));
+    act(() => vi.advanceTimersByTime(0));
     expect(markedRead()).toEqual([1]);
   });
 

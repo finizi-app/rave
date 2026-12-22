@@ -11,6 +11,41 @@ use rusqlite::Connection;
 use crate::users::flags::UserFlags;
 use crate::users::gate::UserGate;
 
+/// Why a pool could not open a connection.
+///
+/// r2d2 reports each failure through the `log` crate, which Rave does not
+/// print, and then only says that it timed out waiting for a connection. This
+/// logs each failure (the SQLite error: locked, read-only, disk I/O and so on)
+/// and keeps the last one for the error message.
+#[derive(Debug, Clone)]
+pub(crate) struct PoolErrors {
+    db: &'static str,
+    last: Arc<Mutex<Option<String>>>,
+}
+
+impl PoolErrors {
+    pub(crate) fn new(db: &'static str) -> Self {
+        Self { db, last: Arc::new(Mutex::new(None)) }
+    }
+
+    /// `error` with the last connection error, when there was one.
+    pub(crate) fn explain(&self, error: impl std::fmt::Display) -> String {
+        match self.last.lock().ok().and_then(|l| l.clone()) {
+            Some(last) => format!("{error} (last error: {last})"),
+            None => error.to_string(),
+        }
+    }
+}
+
+impl r2d2::HandleError<rusqlite::Error> for PoolErrors {
+    fn handle_error(&self, error: rusqlite::Error) {
+        tracing::warn!(db = self.db, error = %error, "could not open a database connection");
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(error.to_string());
+        }
+    }
+}
+
 /// Runs once per newly-created physical SQLite connection (not per checkout):
 /// enables WAL journal mode and foreign key enforcement, plus:
 /// - synchronous=FULL: a commit is on disk (the WAL fsynced) before it
@@ -58,11 +93,17 @@ pub struct DbPoolManager {
     max_connections_per_user: u32,
     idle_timeout: Duration,
     max_users: usize,
-    pools: Mutex<HashMap<String, PoolEntry>>,
+    pools: Arc<Mutex<HashMap<String, PoolEntry>>>,
+    /// One lock per user, held while their pool is opened (and the database
+    /// migrated) and while it is taken away: two requests do not migrate the
+    /// same database at once, and a deletion waits for an opening under way.
+    opening: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Users shut down (see `crate::users::shutdown`).
     gate: Arc<UserGate>,
     /// Disabled users and those who must change their password.
     flags: Arc<UserFlags>,
+    /// Usage counters waiting to be written (`crate::internal_stats`).
+    stats: Arc<crate::internal_stats::Counters>,
 }
 
 impl DbPoolManager {
@@ -77,10 +118,25 @@ impl DbPoolManager {
             max_connections_per_user,
             idle_timeout,
             max_users,
-            pools: Mutex::new(HashMap::new()),
+            pools: Arc::new(Mutex::new(HashMap::new())),
+            opening: Arc::new(Mutex::new(HashMap::new())),
             gate: Arc::new(UserGate::default()),
             flags: Arc::new(UserFlags::default()),
+            stats: Arc::new(crate::internal_stats::Counters::from_env()),
         }
+    }
+
+    /// The directory the users' data is under (tests tell their
+    /// environments apart by it).
+    #[cfg(all(test, feature = "matrix"))]
+    pub fn data_dir(&self) -> &str {
+        &self.data_dir
+    }
+
+    /// The users' usage counters (`crate::internal_stats`), written to their
+    /// databases every few seconds.
+    pub fn stats(&self) -> &Arc<crate::internal_stats::Counters> {
+        &self.stats
     }
 
     /// Which users are shut down; shared with whatever else writes under
@@ -106,6 +162,8 @@ impl DbPoolManager {
     /// so the caller can wait for connections still in use before dropping it
     /// (that closes the file).
     pub(crate) fn take_pool(&self, user_hash: &str) -> Option<Pool<SqliteConnectionManager>> {
+        let opening = self.opener().user_lock(user_hash);
+        let _opening = opening.lock().unwrap_or_else(|e| e.into_inner());
         self.pools.lock().expect("db pool map poisoned").remove(user_hash).map(|e| e.pool)
     }
 
@@ -115,69 +173,48 @@ impl DbPoolManager {
         self.pools.lock().expect("db pool map poisoned").contains_key(user_hash)
     }
 
-    /// Returns the pool for `user_hash`, creating it (and the user's data
-    /// directory) on first access. An existing database gets the migrations
-    /// added since (an error, and no pool, when they fail); a new one is not
-    /// migrated here - call `auth::user_data::provision_user_data` first.
-    fn get_pool(&self, user_hash: &str) -> Result<Pool<SqliteConnectionManager>, String> {
+    /// The pool for `user_hash` when one is held (a map lookup).
+    fn held_pool(&self, user_hash: &str) -> Result<Option<Pool<SqliteConnectionManager>>, String> {
         // Checked under the map lock, so a deletion that takes the pool after
         // closing the gate cannot miss one created meanwhile.
         let mut pools = self.pools.lock().expect("db pool map poisoned");
         if self.gate.is_deleted(user_hash) {
             return Err("This user's data is being removed".to_string());
         }
-
-        if let Some(entry) = pools.get_mut(user_hash) {
+        Ok(pools.get_mut(user_hash).map(|entry| {
             entry.last_accessed = Instant::now();
-            return Ok(entry.pool.clone());
+            entry.pool.clone()
+        }))
+    }
+
+    fn opener(&self) -> Opener {
+        Opener {
+            data_dir: self.data_dir.clone(),
+            max_connections_per_user: self.max_connections_per_user,
+            max_users: self.max_users,
+            pools: self.pools.clone(),
+            opening: self.opening.clone(),
+            gate: self.gate.clone(),
         }
+    }
 
-        if pools.len() >= self.max_users
-            && let Some(lru_key) = pools
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_accessed)
-                .map(|(k, _)| k.clone())
-        {
-            pools.remove(&lru_key);
+    /// Returns the pool for `user_hash`, creating it (and the user's data
+    /// directory) on first access. An existing database gets the migrations
+    /// added since (an error, and no pool, when they fail); a new one is not
+    /// migrated here - call `auth::user_data::provision_user_data` first.
+    ///
+    /// Opening (file, migrations, `PRAGMA optimize`) runs on a blocking
+    /// thread and outside the map lock: other users' requests do not wait
+    /// for it, nor does the async executor.
+    async fn get_pool(&self, user_hash: &str) -> Result<Pool<SqliteConnectionManager>, String> {
+        if let Some(pool) = self.held_pool(user_hash)? {
+            return Ok(pool);
         }
-
-        let dir = Path::new(&self.data_dir).join(user_hash);
-        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create db dir: {e}"))?;
-        let db_path = dir.join("db.sqlite");
-        let existed = db_path.exists();
-
-        let manager = SqliteConnectionManager::file(&db_path);
-        let pool = Pool::builder()
-            .max_size(self.max_connections_per_user)
-            .connection_customizer(Box::new(PragmaCustomizer))
-            .build(manager)
-            .map_err(|e| format!("Failed to build connection pool: {e}"))?;
-
-        // An existing database may predate migrations added since the user's
-        // last login; new ones are provisioned (and migrated) at login. One
-        // whose migrations fail is not used (code would meet a schema it
-        // does not know); the pool is not kept, so the next request tries
-        // again.
-        if existed {
-            let mut conn = pool.get().map_err(|e| {
-                tracing::error!(error = %e, "Could not open user database for migrations; not using it");
-                format!("Could not open the user database: {e}")
-            })?;
-            crate::auth::user_data::run_user_migrations(&mut conn).map_err(|e| {
-                tracing::error!(error = %e, "Migrating user database failed; not using it until a migration succeeds");
-                format!("The user database could not be upgraded: {e}")
-            })?;
-        }
-
-        pools.insert(
-            user_hash.to_string(),
-            PoolEntry {
-                pool: pool.clone(),
-                last_accessed: Instant::now(),
-            },
-        );
-
-        Ok(pool)
+        let opener = self.opener();
+        let user_hash = user_hash.to_string();
+        tokio::task::spawn_blocking(move || opener.open(&user_hash))
+            .await
+            .map_err(|e| format!("Opening the user database panicked: {e}"))?
     }
 
     /// Drops any pool unused for longer than `idle_timeout`.
@@ -197,10 +234,18 @@ impl DbPoolManager {
         let mut done = 0;
         for (user_hash, entry) in pools {
             match entry.pool.get_timeout(Duration::from_millis(500)) {
-                Ok(conn) => match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-                    Ok(()) => done += 1,
-                    Err(e) => tracing::warn!(user_hash = %user_hash, error = %e, "WAL checkpoint at shutdown failed"),
-                },
+                // `optimize` first: SQLite's advice for closing a connection
+                // (statistics for what the run's queries used). On its own,
+                // so a failure there (busy) does not skip the checkpoint.
+                Ok(conn) => {
+                    if let Err(e) = conn.execute_batch("PRAGMA optimize;") {
+                        tracing::debug!(user_hash = %user_hash, error = %e, "PRAGMA optimize at shutdown failed");
+                    }
+                    match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                        Ok(()) => done += 1,
+                        Err(e) => tracing::warn!(user_hash = %user_hash, error = %e, "WAL checkpoint at shutdown failed"),
+                    }
+                }
                 Err(e) => tracing::warn!(user_hash = %user_hash, error = %e, "Database busy at shutdown, not checkpointed"),
             }
         }
@@ -221,6 +266,146 @@ impl DbPoolManager {
     }
 }
 
+/// What opening a user's pool needs, owned so it can run on a blocking
+/// thread (see [`DbPoolManager::get_pool`]).
+struct Opener {
+    data_dir: String,
+    max_connections_per_user: u32,
+    max_users: usize,
+    pools: Arc<Mutex<HashMap<String, PoolEntry>>>,
+    opening: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    gate: Arc<UserGate>,
+}
+
+impl Opener {
+    fn user_lock(&self, user_hash: &str) -> Arc<Mutex<()>> {
+        self.opening.lock().expect("db opening map poisoned").entry(user_hash.to_string()).or_default().clone()
+    }
+
+    /// Blocking: opens (and migrates) the user's database and keeps the pool.
+    fn open(&self, user_hash: &str) -> Result<Pool<SqliteConnectionManager>, String> {
+        let lock = self.user_lock(user_hash);
+        let _opening = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Opened by the request this one waited for, or being removed.
+        {
+            let mut pools = self.pools.lock().expect("db pool map poisoned");
+            if self.gate.is_deleted(user_hash) {
+                return Err("This user's data is being removed".to_string());
+            }
+            if let Some(entry) = pools.get_mut(user_hash) {
+                entry.last_accessed = Instant::now();
+                return Ok(entry.pool.clone());
+            }
+        }
+
+        let dir = Path::new(&self.data_dir).join(user_hash);
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create db dir: {e}"))?;
+        let db_path = dir.join("db.sqlite");
+        let existed = db_path.exists();
+
+        let manager = SqliteConnectionManager::file(&db_path);
+        let errors = PoolErrors::new("user");
+        let builder = Pool::builder();
+        // Tests of a database that cannot be opened end in seconds rather
+        // than after r2d2's default 30 s of retries.
+        #[cfg(test)]
+        let builder = builder.connection_timeout(Duration::from_secs(5));
+        let pool = builder
+            .max_size(self.max_connections_per_user)
+            .connection_customizer(Box::new(PragmaCustomizer))
+            .error_handler(Box::new(errors.clone()))
+            .build(manager)
+            .map_err(|e| format!("Failed to build connection pool: {}", errors.explain(e)))?;
+
+        // An existing database may predate migrations added since the user's
+        // last login; new ones are provisioned (and migrated) at login. One
+        // whose migrations fail is not used (code would meet a schema it
+        // does not know); the pool is not kept, so the next request tries
+        // again.
+        if existed {
+            let mut conn = pool.get().map_err(|e| {
+                tracing::error!(error = %e, "Could not open user database for migrations; not using it");
+                format!("Could not open the user database: {e}")
+            })?;
+            crate::auth::user_data::run_user_migrations(&mut conn).map_err(|e| {
+                tracing::error!(error = %e, "Migrating user database failed; not using it until a migration succeeds");
+                format!("The user database could not be upgraded: {e}")
+            })?;
+            // Query planner statistics: nothing else ever runs ANALYZE. The
+            // 0x10002 form (SQLite's advice for opening a database) analyzes
+            // only tables that need it, with a work limit, so it stays cheap.
+            if let Err(e) = conn.execute_batch("PRAGMA optimize=0x10002;") {
+                tracing::debug!(error = %e, "PRAGMA optimize at open failed");
+            }
+        }
+
+        let mut pools = self.pools.lock().expect("db pool map poisoned");
+        if self.gate.is_deleted(user_hash) {
+            return Err("This user's data is being removed".to_string());
+        }
+        if pools.len() >= self.max_users
+            && let Some(lru_key) = pools
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_accessed)
+                .map(|(k, _)| k.clone())
+        {
+            pools.remove(&lru_key);
+        }
+        pools.insert(
+            user_hash.to_string(),
+            PoolEntry {
+                pool: pool.clone(),
+                last_accessed: Instant::now(),
+            },
+        );
+        Ok(pool)
+    }
+}
+
+tokio::task_local! {
+    static AGENT: bool;
+}
+
+thread_local! {
+    static AGENT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` as an MCP agent's work: the database work it does through
+/// [`with_user_db`] sees [`by_agent`] (a shared board marks the agent's card
+/// changes as an agent's, so members and the user's own Rave tell them apart).
+pub async fn as_agent<F: std::future::Future>(f: F) -> F::Output {
+    AGENT.scope(true, f).await
+}
+
+/// Whether the task running now is an MCP agent's ([`as_agent`]): on the
+/// async side, before any database work (calendars shared with the user are
+/// never an agent's to see, `calendar::sharing`).
+pub fn in_agent_task() -> bool {
+    AGENT.try_with(|a| *a).unwrap_or(false)
+}
+
+/// Whether the database work on this thread is an MCP agent's ([`as_agent`]).
+pub fn by_agent() -> bool {
+    AGENT_HERE.with(|a| a.get())
+}
+
+/// Sets [`by_agent`] for a blocking task and puts it back when dropped
+/// (the blocking pool's threads are reused); tests set it directly.
+#[must_use]
+pub struct AgentHere(bool);
+
+impl AgentHere {
+    pub fn set(on: bool) -> AgentHere {
+        AgentHere(AGENT_HERE.with(|a| a.replace(on)))
+    }
+}
+
+impl Drop for AgentHere {
+    fn drop(&mut self) {
+        AGENT_HERE.with(|a| a.set(self.0));
+    }
+}
+
 /// Runs `f` against a pooled connection for `user_hash`, off the async
 /// executor thread. This is the only supported way to touch a user's SQLite
 /// database from request or worker code.
@@ -229,11 +414,13 @@ where
     F: FnOnce(&Connection) -> Result<T, String> + Send + 'static,
     T: Send + 'static,
 {
-    let pool = manager.get_pool(user_hash)?;
+    let pool = manager.get_pool(user_hash).await?;
+    let agent = AGENT.try_with(|a| *a).unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         let conn = pool
             .get()
             .map_err(|e| format!("Failed to get pooled connection: {e}"))?;
+        let _agent = AgentHere::set(agent);
         f(&conn)
     })
     .await
@@ -261,172 +448,31 @@ pub fn users_with_db(data_dir: &str) -> Vec<String> {
     users
 }
 
-#[cfg(test)]
-const MIGRATIONS: &[(u32, &str)] = &[
-    (1, include_str!("../../migrations/V001__initial_schema.sql")),
-    (2, include_str!("../../migrations/V002__folders_and_messages.sql")),
-    (3, include_str!("../../migrations/V003__add_date_epoch.sql")),
-    (4, include_str!("../../migrations/V004__folder_messages_updated_at.sql")),
-    (5, include_str!("../../migrations/V005__drafts_and_attachments.sql")),
-    (6, include_str!("../../migrations/V006__cache_attachments_and_headers.sql")),
-    (7, include_str!("../../migrations/V007__contacts.sql")),
-    (8, include_str!("../../migrations/V008__identities.sql")),
-    (9, include_str!("../../migrations/V009__notification_preferences.sql")),
-    (10, include_str!("../../migrations/V010__contact_groups.sql")),
-    (11, include_str!("../../migrations/V011__message_reaction.sql")),
-    (12, include_str!("../../migrations/V012__tags.sql")),
-    (13, include_str!("../../migrations/V013__display_preferences.sql")),
-    (14, include_str!("../../migrations/V014__compose_format.sql")),
-    (15, include_str!("../../migrations/V015__deep_index.sql")),
-    (16, include_str!("../../migrations/V016__calendar.sql")),
-    (17, include_str!("../../migrations/V017__add_email_theme.sql")),
-    (18, include_str!("../../migrations/V018__animation_mode.sql")),
-    (19, include_str!("../../migrations/V019__known_addresses.sql")),
-    (20, include_str!("../../migrations/V020__mobile_nav_prefs.sql")),
-    (21, include_str!("../../migrations/V021__thread_id.sql")),
-    (22, include_str!("../../migrations/V022__undo_send_delay.sql")),
-    (23, include_str!("../../migrations/V023__vacation_responder.sql")),
-    (24, include_str!("../../migrations/V024__filter_rules.sql")),
-    (25, include_str!("../../migrations/V025__mfa.sql")),
-    (26, include_str!("../../migrations/V026__mfa_passkey.sql")),
-    (27, include_str!("../../migrations/V027__pgp_keys.sql")),
-    (28, include_str!("../../migrations/V028__calendar_stickers.sql")),
-    (29, include_str!("../../migrations/V029__filter_rules_v2.sql")),
-    (30, include_str!("../../migrations/V030__draft_staging.sql")),
-    (31, include_str!("../../migrations/V031__outbox.sql")),
-    (32, include_str!("../../migrations/V032__messages_folder_flags_index.sql")),
-    (33, include_str!("../../migrations/V033__google_calendar.sql")),
-    (34, include_str!("../../migrations/V034__calendar_week_numbers.sql")),
-    (35, include_str!("../../migrations/V035__google_event_details.sql")),
-    (36, include_str!("../../migrations/V036__google_reminders.sql")),
-    (37, include_str!("../../migrations/V037__date_format.sql")),
-    (38, include_str!("../../migrations/V038__html_only_text.sql")),
-    (39, include_str!("../../migrations/V039__recent_searches.sql")),
-    (40, include_str!("../../migrations/V040__index_failures.sql")),
-    (41, include_str!("../../migrations/V041__snippets_without_links.sql")),
-    (42, include_str!("../../migrations/V042__saved_searches.sql")),
-    (43, include_str!("../../migrations/V043__thread_list_indexes.sql")),
-    (44, include_str!("../../migrations/V044__known_address_recency.sql")),
-    (45, include_str!("../../migrations/V045__drop_malformed_addresses.sql")),
-    (46, include_str!("../../migrations/V046__drop_junk_only_addresses.sql")),
-    (47, include_str!("../../migrations/V047__scheduled_send.sql")),
-    (48, include_str!("../../migrations/V048__snooze.sql")),
-    (49, include_str!("../../migrations/V049__invite_answers.sql")),
-    (50, include_str!("../../migrations/V050__invite_flag.sql")),
-    (51, include_str!("../../migrations/V051__palette.sql")),
-    (52, include_str!("../../migrations/V052__tag_keywords.sql")),
-    (53, include_str!("../../migrations/V053__templates.sql")),
-    (55, include_str!("../../migrations/V055__push_and_background_login.sql")),
-    (56, include_str!("../../migrations/V056__inline_parts.sql")),
-    (57, include_str!("../../migrations/V057__layout_options.sql")),
-    (58, include_str!("../../migrations/V058__swipe_actions.sql")),
-    (59, include_str!("../../migrations/V059__reader_swipe.sql")),
-    (60, include_str!("../../migrations/V060__reader_swipe_defaults.sql")),
-    (61, include_str!("../../migrations/V061__sessions.sql")),
-    (62, include_str!("../../migrations/V062__language_auto.sql")),
-    (63, include_str!("../../migrations/V063__unindexed_messages_index.sql")),
-    (64, include_str!("../../migrations/V064__week_start_auto.sql")),
-    (65, include_str!("../../migrations/V065__fetch_accounts.sql")),
-    (66, include_str!("../../migrations/V066__identity_smtp.sql")),
-    (68, include_str!("../../migrations/V068__attachment_index.sql")),
-    (69, include_str!("../../migrations/V069__accounts.sql")),
-    (70, include_str!("../../migrations/V070__body_cache.sql")),
-    (71, include_str!("../../migrations/V071__fetch_tombstones.sql")),
-    (72, include_str!("../../migrations/V072__gmail_import.sql")),
-    (73, include_str!("../../migrations/V073__attachment_recheck.sql")),
-    (74, include_str!("../../migrations/V074__archive_years.sql")),
-    (75, include_str!("../../migrations/V075__darken_light_emails.sql")),
-    (76, include_str!("../../migrations/V076__native_push_devices.sql")),
-    (77, include_str!("../../migrations/V077__notification_sound_default_on.sql")),
-    (78, include_str!("../../migrations/V078__tag_admin.sql")),
-    (79, include_str!("../../migrations/V079__calendar_time_zone.sql")),
-    (80, include_str!("../../migrations/V080__calendar_sources.sql")),
-    (81, include_str!("../../migrations/V081__recurring_events.sql")),
-    (82, include_str!("../../migrations/V082__caldav_accounts.sql")),
-    (83, include_str!("../../migrations/V083__caldav_write.sql")),
-    (84, include_str!("../../migrations/V084__graph_calendars.sql")),
-    (85, include_str!("../../migrations/V085__message_source_and_quick_filters.sql")),
-    (86, include_str!("../../migrations/V086__keyboard_shortcuts.sql")),
-    (87, include_str!("../../migrations/V087__inbox_source_by_recipient.sql")),
-    (88, include_str!("../../migrations/V088__mcp_audit.sql")),
-    (89, include_str!("../../migrations/V089__quick_filters.sql")),
-    (90, include_str!("../../migrations/V090__mcp_hardening.sql")),
-    (91, include_str!("../../migrations/V091__inbox_source_by_address.sql")),
-    (92, include_str!("../../migrations/V092__mfa_second_factor_passkeys.sql")),
-    (93, include_str!("../../migrations/V093__mfa_lockout_sources.sql")),
-    (94, include_str!("../../migrations/V094__mfa_lockout_escalation.sql")),
-    (95, include_str!("../../migrations/V095__carddav.sql")),
-    (96, include_str!("../../migrations/V096__caldav_calendars_switch.sql")),
-    (97, include_str!("../../migrations/V097__contact_entry_kinds.sql")),
-    (98, include_str!("../../migrations/V098__contact_photos.sql")),
-    (99, include_str!("../../migrations/V099__contact_birthday_addresses.sql")),
-    (100, include_str!("../../migrations/V100__card_book_switch.sql")),
-    (101, include_str!("../../migrations/V101__contact_card_read.sql")),
-    (102, include_str!("../../migrations/V102__contact_local_fields.sql")),
-    (103, include_str!("../../migrations/V103__tasks.sql")),
-    (104, include_str!("../../migrations/V104__google_contacts.sql")),
-    (105, include_str!("../../migrations/V105__card_book_ids_and_photo_retries.sql")),
-    (106, include_str!("../../migrations/V106__contacts_without_address.sql")),
-    (107, include_str!("../../migrations/V107__inbox_source_known_accounts.sql")),
-    (108, include_str!("../../migrations/V108__inbox_source_filtered_accounts.sql")),
-    (109, include_str!("../../migrations/V109__date_recheck.sql")),
-    (110, include_str!("../../migrations/V110__chat_search_index.sql")),
-    (111, include_str!("../../migrations/V111__chat_snooze.sql")),
-    (112, include_str!("../../migrations/V112__chat_contact_links.sql")),
-    (113, include_str!("../../migrations/V113__chat_kept.sql")),
-    (114, include_str!("../../migrations/V114__saved_search_kind.sql")),
-    (115, include_str!("../../migrations/V115__webhooks.sql")),
-    (116, include_str!("../../migrations/V116__sessions_sid.sql")),
-];
-
-#[cfg(test)]
-fn run_migrations(conn: &Connection) -> Result<(), String> {
-    let current: u32 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|e| format!("Failed to read user_version: {e}"))?;
-
-    for &(version, sql) in MIGRATIONS {
-        if version > current {
-            conn.execute_batch(sql)
-                .map_err(|e| format!("Migration V{version:03} failed: {e}"))?;
-            conn.execute_batch(&format!("PRAGMA user_version = {version};"))
-                .map_err(|e| format!("Failed to set user_version to {version}: {e}"))?;
-        }
-    }
-
-    Ok(())
-}
-
-/// Opens an in-memory SQLite database with all migration scripts applied.
-/// Used exclusively by tests so every test starts with a clean, fully-migrated
-/// schema without touching the filesystem.
+/// Opens an in-memory SQLite database with the full user schema, copied
+/// from the test process's template (see `auth::user_data::test_template`).
 #[cfg(test)]
 pub fn open_test_db() -> Connection {
-    let conn = Connection::open_in_memory().expect("Failed to open in-memory SQLite");
-
+    let mut conn = Connection::open_in_memory().expect("Failed to open in-memory SQLite");
+    crate::auth::user_data::test_template::restore(&mut conn);
     conn.execute_batch("PRAGMA foreign_keys=ON;")
         .expect("Failed to enable foreign keys");
-
-    run_migrations(&conn).expect("Test migrations failed");
-
     conn
 }
 
 #[cfg(test)]
 mod tests {
-    /// Tests build their databases from MIGRATIONS, production from refinery's
-    /// embedded directory: a migration missing from the list breaks only tests,
-    /// or worse, lets them pass against an old schema.
-    #[test]
-    fn migration_list_covers_every_file() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
-        let files = std::fs::read_dir(dir).unwrap().filter(|e| {
-            e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".sql"))
-        }).count();
-        assert_eq!(files, super::MIGRATIONS.len(), "add the new migration to MIGRATIONS in db/pool.rs");
-    }
-
     use super::*;
+    use crate::auth::user_data::test_template::MIGRATIONS;
+
+    /// Apply the migrations after the database's `user_version` (the tests
+    /// below build an older schema by hand and mark how far they got).
+    fn migrate_rest(conn: &Connection) {
+        let current: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > current) {
+            conn.execute_batch(sql).unwrap_or_else(|e| panic!("V{version:03}: {e}"));
+            conn.execute_batch(&format!("PRAGMA user_version = {version};")).unwrap();
+        }
+    }
 
     /// V082 rebuilds the calendar source tables (a wider kind CHECK) without
     /// losing subscriptions, their calendars' settings or events.
@@ -459,6 +505,60 @@ mod tests {
         conn.execute("INSERT INTO cal_sources (kind, name, url_enc) VALUES ('caldav', 'Server', x'00')", []).unwrap();
         let next: i64 = conn.query_row("SELECT MAX(id) FROM cal_sources", [], |r| r.get(0)).unwrap();
         assert_eq!(next, 8, "ids go on after the kept ones");
+    }
+
+    /// V117 rebuilds task_lists and tasks (kind 'matrix' for shared boards)
+    /// without losing lists, tasks or their ids.
+    #[test]
+    fn task_boards_migration_keeps_lists_and_tasks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        for &(version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < 117) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {version};")).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO task_lists (id, kind, source_id, remote_id, name, color, detached, position) VALUES (4, 'caldav', 2, 'https://dav.example.com/t/', 'Work', 'green', 0, 3);
+             INSERT INTO tasks (id, list_id, uid, href, raw, title, due, reminder_minutes, mail_uid) VALUES ('t1', 4, 'u1', '/t/u1.ics', 'BEGIN:VCALENDAR', 'Report', '2027-01-02', 15, 9);",
+        )
+        .unwrap();
+        let (_, v117) = MIGRATIONS.iter().find(|(v, _)| *v == 117).unwrap();
+        conn.execute_batch(v117).unwrap();
+        let row: (String, String, i64, String, Option<i64>, Option<i64>, String, i64, String) = conn
+            .query_row(
+                "SELECT l.name, l.color, l.position, t.title, t.reminder_minutes, t.mail_uid, t.order_key, t.archived, l.view_mode
+                 FROM task_lists l JOIN tasks t ON t.list_id = l.id WHERE t.id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("Work".into(), "green".into(), 3, "Report".into(), Some(15), Some(9), String::new(), 0, "list".into()));
+        conn.execute("INSERT INTO task_lists (kind, remote_id, name) VALUES ('matrix', '!room:example.com', 'Board')", []).unwrap();
+        let next: i64 = conn.query_row("SELECT MAX(id) FROM task_lists", [], |r| r.get(0)).unwrap();
+        assert_eq!(next, 5, "ids go on after the kept ones");
+        conn.execute("DELETE FROM task_lists WHERE id = 4", []).unwrap();
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "tasks still go with their list");
+    }
+
+    /// V137 turns a shared board's notify on/off into a level: on is `me`,
+    /// off is `off`; boards without a row stay at the default.
+    #[test]
+    fn board_notify_level_migration_keeps_on_and_off() {
+        let conn = Connection::open_in_memory().unwrap();
+        for &(_, sql) in MIGRATIONS.iter().filter(|(v, _)| *v < 137) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO task_lists (id, kind, remote_id, name) VALUES (1, 'matrix', '!a:example.com', 'A'), (2, 'matrix', '!b:example.com', 'B');
+             INSERT INTO board_notify (list_id, enabled) VALUES (1, 1), (2, 0);",
+        )
+        .unwrap();
+        let (_, v137) = MIGRATIONS.iter().find(|(v, _)| *v == 137).unwrap();
+        conn.execute_batch(v137).unwrap();
+        let level = |id: i64| conn.query_row("SELECT level FROM board_notify WHERE list_id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!((level(1).as_str(), level(2).as_str()), ("me", "off"));
+        assert!(conn.execute("UPDATE board_notify SET level = 'loud' WHERE list_id = 1", []).is_err(), "only the three levels");
     }
 
     /// V087 makes the inbox's direct mail unknown again (for the backfill to
@@ -828,7 +928,7 @@ mod tests {
                  (1, 'anna@gmail.com', x'00'), (2, 'work@corp.example', x'00');",
         )
         .unwrap();
-        run_migrations(&conn).unwrap();
+        migrate_rest(&conn);
         let account_of = |id: i64| -> Option<i64> {
             conn.query_row("SELECT account_id FROM identities WHERE id = ?1", [id], |r| r.get(0)).unwrap()
         };
@@ -867,7 +967,7 @@ mod tests {
                  (2, 'INBOX', '', 0, NULL);",
         )
         .unwrap();
-        run_migrations(&conn).unwrap();
+        migrate_rest(&conn);
         let state = |uid: u32| -> (i64, i64) {
             conn.query_row("SELECT indexed, body_opened_at FROM messages WHERE uid = ?1", [uid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
         };
@@ -898,7 +998,7 @@ mod tests {
                  (2, 'Archive', '', 1735689600, '');",
         )
         .unwrap();
-        run_migrations(&conn).unwrap();
+        migrate_rest(&conn);
         let prefs = crate::db::display_preferences::get_preferences(&conn).unwrap();
         assert!(prefs.archive_by_year);
         assert_eq!(prefs.density, "compact", "the row is kept");
@@ -1037,5 +1137,40 @@ mod tests {
         assert_eq!(manager.close_all(), 1);
         assert!(manager.pools.lock().unwrap().is_empty());
         assert_eq!(wal.metadata().map(|m| m.len()).unwrap_or(0), 0, "WAL folded into the database");
+    }
+}
+
+#[cfg(test)]
+mod pool_error_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Locked;
+
+    impl CustomizeConnection<Connection, rusqlite::Error> for Locked {
+        fn on_acquire(&self, _: &mut Connection) -> Result<(), rusqlite::Error> {
+            Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(5), Some("database is locked".into())))
+        }
+    }
+
+    /// A pool that cannot open a connection says why, not only that it timed out.
+    #[test]
+    fn a_pool_that_cannot_connect_says_why() {
+        let errors = PoolErrors::new("test");
+        let e = Pool::builder()
+            .max_size(1)
+            .connection_timeout(Duration::from_millis(300))
+            .connection_customizer(Box::new(Locked))
+            .error_handler(Box::new(errors.clone()))
+            .build(SqliteConnectionManager::memory())
+            .unwrap_err();
+        let message = errors.explain(e);
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("database is locked"), "{message}");
+    }
+
+    #[test]
+    fn without_a_connection_error_the_message_is_unchanged() {
+        assert_eq!(PoolErrors::new("test").explain("timed out waiting for connection"), "timed out waiting for connection");
     }
 }

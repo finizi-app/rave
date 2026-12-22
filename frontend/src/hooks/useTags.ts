@@ -10,6 +10,7 @@ import { noteOwnFlagChange } from "@/lib/ownFlagChanges";
 import { refreshSearchResults } from "@/lib/searchCache";
 import type { Tag, MessageTag } from "@/types/tag";
 import type { TagMessagesResult } from "@/types/generated/TagMessagesResult";
+import { offerFilterSuggestion } from "@/stores/useFilterSuggestionStore";
 import type { MessageDetail, MessageHeader } from "@/types/message";
 import { patchMessageLists } from "@/lib/messageLists";
 
@@ -229,6 +230,7 @@ export function useAddTagToMessage() {
     onMutate: ({ tagId, messageUid, messageFolder }) =>
       patchTagged(queryClient, tagId, [{ uid: messageUid, folder: messageFolder }], true),
     onSuccess: (result, { tagId }) => {
+      offerFilterSuggestion(result.filter_suggestion);
       noteLocalOnly(result);
       refreshTagViews(queryClient, tagId);
     },
@@ -278,7 +280,26 @@ export function useBulkAddTag() {
       }),
     onMutate: ({ tagId, messages }) => patchTagged(queryClient, tagId, messages, true),
     onSuccess: (result, { tagId }) => {
+      offerFilterSuggestion(result.filter_suggestion);
       noteLocalOnly(result);
+      refreshTagViews(queryClient, tagId);
+      refreshSearchResults(queryClient);
+    },
+    onError: (_err, { tagId, messages }) => reloadTagged(queryClient, tagId, messages),
+  });
+}
+
+/** Remove a tag from the selected messages (the selection bar's tag menu). */
+export function useBulkRemoveTag() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ tagId, messages }: { tagId: string; messages: { uid: number; folder: string }[] }) =>
+      apiPost<TagMessagesResult>(`/tags/${tagId}/messages/bulk`, {
+        messages: messages.map((m) => ({ uid: m.uid, folder: resolveFolderId(queryClient, m.folder) })),
+        add: false,
+      }),
+    onMutate: ({ tagId, messages }) => patchTagged(queryClient, tagId, messages, false),
+    onSuccess: (_result, { tagId }) => {
       refreshTagViews(queryClient, tagId);
       refreshSearchResults(queryClient);
     },

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rave on Proxmox VE: creates a Debian 13 LXC container and installs Rave in
-# it with deploy/lxc/install.sh (webmail + Dovecot + Tika, no Docker).
+# it with deploy/lxc/install.sh (webmail + Dovecot, no Docker).
 #
 # On the Proxmox VE 8 or 9 host, as root:
 #
@@ -18,8 +18,17 @@
 #   RAVE_DOMAIN RAVE_HTTPS(caddy|proxy|none) RAVE_VERSION RAVE_OCR(0|1)
 #   RAVE_OCR_LANGS RAVE_IMAPS(0|1) RAVE_ADMIN_USER RAVE_ADMIN_PASSWORD
 #   RAVE_ADMIN_REQUIRE_2FA(true|false)
-#   RAVE_CHAT        chat (beta) with the internal homeserver and bridges: 1, or
+#   RAVE_OFFICE      0: no Office previews (Word, Excel, ...; default 1, not
+#                    asked; later: rave-admin office install|remove)
+#   RAVE_CHAT        chat with the internal homeserver and bridges: 1, or
 #                    the bridges (whatsapp,signal,slack); not asked
+#   RAVE_MAIL_SERVER bundled (default: Dovecot in the container) or external
+#                    (your own IMAP/SMTP server; asked in the advanced mode),
+#                    with RAVE_IMAP_HOST RAVE_IMAP_PORT RAVE_IMAP_TLS(tls|none)
+#                    RAVE_SMTP_HOST RAVE_SMTP_PORT RAVE_SMTP_TLS(starttls|tls|none)
+#                    RAVE_SIEVE_HOST RAVE_SIEVE_PORT RAVE_LMTP_HOST RAVE_LMTP_PORT
+#                    RAVE_MAIL_CA_CERT (a PEM file on this host, pushed into the
+#                    container); see install.sh
 #   RAVE_INSTALL_REF  git ref the installer is taken from (default: the
 #                     release tag if it has deploy/lxc, else main)
 #   MODE=default|advanced   DRY_RUN=1   NONINTERACTIVE=1
@@ -183,8 +192,28 @@ ask RAVE_OCR "OCR for scanned PDFs and images (needs about 1 GB more RAM), 0/1" 
 if [[ $RAVE_OCR == 1 ]]; then
   ask RAVE_OCR_LANGS "OCR languages, any Tesseract codes joined with + (eng, swe, deu, fra, spa, fin …)" "swe+eng" '^[a-z0-9_]+(\+[a-z0-9_]+)*$'
 fi
-ask RAVE_IMAPS "IMAPS on port 993 for native mail apps, 0/1" 0 '^[01]$'
-ask RAVE_ADMIN_USER "First user, an administrator (e-mail address; empty: none)" "" '^([a-z0-9][a-z0-9._%+-]*@[a-z0-9.-]+\.[a-z]+)?$'
+ask RAVE_MAIL_SERVER "Mail server: bundled (Dovecot in the container) or external (your own IMAP/SMTP server)" bundled '^(bundled|external)$'
+HOST_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
+PORT_RE='^[0-9]{1,5}$'
+if [[ $RAVE_MAIL_SERVER == external ]]; then
+  # Needed: asked in the default mode too. install.sh checks the combination.
+  ALWAYS_ASK[RAVE_IMAP_HOST]=1
+  ask RAVE_IMAP_HOST "IMAP server (host name, as on its certificate)" "" "$HOST_RE"
+  ask RAVE_IMAP_TLS "IMAP: tls (TLS from the start) or none (plain text, a trusted network only)" tls '^(tls|none)$'
+  ask RAVE_IMAP_PORT "IMAP port" "$([[ $RAVE_IMAP_TLS == none ]] && echo 143 || echo 993)" "$PORT_RE"
+  ask RAVE_SMTP_HOST "SMTP server for sending" "$RAVE_IMAP_HOST" "$HOST_RE"
+  ask RAVE_SMTP_TLS "SMTP: starttls (port 587), tls (port 465) or none (only with IMAP none)" \
+    "$([[ $RAVE_IMAP_TLS == none ]] && echo none || echo starttls)" '^(starttls|tls|none)$'
+  ask RAVE_SMTP_PORT "SMTP port" "$([[ $RAVE_SMTP_TLS == tls ]] && echo 465 || echo 587)" "$PORT_RE"
+  ask RAVE_SIEVE_HOST "ManageSieve server (empty: none)" "" "^($HOST_RE)?$"
+  ask RAVE_LMTP_HOST "LMTP server for mail fetched from other accounts (empty: none)" "" "^($HOST_RE)?$"
+  RAVE_MAIL_CA_CERT=${RAVE_MAIL_CA_CERT:-}
+  [[ -z $RAVE_MAIL_CA_CERT || -r $RAVE_MAIL_CA_CERT ]] || die "RAVE_MAIL_CA_CERT $RAVE_MAIL_CA_CERT is not readable"
+  ask RAVE_ADMIN_USER "An administrator (their login on the mail server; empty: none)" "" '^([a-z0-9][a-z0-9._%+-]*(@[a-z0-9.-]+\.[a-z]+)?)?$'
+else
+  ask RAVE_IMAPS "IMAPS on port 993 for native mail apps, 0/1" 0 '^[01]$'
+  ask RAVE_ADMIN_USER "First user, an administrator (e-mail address; empty: none)" "" '^([a-z0-9][a-z0-9._%+-]*@[a-z0-9.-]+\.[a-z]+)?$'
+fi
 ask RAVE_ADMIN_REQUIRE_2FA "Administrators must use two-step verification (app or passkey: Windows Hello, Touch ID, phone), true/false" true '^(true|false)$'
 ask RAVE_VERSION "Rave version (latest: the newest release)" latest '^(latest|v?[0-9]+\.[0-9]+\.[0-9]+.*)$'
 DEFAULT_RAM=2048
@@ -240,7 +269,12 @@ echo
 echo "   ${BOLD}Summary${CL}"
 echo "   CT $CTID '$CT_HOSTNAME': Debian 13, unprivileged, $CORES cores, ${RAM_SIZE} MB RAM, ${DISK_SIZE} GB on $CONTAINER_STORAGE"
 echo "   Network: $net0"
-echo "   Rave $RAVE_VERSION, HTTPS: $RAVE_HTTPS, domain: ${RAVE_DOMAIN:-the container IP}, OCR: $RAVE_OCR, IMAPS: $RAVE_IMAPS"
+if [[ $RAVE_MAIL_SERVER == external ]]; then
+  echo "   Rave $RAVE_VERSION, HTTPS: $RAVE_HTTPS, domain: ${RAVE_DOMAIN:-the container IP}, OCR: $RAVE_OCR"
+  echo "   Mail server: IMAP $RAVE_IMAP_HOST:$RAVE_IMAP_PORT ($RAVE_IMAP_TLS), SMTP $RAVE_SMTP_HOST:$RAVE_SMTP_PORT ($RAVE_SMTP_TLS); no Dovecot in the container"
+else
+  echo "   Rave $RAVE_VERSION, HTTPS: $RAVE_HTTPS, domain: ${RAVE_DOMAIN:-the container IP}, OCR: $RAVE_OCR, IMAPS: $RAVE_IMAPS"
+fi
 echo "   Installer: $([[ $LOCAL_INSTALLER == 1 ]] && echo "$HERE (pushed)" || echo "$RAW/$RAVE_INSTALL_REF/deploy/lxc")"
 if ((INTERACTIVE)) && [[ $DRY_RUN != 1 ]]; then
   read -r -p "   Create it? [Y/n] " answer </dev/tty
@@ -273,7 +307,7 @@ msg_ok "Template $TEMPLATE"
 
 # --- Container --------------------------------------------------------------------
 # nesting=1: Debian 13's systemd sandboxes services in mount namespaces
-# (Rave's, Tika's and Dovecot's units use ProtectSystem, PrivateTmp, ...),
+# (Rave's and Dovecot's units use ProtectSystem, PrivateTmp, ...),
 # which an unprivileged container can only set up with nesting. It gives no
 # extra privileges to the host; Proxmox sets it by default for new
 # unprivileged containers too. keyctl is not needed (no Docker).
@@ -321,6 +355,9 @@ else
     run pct exec "$CTID" -- chmod 0755 "/root/rave-lxc/$f"
   done
 fi
+if [[ -n ${RAVE_MAIL_CA_CERT:-} ]]; then
+  run pct push "$CTID" "$RAVE_MAIL_CA_CERT" /root/rave-lxc/mail-ca.pem --perms 0644
+fi
 msg_ok "Installer in /root/rave-lxc"
 
 # The answers go in a root-only file (the admin password is in it), removed after.
@@ -329,9 +366,17 @@ chmod 0600 "$envfile"
 trap 'rm -f "$envfile"' EXIT
 {
   for v in RAVE_DOMAIN RAVE_HTTPS RAVE_VERSION RAVE_OCR RAVE_OCR_LANGS RAVE_IMAPS RAVE_ADMIN_USER \
-    RAVE_ADMIN_PASSWORD RAVE_ADMIN_REQUIRE_2FA RAVE_CHAT; do
+    RAVE_ADMIN_PASSWORD RAVE_ADMIN_REQUIRE_2FA RAVE_OFFICE RAVE_CHAT RAVE_MAIL_SERVER; do
     [[ -n ${!v:-} ]] && printf '%s=%q\n' "$v" "${!v}"
   done
+  if [[ $RAVE_MAIL_SERVER == external ]]; then
+    for v in RAVE_IMAP_HOST RAVE_IMAP_PORT RAVE_IMAP_TLS RAVE_SMTP_HOST RAVE_SMTP_PORT RAVE_SMTP_TLS \
+      RAVE_SIEVE_HOST RAVE_SIEVE_PORT RAVE_LMTP_HOST RAVE_LMTP_PORT; do
+      [[ -n ${!v:-} ]] && printf '%s=%q\n' "$v" "${!v}"
+    done
+    # The installer copies it to /etc/rave/mail-ca.pem.
+    [[ -n ${RAVE_MAIL_CA_CERT:-} ]] && printf 'RAVE_MAIL_CA_CERT=/root/rave-lxc/mail-ca.pem\n'
+  fi
   printf 'RAVE_SOURCE=%q\n' "$RAW/$RAVE_INSTALL_REF/deploy/lxc"
   printf 'RAVE_NONINTERACTIVE=1\n'
 } >"$envfile"
@@ -341,7 +386,7 @@ if [[ $DRY_RUN == 1 ]]; then
 fi
 run pct push "$CTID" "$envfile" /root/rave-lxc/install.env --perms 0600
 
-msg_info "Installing Rave (packages, Dovecot, Tika, Rave): a few minutes"
+msg_info "Installing Rave (packages, $([[ $RAVE_MAIL_SERVER == external ]] || echo "Dovecot, ")Rave): a few minutes"
 STEP="running the installer inside the container (its output is above)"
 run pct exec "$CTID" -- bash -c 'export LC_ALL=C.UTF-8; set -a; . /root/rave-lxc/install.env; set +a; rm -f /root/rave-lxc/install.env; bash /root/rave-lxc/install.sh'
 # `pct exec` has no /usr/local on its PATH; installers from 0.6.0 did not link rave-admin there.
@@ -360,6 +405,10 @@ case $RAVE_HTTPS in
   proxy) echo "   Point your reverse proxy for https://$RAVE_DOMAIN at http://$IP:3001 (WebSockets on)." ;;
   none) echo "   Open http://${RAVE_DOMAIN:-$IP}:3001 (plain http: a LAN test only)." ;;
 esac
-echo "   Users:   pct exec $CTID -- rave-admin adduser anna@example.com"
+if [[ $RAVE_MAIL_SERVER == external ]]; then
+  echo "   Users:   those of $RAVE_IMAP_HOST, with their login and password there"
+else
+  echo "   Users:   pct exec $CTID -- rave-admin adduser anna@example.com"
+fi
 echo "   Update:  pct exec $CTID -- rave-admin update"
 echo "   Shell:   pct enter $CTID"

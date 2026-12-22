@@ -17,6 +17,7 @@ import { describePushService, describeUserAgent, isMobileUserAgent } from "@/lib
 import { formatAgo, formatDateTime } from "./format";
 import { useTranslations } from "@/lib/i18n";
 import { SettingsLoading, SettingsSection, StatusBadge } from "./SettingsUi";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
 
 /** Settings → Security → Sessions and devices. */
 export function SessionsSettings() {
@@ -31,24 +32,24 @@ export function SessionsSettings() {
   const list = sessions.data ?? [];
   const others = list.filter((s) => !s.current).length;
 
-  const signOut = (s: SessionInfo) => {
-    if (!window.confirm(t("confirmSignOut", { device: describeUserAgent(s.user_agent) }))) return;
+  const signOut = async (s: SessionInfo) => {
+    if (!(await confirmDialog({ message: t("confirmSignOut", { device: describeUserAgent(s.user_agent) }), confirmLabel: t("signOut"), destructive: true }))) return;
     revoke.mutate(s.id, {
       onSuccess: () => toast.success(t("signedOut")),
       onError: (e) => toast.error(t("signOutFailed", { error: e.message })),
     });
   };
 
-  const signOutOthers = () => {
-    if (!window.confirm(t("confirmSignOutOthers"))) return;
+  const signOutOthers = async () => {
+    if (!(await confirmDialog({ message: t("confirmSignOutOthers"), confirmLabel: t("signOut"), destructive: true }))) return;
     revokeOthers.mutate(undefined, {
       onSuccess: (r) => toast.success(t("sessionsSignedOut", { count: r.signed_out })),
       onError: (e) => toast.error(t("signOutFailed", { error: e.message })),
     });
   };
 
-  const remove = (d: PushDevice) => {
-    if (!window.confirm(t("confirmRemove"))) return;
+  const remove = async (d: PushDevice) => {
+    if (!(await confirmDialog({ message: t("confirmRemove"), confirmLabel: tc("remove"), destructive: true }))) return;
     removeDevice.mutate(d.id, {
       onSuccess: () => {
         // This very app: tell it too, or it registers again on its next start.
@@ -70,7 +71,7 @@ export function SessionsSettings() {
         description={t("description")}
         actions={
           others > 0 && (
-            <Button variant="outline" size="sm" onClick={signOutOthers} disabled={revokeOthers.isPending}>
+            <Button variant="outline" size="sm" onClick={() => void signOutOthers()} disabled={revokeOthers.isPending}>
               <LogOut className="size-4" />
               {t("signOutOthers")}
             </Button>
@@ -114,7 +115,7 @@ export function SessionsSettings() {
                   variant="outline"
                   size="sm"
                   className="self-start sm:self-center"
-                  onClick={() => signOut(s)}
+                  onClick={() => void signOut(s)}
                   disabled={revoke.isPending && revoke.variables === s.id}
                 >
                   {t("signOut")}
@@ -152,7 +153,7 @@ export function SessionsSettings() {
             </div>
             <button
               type="button"
-              onClick={() => remove(d)}
+              onClick={() => void remove(d)}
               className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-destructive"
               aria-label={t("removeDevice", { device: describePushService(d.service, d.name) })}
               title={tc("remove")}

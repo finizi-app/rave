@@ -3,6 +3,8 @@
 //! it is a group, its last message, and which senders are the user (their own
 //! Matrix ID, or the bridge ghost of their own phone when they write there).
 
+mod delivery;
+
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Mutex;
@@ -44,7 +46,7 @@ const MAX_SHORTCODES: usize = 2000;
 
 /// A showable event: its sender and type, what it shows as, and when it was
 /// sent (`origin_server_ts`, ms).
-type Found = (((String, Value), Shown), u64);
+type Found = (((String, Value, Value), Shown), u64);
 type PaginatedSlot = std::sync::Arc<tokio::sync::Mutex<Option<(Instant, Option<Found>)>>>;
 
 /// A loaded event as [`Found`], or `None` if it shows nothing.
@@ -53,7 +55,7 @@ fn found(ev: &matrix_sdk::deserialized_responses::TimelineEvent, trusts: &dyn Fn
     vet_event(&mut v, trusts);
     let shown = event_shown(&v, ev.kind.is_utd())?;
     let ts = v["origin_server_ts"].as_u64()?;
-    Some((((v["sender"].as_str()?.to_string(), v["type"].clone()), shown), ts))
+    Some((((v["sender"].as_str()?.to_string(), v["type"].clone(), v["event_id"].clone()), shown), ts))
 }
 
 /// An event without bridge markers unless `trusts` its sender.
@@ -74,6 +76,8 @@ pub struct BridgeInfo {
     /// `fi.mau.receiver`): set for chats of one login (DMs), not for groups
     /// several of the user's logins share.
     pub receiver: Option<String>,
+    /// The portal's network chat ID (`channel.id`), e.g. Slack's `T0123-C0456`.
+    pub channel: Option<String>,
 }
 
 /// What is looked up once per room and run.
@@ -81,6 +85,10 @@ pub struct BridgeInfo {
 struct RoomBridge {
     info: Option<BridgeInfo>,
     features: Option<Value>,
+    /// Whether the state was read (the synced state had `m.bridge`, or the
+    /// homeserver answered): false after a failed fetch, when no `info`
+    /// does not tell that the room is not a portal.
+    known: bool,
 }
 
 /// The network id Rave uses (the bridges' own ids in the stack, `slack`,
@@ -95,6 +103,8 @@ pub fn canonical_network(protocol: &str) -> &str {
         "telegramgo" => "telegram",
         "twittergo" => "twitter",
         "linkedingo" => "linkedin",
+        // Google Messages names each chat's protocol after its transport.
+        "gmessages-sms" | "gmessages-rcs" | "gmessages-mms" => "gmessages",
         other => other,
     }
 }
@@ -114,7 +124,18 @@ pub fn bridge_info(event_json: &str) -> Option<BridgeInfo> {
         room_type: s("com.beeper.room_type.v2").or_else(|| s("com.beeper.room_type")),
         bot: s("bridgebot"),
         receiver: c["channel"]["fi.mau.receiver"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        channel: c["channel"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
     })
+}
+
+/// WhatsApp's channel for its contacts' status updates (stories): the
+/// bridge puts them all in one "Status Broadcast" room.
+const WHATSAPP_STATUS_CHANNEL: &str = "status@broadcast";
+
+/// Whether a portal is a network's status update room (issue #152): hidden
+/// from the chat list unless the user shows status updates.
+pub fn is_status_broadcast(info: &BridgeInfo) -> bool {
+    info.network == "whatsapp" && info.channel.as_deref() == Some(WHATSAPP_STATUS_CHANNEL)
 }
 
 fn features(event_json: &str) -> Option<Value> {
@@ -351,6 +372,9 @@ pub struct RoomMeta {
     /// The user's network logins by their ghost: ghost → login key
     /// (`whatsapp:46700000000`, see [`super::mute`]).
     own_logins: Mutex<HashMap<String, String>>,
+    /// The bridges' management rooms as whoami names them: room → bridge
+    /// id (see [`Self::bridge_room`]).
+    management: Mutex<HashMap<String, String>>,
     /// Notification levels and snoozes of the rooms.
     pub mute: super::mute::Mute,
     /// Global profiles of senders whose room membership lacks a display name
@@ -390,6 +414,7 @@ impl RoomMeta {
             own_ghosts: Mutex::new(HashMap::new()),
             own_aliases: Mutex::new(HashMap::new()),
             own_logins: Mutex::new(HashMap::new()),
+            management: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
             names,
             external: None,
@@ -526,6 +551,18 @@ impl RoomMeta {
 
     /// The one other person (not the user, not a bridge bot) of a direct
     /// chat: its direct target, else its only hero. `None` for groups.
+    /// Whether the room is the user's chat with their own account on a
+    /// network: everyone in it but the user and bridge bots is one of the
+    /// user's own ghosts (and there is one).
+    async fn is_own_chat(&self, room: &Room) -> bool {
+        let bots = self.bots_of(room).await;
+        let me = self.client.user_id().map(|u| u.to_owned());
+        let targets: Vec<_> = room.direct_targets().into_iter().filter_map(|t| t.into_user_id()).collect();
+        let people = if targets.is_empty() { room.heroes().await.into_iter().map(|h| h.user_id).collect() } else { targets };
+        let others: Vec<_> = people.into_iter().filter(|u| Some(u) != me.as_ref() && !bots.iter().any(|b| b == u.as_str())).collect();
+        !others.is_empty() && others.iter().all(|u| self.is_own(u.as_str()))
+    }
+
     async fn chat_partner(&self, room: &Room) -> Option<matrix_sdk::ruma::OwnedUserId> {
         let bots = self.bots_of(room).await;
         let skip = |u: &UserId| self.is_own(u.as_str()) || bots.iter().any(|b| b == u.as_str());
@@ -539,6 +576,36 @@ impl RoomMeta {
             [one] => Some(one.clone()),
             _ => None,
         }
+    }
+
+    /// The people the user has a direct chat with (the one other person of
+    /// each joined room that has one), with their name as the network gives
+    /// it (never a contact's) and the network: what Contacts → Duplicates
+    /// suggests links for ([`crate::contacts::chat_suggest`]). Members are
+    /// not loaded; a name the store lacks comes from the global profile.
+    pub async fn chat_people(&self) -> Vec<crate::contacts::chat_suggest::ChatPerson> {
+        let mut out: Vec<crate::contacts::chat_suggest::ChatPerson> = Vec::new();
+        let mut seen: HashSet<OwnedUserId> = HashSet::new();
+        for room in self.client.joined_rooms() {
+            let Some(id) = self.chat_partner(&room).await else { continue };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let member = room.get_member_no_sync(&id).await.ok().flatten();
+            let mut name = member.as_ref().and_then(|m| m.display_name()).filter(|n| !n.trim().is_empty()).map(str::to_string);
+            if name.is_none() {
+                name = self.profile_name(&id).await;
+            }
+            let name = name.unwrap_or_else(|| id.localpart().to_string());
+            let name = match name.strip_suffix(" (WA)") {
+                Some(n) if !n.trim().is_empty() => n.to_string(),
+                _ => name,
+            };
+            let avatar = member.as_ref().and_then(|m| m.avatar_url()).and_then(|u| self.avatar_url(u.as_str()));
+            let network = self.network(&room).await.unwrap_or_else(|| "matrix".to_string());
+            out.push(crate::contacts::chat_suggest::ChatPerson { user_id: id.to_string(), name, network, avatar });
+        }
+        out
     }
 
     /// A person's name in a room for a room title: `hint` (their membership's
@@ -618,6 +685,60 @@ impl RoomMeta {
 
     pub fn set_own_logins(&self, logins: HashMap<String, String>) {
         *self.own_logins.lock().unwrap() = logins;
+    }
+
+    /// The bridges' management rooms from whoami (room id → bridge id).
+    pub fn set_management_rooms(&self, rooms: HashMap<String, String>) {
+        *self.management.lock().unwrap() = rooms;
+    }
+
+    /// The bridge whose management room this is, if it is one: the room
+    /// with a configured bridge's bot where its notices ("State update for
+    /// …: CONNECTED") and commands go. Not a chat: it stays out of the chat
+    /// list, the counts, notifications and search (Settings → Chat shows
+    /// the logins' state and opens it). Whoami names it; else it is a room
+    /// of the main account on the internal homeserver without `m.bridge`
+    /// whose one other member is a configured bridge's bot. Never one with
+    /// more than two members (whoami's or not), nor one whose bridge state
+    /// could not be read: a portal whose ghost left is not hidden, nor its
+    /// search history dropped, on a passing failure.
+    pub async fn bridge_room(&self, room: &Room) -> Option<String> {
+        let bridges = self.bridges.as_ref().filter(|_| self.external.is_none())?;
+        if room.joined_members_count() > 2 {
+            return None;
+        }
+        let named = self.management.lock().unwrap().get(room.room_id().as_str()).cloned();
+        if named.is_some() {
+            return named;
+        }
+        if super::boards::is_board(room) {
+            return None;
+        }
+        let targets: Vec<OwnedUserId> = room.direct_targets().into_iter().filter_map(|t| t.into_user_id()).collect();
+        let heroes: Vec<OwnedUserId> = room.heroes().await.into_iter().map(|h| h.user_id).collect();
+        let mut bot_of = None;
+        for cfg in bridges.configs() {
+            let Ok(bot) = <&UserId>::try_from(cfg.bot_mxid.as_str()) else { continue };
+            let joined = match room.get_member_no_sync(bot).await {
+                Ok(Some(m)) => *m.membership() == MembershipState::Join,
+                // Members not loaded: the room's summary says who is in it.
+                _ => targets.iter().any(|t| t == bot) || heroes.iter().any(|h| h == bot),
+            };
+            if joined {
+                bot_of = Some(cfg.id.clone());
+                break;
+            }
+        }
+        let others: Vec<&OwnedUserId> = targets.iter().chain(heroes.iter()).filter(|u| !self.is_own(u.as_str())).collect();
+        let only_bot = others.iter().all(|u| bridges.bridge_of(u.as_str()).is_some_and(|b| b.bot_mxid == u.as_str()));
+        let bot_of = bot_of.filter(|_| only_bot)?;
+        // A portal (it has `m.bridge`) is a chat, even with the bot alone in
+        // it; so is a room whose state could not be read (it may be one).
+        let state = self.bridge(room).await;
+        if !state.known || state.info.is_some() {
+            return None;
+        }
+        Some(bot_of)
     }
 
     /// The user's network logins a bridged room is in, as login keys
@@ -700,7 +821,8 @@ impl RoomMeta {
         if self.client.user_id().is_none_or(|u| u.as_str() != sender) {
             return None;
         }
-        let network = self.bridge(room).await.info.map(|i| i.network)?;
+        let info = self.bridge(room).await.info?;
+        let network = info.network.clone();
         let candidates: Vec<String> = self
             .own_ghosts
             .lock()
@@ -712,6 +834,12 @@ impl RoomMeta {
         let ids: Vec<OwnedUserId> = candidates.iter().filter_map(|g| UserId::parse(g.as_str()).ok()).collect();
         if let [one] = ids.as_slice() {
             return Some(one.clone());
+        }
+        // Several logins on this network: the one the portal names, else the one of the same
+        // workspace (Slack's logins and chats share their team ID: `T0123-U…` and `T0123-C…`).
+        // Membership cannot tell when double puppeted (the user's own ghost is never in the room).
+        if let Some(pick) = pick_own_ghost(&ids, info.receiver.as_deref(), info.channel.as_deref()) {
+            return Some(pick);
         }
         for id in ids {
             if let Ok(Some(_)) = room.get_member_no_sync(&id).await {
@@ -739,7 +867,7 @@ impl RoomMeta {
         }
         let member = match room.get_member_no_sync(id).await {
             Ok(Some(m)) => Some(m),
-            _ => room.get_member(id).await.ok().flatten(),
+            _ => super::timing::homeserver("members", room.get_member(id)).await.ok().flatten(),
         };
         let name = match member.and_then(|m| m.display_name().map(str::to_string)) {
             Some(n) => n,
@@ -768,7 +896,7 @@ impl RoomMeta {
                 return known.clone();
             }
         }
-        let profile = match self.client.account().fetch_user_profile_of(id).await {
+        let profile = match super::timing::homeserver("profile", self.client.account().fetch_user_profile_of(id)).await {
             Ok(p) => {
                 let field = |k: &str| p.get(k).and_then(|v| v.as_str().map(str::to_string)).filter(|s| !s.is_empty());
                 Some(Profile { name: field("displayname"), avatar: field("avatar_url") })
@@ -800,7 +928,7 @@ impl RoomMeta {
     async fn member_avatar_mxc(&self, room: &Room, id: &UserId) -> Option<String> {
         let member = match room.get_member_no_sync(id).await {
             Ok(Some(m)) => Some(m),
-            _ => room.get_member(id).await.ok().flatten(),
+            _ => super::timing::homeserver("members", room.get_member(id)).await.ok().flatten(),
         };
         match member.as_ref().and_then(|m| m.avatar_url()) {
             Some(u) => Some(u.to_string()),
@@ -812,6 +940,13 @@ impl RoomMeta {
     /// `None` when it could not be fetched. Remembered as [`Self::profile`].
     pub async fn global_profile(&self, id: &UserId) -> Option<(Option<String>, Option<String>)> {
         self.profile(id).await.map(|p| (p.name, p.avatar))
+    }
+
+    /// The sender's avatar `mxc://` URI (their picture in the room, else in
+    /// their profile), or `None` when they have none.
+    pub async fn sender_avatar_mxc(&self, room: &Room, sender: &str) -> Option<String> {
+        let id = <&UserId>::try_from(sender).ok()?;
+        self.member_avatar_mxc(room, id).await.filter(|m| valid_mxc(m))
     }
 
     /// The sender's avatar as a Rave URL (see [`Self::avatar_url`]), or
@@ -855,6 +990,11 @@ impl RoomMeta {
         }
     }
 
+    /// Whether the room is a status update room ([`is_status_broadcast`]).
+    pub async fn is_status_broadcast(&self, room: &Room) -> bool {
+        self.bridge(room).await.info.as_ref().is_some_and(is_status_broadcast)
+    }
+
     /// The room's bridge state, from the synced state, else (internal mode)
     /// from the homeserver; remembered for the run.
     async fn bridge(&self, room: &Room) -> RoomBridge {
@@ -878,7 +1018,7 @@ impl RoomMeta {
         }
         let mut known = found.info.is_some() || !self.fetch_bridge_state;
         if found.info.is_none() && self.fetch_bridge_state {
-            match self.client.send(get_state_events::v3::Request::new(room.room_id().to_owned())).await {
+            match super::timing::homeserver("state", self.client.send(get_state_events::v3::Request::new(room.room_id().to_owned()))).await {
                 Ok(resp) => {
                     for r in resp.room_state.iter().map(|r| r.json().get()).filter(|j| self.state_trusted(j)) {
                         found.info = found.info.or_else(|| bridge_info(r));
@@ -889,6 +1029,7 @@ impl RoomMeta {
                 Err(e) => tracing::debug!(error = %e, "Matrix: room state for the network"),
             }
         }
+        found.known = known;
         if known {
             self.bridged.lock().unwrap().insert(room.room_id().to_owned(), found.clone());
         }
@@ -926,29 +1067,43 @@ impl RoomMeta {
     /// is the event's `origin_server_ts` (for bridged history the time on the
     /// network), never that of state events after it; `None` for a room with
     /// no message, which goes to the end of the list without a time.
-    async fn last(&self, room: &Room) -> Option<(Value, u64)> {
+    async fn last(&self, user: &str, room: &Room, history: Option<&super::history::Visibility>) -> Option<(Value, u64)> {
         let latest = match room.latest_event() {
             LatestEventValue::Remote(ev) => {
                 let mut v: Value = ev.raw().deserialize_as().unwrap_or_default();
                 self.vet_event(&mut v);
-                let shown = event_shown(&v, ev.kind.is_utd()).or_else(|| edit_shown(&v));
+                let shown = if history.is_none() {
+                    event_shown(&v, ev.kind.is_utd()).or_else(|| edit_shown(&v))
+                } else {
+                    super::history::visible(history, v["event_id"].as_str())
+                        .then(|| event_shown(&v, ev.kind.is_utd())).flatten()
+                };
                 let ts = v["origin_server_ts"].as_u64();
-                v["sender"].as_str().map(|s| (s.to_string(), v["type"].clone())).zip(shown).zip(ts)
+                let relation = &v["content"]["m.relates_to"];
+                let id = if relation["rel_type"] == "m.replace" { &relation["event_id"] } else { &v["event_id"] };
+                v["sender"].as_str().map(|s| (s.to_string(), v["type"].clone(), id.clone())).zip(shown).zip(ts)
             }
-            LatestEventValue::LocalIsSending(l) | LatestEventValue::LocalCannotBeSent(l) | LatestEventValue::LocalHasBeenSent { value: l, .. } => {
+            LatestEventValue::LocalIsSending(l) | LatestEventValue::LocalCannotBeSent(l) | LatestEventValue::LocalHasBeenSent { value: l, .. } if history.is_none() => {
                 let (raw, t) = l.content.raw();
                 let content: Value = raw.deserialize_as().unwrap_or_default();
                 let v = json!({ "type": t, "content": content });
                 let shown = event_shown(&v, false).or_else(|| edit_shown(&v));
-                self.client.user_id().map(|u| (u.to_string(), json!(t))).zip(shown).zip(Some(u64::from(l.timestamp.0)))
+                self.client.user_id().map(|u| (u.to_string(), json!(t), Value::Null)).zip(shown).zip(Some(u64::from(l.timestamp.0)))
             }
             _ => None,
         };
-        let (((sender, etype), shown), ts) = match latest {
+        let (((sender, etype, event_id), shown), ts) = match latest {
             Some(l) => l,
-            None => match self.last_loaded(room).await {
+            None => match self.last_loaded(user, room, history).await {
                 Some(l) => l,
-                None => self.last_paginated(room).await?,
+                None => match history {
+                    None => self.last_paginated(room).await?,
+                    Some(history) => {
+                        let id = <&matrix_sdk::ruma::EventId>::try_from(history.latest.as_deref()?).ok()?;
+                        let event = super::timing::homeserver("event", tokio::time::timeout(LAST_PAGINATION_TIMEOUT, room.load_or_fetch_event(id, None))).await.ok()?.ok()?;
+                        found(&event, &|sender| self.trusts_markers(sender))?
+                    }
+                },
             },
         };
         // A bridge's notice that says what it is only in its text (see
@@ -963,33 +1118,36 @@ impl RoomMeta {
         self.learn_own(&sender).await;
         v["own"] = json!(self.is_own(&sender));
         v["type"] = etype;
+        v["event_id"] = event_id;
         v["sender"] = json!(sender);
         Some((v, ts))
     }
 
     /// The newest showable event among the room's events in memory.
-    async fn last_loaded(&self, room: &Room) -> Option<Found> {
+    async fn last_loaded(&self, user: &str, room: &Room, history: Option<&super::history::Visibility>) -> Option<Found> {
         let (cache, _handles) = self.client.event_cache()?.room(room.room_id()).await.ok()?;
-        // Newest first: an edit seen before the message it corrects shows
-        // instead of it.
-        let mut edits: HashMap<String, Shown> = HashMap::new();
-        cache
-            .rfind_map_event_in_memory_by(|ev| {
-                let mut v: Value = ev.raw().deserialize_as().ok()?;
-                self.vet_event(&mut v);
-                if let (Some(target), Some(shown)) = (v["content"]["m.relates_to"]["event_id"].as_str(), edit_shown(&v)) {
-                    edits.entry(target.to_string()).or_insert(shown);
-                    return None;
+        // Newest first: the first edit seen for a message takes precedence.
+        let mut edits = HashMap::new();
+        let (original, edit) = cache.rfind_map_event_in_memory_by(|ev| {
+            let mut v: Value = ev.raw().deserialize_as().ok()?;
+            self.vet_event(&mut v);
+            let id = v["event_id"].as_str()?;
+            if let (Some(target), Some(shown)) = (v["content"]["m.relates_to"]["event_id"].as_str(), edit_shown(&v)) {
+                if super::history::visible(history, Some(target)) {
+                    edits.entry(target.to_string()).or_insert_with(|| (id.to_string(), shown));
                 }
-                let (head, ts) = found(ev, &|s| self.trusts_markers(s))?;
-                match v["event_id"].as_str().and_then(|id| edits.remove(id)) {
-                    Some(edited) => Some(((head.0, edited), ts)),
-                    None => Some((head, ts)),
-                }
-            })
-            .await
-            .ok()
-            .flatten()
+                return None;
+            }
+            if !super::history::visible(history, Some(id)) { return None }
+            let head = found(ev, &|sender| self.trusts_markers(sender))?;
+            Some((head, edits.remove(id)))
+        }).await.ok().flatten()?;
+        if let Some((id, shown)) = edit
+            && (history.is_none() || super::history::known(user, room, &id).await.unwrap_or(false))
+        {
+            return Some(((original.0.0, shown), original.1));
+        }
+        Some(original)
     }
 
     /// A room whose loaded events show nothing (the room list syncs only its
@@ -1013,12 +1171,12 @@ impl RoomMeta {
     }
 
     async fn paginate_for_last(&self, room: &Room) -> Option<Found> {
-        let _permit = self.paginating.acquire().await.ok()?;
+        let _permit = super::timing::phase("pagination_queue", self.paginating.acquire()).await.ok()?;
         let (cache, _handles) = self.client.event_cache()?.room(room.room_id()).await.ok()?;
         let pagination = cache.pagination();
         let pages = async {
             for _ in 0..LAST_PAGES {
-                let outcome = match pagination.run_backwards_once(LAST_PAGE).await {
+                let outcome = match super::timing::homeserver("messages", pagination.run_backwards_once(LAST_PAGE)).await {
                     Ok(o) => o,
                     Err(e) => {
                         tracing::debug!(error = %e, "Matrix: back-pagination for the last message");
@@ -1038,6 +1196,12 @@ impl RoomMeta {
         tokio::time::timeout(LAST_PAGINATION_TIMEOUT, pages).await.ok().flatten()
     }
 
+    /// The bot of the bridge a room is bridged by, when its `m.bridge`
+    /// state names one.
+    pub async fn bridge_bot(&self, room: &Room) -> Option<String> {
+        self.bridge(room).await.info.and_then(|i| i.bot)
+    }
+
     /// The bridge bots that may be in a room: the configured ones and the
     /// room's own bridge's.
     pub async fn bots_of(&self, room: &Room) -> Vec<String> {
@@ -1050,10 +1214,50 @@ impl RoomMeta {
         bots
     }
 
-    /// The room as `/api/chat/rooms` and `ChatRoomUpdate` give it.
-    pub async fn summary(&self, room: &Room) -> Value {
+    /// Metadata still available from a previously disconnected bridge portal.
+    pub async fn left_bridge_history(&self, room: &Room) -> Option<Value> {
+        if super::boards::is_board(room) || self.bridge_room(room).await.is_some() {
+            return None;
+        }
+        let info = self.bridge(room).await.info?;
+        Some(json!({
+            "id": room.room_id().as_str(),
+            "name": self.room_name(room).await,
+            "network": info.network,
+            "history_receiver": info.receiver,
+            "is_group": info.room_type.as_deref() != Some("dm"),
+        }))
+    }
+
+    /// Apply the same history boundary to individual live updates as to GET /rooms.
+    pub async fn visible_summary(&self, user: &str, room: &Room) -> Option<Value> {
+        let identity = self.client.user_id()?.to_string();
+        let histories = match super::history::rooms(user, &self.client, Some(room.room_id().to_string())).await {
+            Ok(histories) => histories,
+            Err(error) => {
+                tracing::warn!(%error, "Chat: could not read room visibility");
+                return None;
+            }
+        };
+        let summary = self.summary(user, room, histories.get(room.room_id().as_str())).await;
+        match crate::routes::chat_history::observe(user, identity, self.account(), vec![summary]).await {
+            Ok(mut summaries) => summaries.pop(),
+            Err(error) => {
+                tracing::warn!(%error, "Chat: could not record room metadata");
+                None
+            }
+        }
+    }
+
+    /// Whether a room is a group conversation, as the chat list says
+    /// (`is_group`).
+    pub async fn room_is_group(&self, room: &Room) -> bool {
         let bridge = self.bridge(room).await;
         let direct = room.is_direct().await.unwrap_or(false);
+        self.group_of(room, &bridge, direct).await
+    }
+
+    async fn group_of(&self, room: &Room, bridge: &RoomBridge, direct: bool) -> bool {
         let mut bots: Vec<&str> = self.bots.iter().map(String::as_str).collect();
         if let Some(b) = bridge.info.as_ref().and_then(|i| i.bot.as_deref())
             && !bots.contains(&b)
@@ -1077,8 +1281,15 @@ impl RoomMeta {
             bots_joined = 1;
         }
         let room_type = bridge.info.as_ref().and_then(|i| i.room_type.as_deref());
-        let group = is_group(room_type, direct, room.name().is_some_and(|n| !n.is_empty()), room.joined_members_count(), bots_joined);
-        let (last, ts) = self.last(room).await.unzip();
+        is_group(room_type, direct, room.name().is_some_and(|n| !n.is_empty()), room.joined_members_count(), bots_joined)
+    }
+
+    /// The room as `/api/chat/rooms` and `ChatRoomUpdate` give it.
+    pub async fn summary(&self, user: &str, room: &Room, history: Option<&super::history::Visibility>) -> Value {
+        let bridge = self.bridge(room).await;
+        let direct = room.is_direct().await.unwrap_or(false);
+        let group = self.group_of(room, &bridge, direct).await;
+        let (last, ts) = self.last(user, room, history).await.unzip();
         let (notify, notify_custom) = self.mute.level(room).await;
         json!({
             "id": room.room_id().as_str(),
@@ -1089,6 +1300,10 @@ impl RoomMeta {
             // The one other person of a chat with one (their Matrix ID), for
             // its menu's Link to contact; null in groups.
             "partner": if group { None } else { self.chat_partner(room).await.map(|u| u.to_string()) },
+            // The user's own chat on a network (Slack's chat with yourself,
+            // WhatsApp's "Message yourself"): its title is their own name
+            // there, so the list also finds it by the login's name.
+            "own_chat": !group && self.is_own_chat(room).await,
             // The bridged network (`whatsapp`, `signal`, ...); `matrix` for an
             // external account's own rooms, null for the internal account's.
             "network": bridge.info.as_ref().map(|i| i.network.as_str()).or(self.external.as_ref().map(|_| "matrix")),
@@ -1110,7 +1325,11 @@ impl RoomMeta {
             // there instead of moving it up with new messages.
             "muted_since": if notify == super::mute::Level::Off { super::mute::muted_since(room).await } else { None },
             "logins": self.logins(room).await,
+            "history_receiver": bridge.info.as_ref().and_then(|i| i.receiver.as_deref()),
             "low_priority": room.is_low_priority(),
+            // A network's status updates (WhatsApp's status broadcast):
+            // left out of the list unless the user shows them (#152).
+            "status_broadcast": bridge.info.as_ref().is_some_and(is_status_broadcast),
             // Marked unread by the user (here or in another client).
             "marked_unread": room.is_marked_unread(),
             // When the last message was sent (see `last`); null without one.
@@ -1120,6 +1339,9 @@ impl RoomMeta {
             // picture, or null.
             "avatar": self.room_avatar(room, group).await,
             "features": bridge.features,
+            // A bridge's management room (its bridge id), else null: kept
+            // apart from the chats (`bridge_rooms` in `/rooms`).
+            "bridge_room": self.bridge_room(room).await,
         })
     }
 }
@@ -1198,8 +1420,44 @@ impl<K: Hash + Eq + Clone> Throttle<K> {
     }
 }
 
+/// Of the user's own ghosts on a network (`@slack_t0123-u0456:server`), the one for a portal:
+/// whose login is the portal's receiver, else whose login shares the chat's workspace part
+/// (the text before the first `-` of both IDs), when exactly one does.
+pub(crate) fn pick_own_ghost(ids: &[OwnedUserId], receiver: Option<&str>, channel: Option<&str>) -> Option<OwnedUserId> {
+    let login_of = |id: &OwnedUserId| -> String {
+        let local = id.localpart();
+        local.split_once('_').map(|(_, rest)| rest).unwrap_or(local).to_lowercase()
+    };
+    if let Some(r) = receiver.map(str::to_lowercase)
+        && let Some(id) = ids.iter().find(|id| login_of(id) == r)
+    {
+        return Some(id.clone());
+    }
+    let team = channel?.split_once('-')?.0.to_lowercase();
+    if team.is_empty() {
+        return None;
+    }
+    let same: Vec<&OwnedUserId> = ids.iter().filter(|id| login_of(id).split_once('-').is_some_and(|(t, _)| t == team)).collect();
+    match same.as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn own_ghost_follows_the_portal_receiver_or_its_slack_team() {
+        let ids: Vec<OwnedUserId> = ["@slack_t0aaa-u0001:hs.example", "@slack_t0bbb-u0002:hs.example"]
+            .iter()
+            .map(|s| UserId::parse(*s).unwrap())
+            .collect();
+        assert_eq!(super::pick_own_ghost(&ids, None, Some("T0BBB-C0999")).unwrap().as_str(), "@slack_t0bbb-u0002:hs.example");
+        assert_eq!(super::pick_own_ghost(&ids, Some("T0AAA-U0001"), None).unwrap().as_str(), "@slack_t0aaa-u0001:hs.example");
+        assert!(super::pick_own_ghost(&ids, None, Some("T0CCC-C0999")).is_none(), "no login in that workspace");
+        assert!(super::pick_own_ghost(&ids, None, Some("46700000002@s.whatsapp.net")).is_none(), "no workspace part");
+    }
+
     use super::*;
 
     #[test]
@@ -1231,7 +1489,7 @@ mod tests {
         let ev = r#"{"type":"m.bridge","state_key":"net.example://whatsapp/1","content":{"bridgebot":"@whatsappbot:chat.example.com","protocol":{"id":"whatsapp","displayname":"WhatsApp"},"com.beeper.room_type":"dm"}}"#;
         assert_eq!(
             bridge_info(ev),
-            Some(BridgeInfo { network: "whatsapp".into(), room_type: Some("dm".into()), bot: Some("@whatsappbot:chat.example.com".into()), receiver: None })
+            Some(BridgeInfo { network: "whatsapp".into(), room_type: Some("dm".into()), bot: Some("@whatsappbot:chat.example.com".into()), receiver: None, channel: None })
         );
         let v2 = r#"{"type":"m.bridge","content":{"protocol":{"id":"signal"},"com.beeper.room_type":"dm","com.beeper.room_type.v2":"group_dm"}}"#;
         assert_eq!(bridge_info(v2).unwrap().room_type.as_deref(), Some("group_dm"));
@@ -1239,8 +1497,18 @@ mod tests {
         assert_eq!(bridge_info(old).map(|i| i.network).as_deref(), Some("signal"));
         let slack = r#"{"type":"m.bridge","content":{"protocol":{"id":"slackgo","displayname":"Slack"}}}"#;
         assert_eq!(bridge_info(slack).map(|i| i.network).as_deref(), Some("slack"));
+        // Google Messages: one network, whatever the chat's transport.
+        for id in ["gmessages", "gmessages-sms", "gmessages-rcs"] {
+            let gm = format!(r#"{{"type":"m.bridge","content":{{"protocol":{{"id":"{id}"}}}}}}"#);
+            assert_eq!(bridge_info(&gm).map(|i| i.network).as_deref(), Some("gmessages"));
+        }
         // bridgev2: the login a portal belongs to.
         let dm = r#"{"type":"m.bridge","content":{"protocol":{"id":"whatsapp"},"channel":{"id":"46700000002@s.whatsapp.net","fi.mau.receiver":"46700000001"}}}"#;
+        assert!(!is_status_broadcast(&bridge_info(dm).unwrap()), "a WhatsApp chat is not status updates");
+        let status = r#"{"type":"m.bridge","content":{"protocol":{"id":"whatsapp"},"channel":{"id":"status@broadcast"}}}"#;
+        assert!(is_status_broadcast(&bridge_info(status).unwrap()));
+        let other = r#"{"type":"m.bridge","content":{"protocol":{"id":"signal"},"channel":{"id":"status@broadcast"}}}"#;
+        assert!(!is_status_broadcast(&bridge_info(other).unwrap()), "only WhatsApp's channel");
         assert_eq!(bridge_info(dm).unwrap().receiver.as_deref(), Some("46700000001"));
         assert_eq!(bridge_info(r#"{"type":"m.room.name","content":{"protocol":{"id":"x"}}}"#), None);
         assert_eq!(bridge_info(r#"{"type":"m.bridge","content":{}}"#), None);
@@ -1387,7 +1655,8 @@ mod tests {
         let ev = |v: Value| TimelineEvent::from_plaintext(Raw::from_json(serde_json::value::to_raw_value(&v).unwrap()));
         // History a bridge copied keeps the time it was sent on the network.
         let old = ev(json!({"type": "m.room.message", "event_id": "$m", "sender": "@whatsapp_1:chat.example.com", "origin_server_ts": 1_600_000_000_000u64, "content": {"msgtype": "m.text", "body": "hi"}}));
-        let (((sender, etype), shown), ts) = found(&old, &|_| true).unwrap();
+        let (((sender, etype, event_id), shown), ts) = found(&old, &|_| true).unwrap();
+        assert_eq!(event_id, "$m");
         assert_eq!((sender.as_str(), etype, shown.body.as_deref(), ts), ("@whatsapp_1:chat.example.com", json!("m.room.message"), Some("hi"), 1_600_000_000_000));
         // Joins, bridge setup and other state give no time.
         let join = ev(json!({"type": "m.room.member", "event_id": "$j", "state_key": "@anna:chat.example.com", "sender": "@anna:chat.example.com", "origin_server_ts": 1_700_000_000_000u64, "content": {"membership": "join"}}));
@@ -1402,9 +1671,9 @@ mod tests {
         let call = |sender: &str| ev(json!({"type": "m.room.message", "event_id": "$c", "sender": sender, "origin_server_ts": 1_700_000_000_000u64,
             "content": {"msgtype": "m.notice", "body": "Call", "com.beeper.action_message": {"type": "call"}, "com.beeper.per_message_profile": {"id": "p", "displayname": "Bank"}}}));
         let bridge_only = |s: &str| s.starts_with("@whatsapp_");
-        let (((_, _), shown), _) = found(&call("@whatsapp_1:chat.example.com"), &bridge_only).unwrap();
+        let (((_, _, _), shown), _) = found(&call("@whatsapp_1:chat.example.com"), &bridge_only).unwrap();
         assert_eq!((shown.kind, shown.profile.is_some()), ("call", true));
-        let (((_, _), shown), _) = found(&call("@mallory:other.example"), &bridge_only).unwrap();
+        let (((_, _, _), shown), _) = found(&call("@mallory:other.example"), &bridge_only).unwrap();
         assert_eq!((shown.kind, shown.profile.is_some()), ("message", false));
     }
 
@@ -1428,5 +1697,116 @@ mod tests {
         // After a quiet spell a change goes out at once.
         t.mark("b");
         assert_eq!(t.due(t0 + gap * 3), vec!["b"]);
+    }
+}
+
+/// Which rooms are a bridge's management room ([`RoomMeta::bridge_room`]),
+/// against rooms a mock homeserver's sync brings.
+#[cfg(test)]
+mod management_room_tests {
+    use super::*;
+    use matrix_sdk::ruma::RoomId;
+    use axum::routing::get;
+    use axum::{Json, Router};
+
+    const BOT: &str = "@whatsappbot:chat.example.com";
+    const ME: &str = super::super::bridges::tests::ALICE;
+
+    fn member(user: &str, n: u32) -> Value {
+        json!({"type": "m.room.member", "state_key": user, "sender": user, "event_id": format!("$m{n}-{}", user.len()),
+            "origin_server_ts": 1, "content": {"membership": "join"}})
+    }
+
+    fn joined(members: &[&str], extra: Vec<Value>) -> Value {
+        let mut state: Vec<Value> = members.iter().enumerate().map(|(i, m)| member(m, i as u32)).collect();
+        state.extend(extra);
+        let heroes: Vec<&str> = members.iter().copied().filter(|m| *m != ME).collect();
+        json!({
+            "state": {"events": state},
+            "timeline": {"events": [], "limited": false},
+            "summary": {"m.heroes": heroes, "m.joined_member_count": members.len(), "m.invited_member_count": 0},
+            "unread_notifications": {},
+        })
+    }
+
+    async fn homeserver(sync: Value) -> String {
+        let app = Router::new()
+            .route("/_matrix/client/versions", get(|| async { Json(json!({"versions": ["v1.11"]})) }))
+            .route("/_matrix/client/v3/sync", get(move || {
+                let sync = sync.clone();
+                async move { Json(sync) }
+            }))
+            // A room's state: none set, but a room named `flaky` fails.
+            .route("/_matrix/client/v3/rooms/{room}/state", get(|axum::extract::Path(room): axum::extract::Path<String>| async move {
+                // (Not a 5xx, which the SDK retries for a minute.)
+                if room.contains("flaky") {
+                    Err((axum::http::StatusCode::FORBIDDEN, Json(json!({"errcode": "M_FORBIDDEN", "error": "unavailable"}))))
+                } else {
+                    Ok(Json(json!([])))
+                }
+            }))
+            .fallback(|| async { Json(json!({"one_time_key_counts": {}})) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn the_bots_own_room_is_one_and_chats_are_not() {
+        let bridge = json!({"type": "m.bridge", "state_key": "x", "sender": BOT, "event_id": "$b", "origin_server_ts": 1,
+            "content": {"bridgebot": BOT, "protocol": {"id": "whatsapp"}}});
+        let named = json!({"type": "m.room.name", "state_key": "", "sender": ME, "event_id": "$n", "origin_server_ts": 1, "content": {"name": "Bot test"}});
+        let sync = json!({"next_batch": "s1", "rooms": {"join": {
+            "!mgmt:chat.example.com": joined(&[ME, BOT], vec![]),
+            "!portal:chat.example.com": joined(&[ME, BOT, "@whatsapp_46700000002:chat.example.com"], vec![bridge.clone()]),
+            "!botportal:chat.example.com": joined(&[ME, BOT], vec![bridge]),
+            "!person:chat.example.com": joined(&[ME, "@bob:chat.example.com"], vec![]),
+            "!withbob:chat.example.com": joined(&[ME, BOT, "@bob:chat.example.com"], vec![named]),
+            "!named:chat.example.com": joined(&[ME, "@carol:chat.example.com"], vec![]),
+            "!namedgroup:chat.example.com": joined(&[ME, BOT, "@carol:chat.example.com"], vec![]),
+            "!flaky:chat.example.com": joined(&[ME, BOT], vec![]),
+        }}});
+        let url = homeserver(sync).await;
+        let client = Client::builder().homeserver_url(&url).build().await.unwrap();
+        let session = matrix_sdk::authentication::matrix::MatrixSession {
+            meta: matrix_sdk::SessionMeta { user_id: UserId::parse(ME).unwrap(), device_id: "DEV1".into() },
+            tokens: matrix_sdk::SessionTokens { access_token: "tok".into(), refresh_token: None },
+        };
+        client.restore_session(session).await.unwrap();
+        client.sync_once(matrix_sdk::config::SyncSettings::default()).await.unwrap();
+
+        let configs = super::super::bridges::parse_bridges(&super::super::bridges::tests::bridges_json("http://127.0.0.1:9")).unwrap();
+        let (bridges, _rx) = super::super::bridges::BridgeLogins::new(configs).unwrap();
+        let meta = RoomMeta::new(client.clone(), false, vec![BOT.to_string()], None).bridges(bridges.clone());
+        let check = |id: &'static str| {
+            let (client, meta) = (client.clone(), &meta);
+            async move {
+                let room = client.get_room(<&RoomId>::try_from(id).unwrap()).expect(id);
+                meta.bridge_room(&room).await
+            }
+        };
+        assert_eq!(check("!mgmt:chat.example.com").await.as_deref(), Some("whatsapp"));
+        assert_eq!(check("!portal:chat.example.com").await, None, "a portal");
+        assert_eq!(check("!botportal:chat.example.com").await, None, "a portal with only the bot left");
+        assert_eq!(check("!person:chat.example.com").await, None, "a chat with a person");
+        assert_eq!(check("!withbob:chat.example.com").await, None, "the bot and a person");
+        // Whoami names a room: that one is, whatever its members.
+        meta.set_management_rooms(HashMap::from([("!named:chat.example.com".to_string(), "whatsapp".to_string())]));
+        assert_eq!(check("!named:chat.example.com").await.as_deref(), Some("whatsapp"));
+        // But not one with more than the bot in it besides the user.
+        meta.set_management_rooms(HashMap::from([("!namedgroup:chat.example.com".to_string(), "whatsapp".to_string())]));
+        assert_eq!(check("!namedgroup:chat.example.com").await, None, "a named room with three members");
+        // Bridge state fetched from the homeserver: none there, a management
+        // room; the fetch failing, not one (it may be a portal whose ghost left).
+        let fetching = RoomMeta::new(client.clone(), true, vec![BOT.to_string()], None).bridges(bridges.clone());
+        let room = |id: &str| client.get_room(<&RoomId>::try_from(id).unwrap()).unwrap();
+        assert_eq!(fetching.bridge_room(&room("!mgmt:chat.example.com")).await.as_deref(), Some("whatsapp"));
+        assert_eq!(fetching.bridge_room(&room("!flaky:chat.example.com")).await, None, "state not read");
+        assert_eq!(meta.bridge_room(&room("!flaky:chat.example.com")).await.as_deref(), Some("whatsapp"), "not fetched: synced state counts");
+        // An external account has no bridges of Rave's.
+        let ext = RoomMeta::new(client.clone(), false, Vec::new(), None).bridges(bridges).external("other.example".into());
+        let room = client.get_room(<&RoomId>::try_from("!mgmt:chat.example.com").unwrap()).unwrap();
+        assert_eq!(ext.bridge_room(&room).await, None);
     }
 }

@@ -14,12 +14,15 @@ import {
   useFetchNow,
   useSaveFetchAccount,
   useSetSend,
+  needsTrash,
   type FetchAccount,
   type FetchAccountInput,
+  type MoveBlocked,
   type RemoveOptions,
   type SendResult,
 } from "@/hooks/useFetchAccounts";
 import {
+  calendarOn,
   useConnectGoogle,
   useDisconnectGoogle,
   useDismissGoogleContactsSummary,
@@ -45,13 +48,32 @@ import { CheckRow, fieldLabelClass, inputClass, StatusBadge } from "../SettingsU
 import { formatAgo } from "../format";
 import { CleanupPanel, SUGGESTED_DAYS } from "./CleanupPanel";
 import { DeliverFolderPicker } from "./DeliverFolder";
+import { TrashFolderPicker } from "./TrashFolder";
+import { AccountColourRow } from "./AccountColour";
 import { SignInForm } from "./SignInForm";
 import { AddMailPanel } from "./AddMailPanel";
-import { ImportPanel, importPercent } from "./ImportPanel";
+import { ImportPanel } from "./ImportPanel";
+import { MailStatus } from "./MailStatus";
+import { GoogleDriveImport } from "./GoogleDriveImport";
 import { ProviderIcon } from "./ProviderIcon";
 import { AddressSummary } from "./AddressSummary";
 import { CardShell, ServiceChip } from "./CardShell";
 import { accountInput, nameTaken, routedThrough, routesThrough, sendsThrough, smtpServerName, type AccountsContext, type ConnectedAccount } from "./model";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
+
+/** The note on why deletions are not passed on at the source. */
+function mirrorBlockedKey(blocked: MoveBlocked) {
+  return blocked === "no_move" ? "mirrorBlockedNoMove" : blocked === "trash_missing" ? "mirrorBlockedTrashMissing" : "mirrorBlockedNoTrash";
+}
+
+/**
+ * The trash folder at the source can be picked: one is picked already, or
+ * a run found none (the server marks none). Hidden otherwise: a server that
+ * marks one uses it.
+ */
+function showTrashPicker(mail: FetchAccount) {
+  return !!mail.trash_folder || needsTrash(mail.mirror_blocked);
+}
 
 /** One service of an account: icon, name, what it does, its switch; settings below when on. */
 function ServiceRow({
@@ -152,49 +174,6 @@ function ContactsService({ account, ctx }: { account: ConnectedAccount; ctx: Acc
   return <GoogleContactsService account={account} ctx={ctx} />;
 }
 
-/** The fetch status at the top of an open card: last fetch, today's count, mail left at the source (errors are in the summary). */
-function MailStatus({ mail }: { mail: FetchAccount }) {
-  const t = useTranslations("settings.otherAccounts");
-  const ti = useTranslations("settings.accounts.import");
-  const fetchNow = useFetchNow();
-  // A one-off check of what Rave already fetches on its own (IDLE, at least every 5 minutes).
-  const check = () =>
-    fetchNow.mutate(mail.id, {
-      onSuccess: (r) => toast.success(t("fetchedNow", { count: r.fetched })),
-      onError: (e) => toast.error(errorMessage(e)),
-    });
-  return (
-    <>
-      <p className="text-xs text-muted-foreground" data-testid="account-status">
-        {mail.last_ok_at ? t("lastFetch", { ago: formatAgo(mail.last_ok_at).toLocaleLowerCase() }) : t("neverFetched")}
-        {" · "}
-        {t("fetchedToday", { count: mail.fetched_today })}
-        {mail.backfill_pending && ` · ${t("backfillPending")}`}
-        {mail.import?.state === "running" && ` · ${ti("cardImporting", { percent: importPercent(mail.import) })}`}
-        {mail.enabled && (
-          <>
-            {" · "}
-            <button
-              type="button"
-              onClick={check}
-              disabled={fetchNow.isPending}
-              className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-foreground disabled:opacity-60"
-            >
-              {fetchNow.isPending && <Loader2 className="size-3 animate-spin" />}
-              {t("checkNow")}
-            </button>
-          </>
-        )}
-      </p>
-      {mail.not_delivered > 0 && (
-        <p className="text-xs text-amber-700 dark:text-amber-400">
-          {t("notDelivered", { count: mail.not_delivered, reason: mail.last_not_delivered ?? "" })}
-        </p>
-      )}
-    </>
-  );
-}
-
 /**
  * Fetch the account's mail of the last N days once more, skipping what this
  * mailbox already has (by Message-ID): for an account connected later than the
@@ -240,11 +219,12 @@ function BackfillRow({ mail }: { mail: FetchAccount }) {
 }
 
 /**
- * Mail that was at the source before Rave fetched from it: the last N days
- * (skipping what is here already) or, for Gmail, the whole account (the
- * import). One choice and one button instead of three.
+ * Mail that was at the source before Rave fetched from it: the inbox's last N
+ * days (skipping what is here already) or the whole account (the import:
+ * Gmail's All Mail, or every folder of another IMAP server). One choice and
+ * one button instead of three.
  */
-function OlderMail({ mail, wholeAccount }: { mail: FetchAccount; wholeAccount: boolean }) {
+function OlderMail({ mail }: { mail: FetchAccount }) {
   const t = useTranslations("settings.accounts");
   // An import chosen when the account was added, running or finished: show it.
   const [mode, setMode] = useState<"days" | "all">(mail.import != null ? "all" : "days");
@@ -252,29 +232,28 @@ function OlderMail({ mail, wholeAccount }: { mail: FetchAccount; wholeAccount: b
     <div className="space-y-2 rounded-md border border-border bg-background p-3" data-testid="older-mail">
       <div className="text-sm font-medium">{t("olderMail")}</div>
       <p className="text-xs text-muted-foreground">{t("olderMailHint")}</p>
-      {wholeAccount && (
-        <div role="radiogroup" aria-label={t("olderMail")} className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
-          <label className="flex items-center gap-2">
-            <input type="radio" name={`older-${mail.id}`} checked={mode === "days"} onChange={() => setMode("days")} />
-            {t("olderMailDays")}
-          </label>
-          <label className="flex items-center gap-2">
-            <input type="radio" name={`older-${mail.id}`} checked={mode === "all"} onChange={() => setMode("all")} />
-            {t("olderMailAll")}
-          </label>
-        </div>
-      )}
-      {mode === "days" || !wholeAccount ? <BackfillRow mail={mail} /> : <ImportPanel mail={mail} embedded />}
+      <div role="radiogroup" aria-label={t("olderMail")} className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+        <label className="flex items-center gap-2">
+          <input type="radio" name={`older-${mail.id}`} checked={mode === "days"} onChange={() => setMode("days")} />
+          {t("olderMailDays")}
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="radio" name={`older-${mail.id}`} checked={mode === "all"} onChange={() => setMode("all")} />
+          {t("olderMailAll")}
+        </label>
+      </div>
+      {mode === "days" ? <BackfillRow mail={mail} /> : <ImportPanel mail={mail} embedded />}
     </div>
   );
 }
 
 /** Receiving: what is fetched, where it goes, cleanup at the source. */
-function ReceiveSettings({ mail, ctx, gmail }: { mail: FetchAccount; ctx: AccountsContext; gmail: boolean }) {
+function ReceiveSettings({ mail, ctx }: { mail: FetchAccount; ctx: AccountsContext }) {
   const t = useTranslations("settings.accounts");
   const to = useTranslations("settings.otherAccounts");
   const save = useSaveFetchAccount();
   const [cleanupDays, setCleanupDays] = useState(String(mail.cleanup_days ?? SUGGESTED_DAYS));
+  const mirror = mail.mirror_deletes ?? "off";
   const sieveDecides = ctx.lmtp && mail.apply_filters;
 
   const patch = (p: Partial<FetchAccountInput>) =>
@@ -301,6 +280,7 @@ function ReceiveSettings({ mail, ctx, gmail }: { mail: FetchAccount; ctx: Accoun
             onChange={(folder) => patch({ deliver_folder: folder })}
           />
         </div>
+        <AccountColourRow id={mail.id} colour={mail.colour} />
         <div className="flex flex-wrap items-center gap-2 py-1">
           <div className="min-w-0 flex-1">
             <CheckRow
@@ -326,6 +306,26 @@ function ReceiveSettings({ mail, ctx, gmail }: { mail: FetchAccount; ctx: Accoun
             </label>
           )}
         </div>
+        <div className="py-1" data-testid="mirror-deletes">
+          <CheckRow
+            checked={mirror !== "off"}
+            disabled={save.isPending}
+            onChange={() => patch({ mirror_deletes: mirror !== "off" ? "off" : "deleted" })}
+          >
+            {to("mirror")}
+          </CheckRow>
+          {mirror !== "off" && (
+            <div className="pl-6">
+              <CheckRow
+                checked={mirror === "trash"}
+                disabled={save.isPending}
+                onChange={() => patch({ mirror_deletes: mirror === "trash" ? "deleted" : "trash" })}
+              >
+                {to("mirrorTrash")}
+              </CheckRow>
+            </div>
+          )}
+        </div>
       </div>
       <p className="text-xs text-muted-foreground" data-testid="delivery-hint">
         {sieveDecides
@@ -336,9 +336,18 @@ function ReceiveSettings({ mail, ctx, gmail }: { mail: FetchAccount; ctx: Accoun
               ? to("deliveryLmtp")
               : to("deliveryAppend")}
         {mail.cleanup_days != null && ` ${to("cleanupExplained")}`}
+        {mirror !== "off" && ` ${to("mirrorExplained")}`}
+        {mirror === "trash" && ` ${to("mirrorTrashExplained")}`}
+        {mirror !== "off" && ` ${to("mirrorTrashBefore")}`}
       </p>
-      <OlderMail mail={mail} wholeAccount={gmail || !!mail.import} />
-      {mail.cleanup_days != null && <CleanupPanel account={mail} />}
+      {mirror !== "off" && mail.mirror_blocked && (
+        <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="mirror-blocked" role="status">
+          {to(mirrorBlockedKey(mail.mirror_blocked))}
+        </p>
+      )}
+      {showTrashPicker(mail) && <TrashFolderPicker account={mail} />}
+      <OlderMail mail={mail} />
+      {(mail.cleanup_days != null || mirror !== "off") && <CleanupPanel account={mail} />}
       {mail.cleanup_days != null && mail.last_cleanup_at != null && (
         <p className="text-xs text-muted-foreground">
           {to("lastCleanup", { ago: formatAgo(mail.last_cleanup_at).toLocaleLowerCase(), count: formatNumber(mail.last_cleanup_moved ?? 0) })}
@@ -386,6 +395,8 @@ function UnroutedList({ identities, smtpDefault, intro }: { identities: Identity
 /** Mail: receive and send, and the account's addresses. */
 function MailService({ account, ctx }: { account: ConnectedAccount; ctx: AccountsContext }) {
   const t = useTranslations("settings.accounts");
+  const td = useTranslations("demo");
+  const demo = useDemo();
   const tc = useTranslations("common");
   const mail = account.mail;
   const save = useSaveFetchAccount();
@@ -396,7 +407,16 @@ function MailService({ account, ctx }: { account: ConnectedAccount; ctx: Account
   const sending = routed.length > 0;
 
   if (!ctx.fetchEnabled) {
-    return <ServiceRow icon={Mail} title={t("mail")} description={t("mailUnavailable")} />;
+    // The demo's example accounts: their mail is in the demo already, nothing is fetched.
+    return (
+      <ServiceRow icon={Mail} title={t("mail")} description={demo ? td("accountMail") : t("mailUnavailable")}>
+        {demo && mail && (
+          <div className="rounded-md border border-border bg-background px-3">
+            <AccountColourRow id={mail.id} colour={mail.colour} />
+          </div>
+        )}
+      </ServiceRow>
+    );
   }
 
   if (!mail) {
@@ -468,7 +488,7 @@ function MailService({ account, ctx }: { account: ConnectedAccount; ctx: Account
         testId="service-receive"
         control={<Switch aria-label={t("receive")} checked={mail.enabled && !mail.own_mailbox} disabled={save.isPending || !!mail.own_mailbox} onChange={toggleReceive} />}
       >
-        {mail.enabled && <ReceiveSettings mail={mail} ctx={ctx} gmail={account.provider === "google"} />}
+        {mail.enabled && <ReceiveSettings mail={mail} ctx={ctx} />}
       </ServiceRow>
       <ServiceRow
         icon={Send}
@@ -531,6 +551,7 @@ function MicrosoftCalendarService({ account, ctx }: { account: ConnectedAccount;
   const tdav = useTranslations("calendar.caldav");
   const tcal = useTranslations("calendar");
   const tsc = useTranslations("settings.calendars");
+  const tc = useTranslations("common");
   const { data } = useGraphCalendars();
   const start = useOAuthStart();
   const remove = useRemoveGraph();
@@ -565,8 +586,10 @@ function MicrosoftCalendarService({ account, ctx }: { account: ConnectedAccount;
     );
   const toggle = (on: boolean) => {
     if (on) turnOn();
-    else if (source && window.confirm(tm("confirmOff", { email: account.email }))) {
-      remove.mutate(source.id, { onError: (e) => toast.error(errorMessage(e)) });
+    else if (source) {
+      void confirmDialog({ message: tm("confirmOff", { email: account.email }), confirmLabel: tc("turnOff"), destructive: true }).then(
+        (ok) => ok && remove.mutate(source.id, { onError: (e) => toast.error(errorMessage(e)) }),
+      );
     }
   };
   const syncNow = () =>
@@ -644,6 +667,7 @@ function MicrosoftCalendarService({ account, ctx }: { account: ConnectedAccount;
 function CalendarService({ account, ctx }: { account: ConnectedAccount; ctx: AccountsContext }) {
   const t = useTranslations("settings.accounts");
   const tcal = useTranslations("settings.calendars");
+  const tc = useTranslations("common");
   const connect = useConnectGoogle();
   const disconnect = useDisconnectGoogle();
   const select = useSelectGoogleCalendar();
@@ -663,8 +687,10 @@ function CalendarService({ account, ctx }: { account: ConnectedAccount; ctx: Acc
   const toggle = (on: boolean) => {
     if (on) {
       connect.mutate(account.email, { onError: (e) => toast.error(errorMessage(e)) });
-    } else if (cal && window.confirm(tcal("confirmDisconnect", { email: cal.email }))) {
-      disconnect.mutate(cal.id, { onError: (e) => toast.error(errorMessage(e)) });
+    } else if (cal) {
+      void confirmDialog({ message: tcal("confirmDisconnect", { email: cal.email }), confirmLabel: tc("disconnect"), destructive: true }).then(
+        (ok) => ok && disconnect.mutate(cal.id, { onError: (e) => toast.error(errorMessage(e)) }),
+      );
     }
   };
 
@@ -672,11 +698,11 @@ function CalendarService({ account, ctx }: { account: ConnectedAccount; ctx: Acc
     <ServiceRow
       icon={CalendarDays}
       title={t("calendar")}
-      description={cal ? t("calendarOn") : t("calendarOff")}
+      description={calendarOn(cal) ? t("calendarOn") : t("calendarOff")}
       testId="service-calendar"
-      control={<Switch aria-label={t("calendar")} checked={cal != null} disabled={connect.isPending || disconnect.isPending} onChange={toggle} />}
+      control={<Switch aria-label={t("calendar")} checked={calendarOn(cal)} disabled={connect.isPending || disconnect.isPending} onChange={toggle} />}
     >
-      {cal &&
+      {calendarOn(cal) &&
         (cal.calendars.length === 0 ? (
           <p className="text-xs text-muted-foreground">{tcal("fetching")}</p>
         ) : (
@@ -1158,16 +1184,24 @@ export function AccountCard({
   const mail = account.mail;
   const failing = accountProblem(account) != null;
   const sending = sendsThrough(account, ctx.identities);
-  const off = !mail?.enabled && !sending && !account.calendar;
+  // The demo's example accounts are never fetched, yet their mail is in the inbox: labelled, not "Off".
+  const demoAccount = demo && !mail?.enabled;
+  const off = !demoAccount && !mail?.enabled && !sending && !account.calendar;
 
   const summary = (
     <>
       <div className="flex flex-wrap items-center gap-1.5">
         {mail?.enabled && <ServiceChip tone={failing ? "error" : "ok"}>{failing ? t("chipReceiveFailed") : t("chipReceiving")}</ServiceChip>}
         {sending && <ServiceChip tone="ok">{t("chipSending")}</ServiceChip>}
-        {account.calendar && <ServiceChip tone="ok">{t("chipCalendar")}</ServiceChip>}
+        {calendarOn(account.calendar) && <ServiceChip tone="ok">{t("chipCalendar")}</ServiceChip>}
         {off && <ServiceChip tone="muted">{t("chipOff")}</ServiceChip>}
+        {demoAccount && <ServiceChip tone="ok">{td("demoAccount")}</ServiceChip>}
       </div>
+      {demoAccount && (
+        <p className="text-xs text-muted-foreground" data-testid="demo-account-hint">
+          {td("demoAccountHint")}
+        </p>
+      )}
       {failing && <p className="line-clamp-2 text-xs text-destructive" data-testid="summary-error">{mail!.last_error}</p>}
       <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
         {mail?.enabled && (
@@ -1243,6 +1277,7 @@ export function AccountCard({
         <CalendarService account={account} ctx={ctx} />
         <GoogleTasksService account={account} ctx={ctx} />
         <ContactsService account={account} ctx={ctx} />
+        <GoogleDriveImport account={account} ctx={ctx} />
       </div>
     </CardShell>
   );

@@ -159,10 +159,25 @@ pub mod codes {
     pub const CREDENTIALS_REQUIRED: &str = "CREDENTIALS_REQUIRED";
     /// The account is already signed in in this browser.
     pub const DUPLICATE_ACCOUNT: &str = "DUPLICATE_ACCOUNT";
+    /// A local-password feature (password change, local MFA enrollment) is not
+    /// available while signed in with single sign-on.
+    pub const SSO_SESSION: &str = "SSO_SESSION";
     /// An administrator disabled the account (after a correct password).
     pub const ACCOUNT_DISABLED: &str = "ACCOUNT_DISABLED";
     /// The user must choose a new password before anything else.
     pub const PASSWORD_CHANGE_REQUIRED: &str = "PASSWORD_CHANGE_REQUIRED";
+    /// An SSO prerequisite is missing (for example WEBAUTHN_RP_ORIGIN for invitations).
+    pub const SSO_PRECONDITION: &str = "SSO_PRECONDITION";
+    /// Local sign-in is refused because the server allows only single sign-on.
+    pub const SSO_REQUIRED: &str = "SSO_REQUIRED";
+    /// Removing this provider or administrator link would leave SSO-only sign-in
+    /// with no administrator who can sign in.
+    pub const SSO_ADMIN_LOCKOUT: &str = "SSO_ADMIN_LOCKOUT";
+    /// The SSO invitation link is invalid, expired, used, or revoked.
+    pub const INVITATION_INVALID: &str = "INVITATION_INVALID";
+    /// Invitations are only for accounts that have never signed in; an
+    /// existing user links SSO from Settings → Security.
+    pub const INVITATION_EXISTING_ACCOUNT: &str = "INVITATION_EXISTING_ACCOUNT";
 
     // First-run setup (routes/setup.rs)
     /// The first administrator exists (or users do): the page is gone for good.
@@ -223,6 +238,30 @@ pub mod codes {
     /// Restore or purge of a user who is not deleted.
     pub const NOT_PENDING: &str = "NOT_PENDING";
 
+    // Shared mailboxes (`crate::shared_mailbox`)
+    /// This server cannot have shared mailboxes (no user directory or
+    /// doveadm API, the demo, or a mail server without the shared namespace).
+    pub const SHARED_MAILBOX_UNAVAILABLE: &str = "SHARED_MAILBOX_UNAVAILABLE";
+    pub const SHARED_MAILBOX_NOT_FOUND: &str = "SHARED_MAILBOX_NOT_FOUND";
+    /// The name is empty, too long, or has control characters.
+    pub const SHARED_MAILBOX_NAME: &str = "SHARED_MAILBOX_NAME";
+    /// A member must be a user of this server (not a shared mailbox, not the
+    /// login handed on to another server); `detail` has the login.
+    pub const SHARED_MAILBOX_MEMBER: &str = "SHARED_MAILBOX_MEMBER";
+    /// A shared mailbox has at most 20 members.
+    pub const SHARED_MAILBOX_MEMBER_LIMIT: &str = "SHARED_MAILBOX_MEMBER_LIMIT";
+    /// Sending as a shared mailbox the user is no longer a member of.
+    pub const SHARED_MAILBOX_NOT_MEMBER: &str = "SHARED_MAILBOX_NOT_MEMBER";
+    /// The member may read the shared mailbox but not send as it or change it.
+    pub const SHARED_MAILBOX_READ_ONLY: &str = "SHARED_MAILBOX_READ_ONLY";
+    /// The shared mailbox has no connected account that sends as this address.
+    pub const SHARED_MAILBOX_NO_SEND_ACCOUNT: &str = "SHARED_MAILBOX_NO_SEND_ACCOUNT";
+    /// The identity is a shared mailbox's: it goes with the membership.
+    pub const IDENTITY_SHARED_MAILBOX: &str = "IDENTITY_SHARED_MAILBOX";
+    /// Snooze, mute and follow-up reminders are for the member's own mail,
+    /// not a shared mailbox's.
+    pub const SHARED_MAILBOX_PERSONAL: &str = "SHARED_MAILBOX_PERSONAL";
+
     // Connecting to the mail server (see `ConnectError::code`)
     pub const SERVER_UNREACHABLE: &str = "SERVER_UNREACHABLE";
     pub const SERVER_CONNECTION_REFUSED: &str = "SERVER_CONNECTION_REFUSED";
@@ -257,6 +296,8 @@ pub mod codes {
     pub const FOLDER_NAME_EMPTY: &str = "FOLDER_NAME_EMPTY";
     pub const FOLDER_NAME_TOO_LONG: &str = "FOLDER_NAME_TOO_LONG";
     pub const FOLDER_NAME_INVALID: &str = "FOLDER_NAME_INVALID";
+    /// `shared` at the top: the shared mailboxes' namespace.
+    pub const FOLDER_NAME_RESERVED: &str = "FOLDER_NAME_RESERVED";
     /// Inbox, Sent, Drafts, Trash and Junk cannot be renamed or deleted.
     pub const FOLDER_SYSTEM: &str = "FOLDER_SYSTEM";
     pub const FOLDER_EXISTS: &str = "FOLDER_EXISTS";
@@ -274,6 +315,9 @@ pub mod codes {
     pub const SIEVE_NOT_CONFIGURED: &str = "SIEVE_NOT_CONFIGURED";
     /// The rule cannot be saved as given; `detail` has why.
     pub const FILTER_INVALID: &str = "FILTER_INVALID";
+    /// Server-side Sieve mode: the rule at that place in the script is no
+    /// longer the one the client listed (the script changed meanwhile).
+    pub const FILTER_CHANGED: &str = "FILTER_CHANGED";
 
     // Validation of settings and lists
     pub const NAME_REQUIRED: &str = "NAME_REQUIRED";
@@ -301,6 +345,22 @@ pub mod codes {
     pub const TAG_EXISTS: &str = "TAG_EXISTS";
     /// A tag job (merge, archive as tags, restore) is running already.
     pub const TAG_JOB_BUSY: &str = "TAG_JOB_BUSY";
+    /// "Select all N matching": another job over many messages (a bulk
+    /// action or a tag job) is running already.
+    pub const BULK_JOB_BUSY: &str = "BULK_JOB_BUSY";
+    /// "Select all N matching": deleting for good was not confirmed, or the
+    /// messages are not in the trash (they go to the trash first).
+    pub const DELETE_NOT_CONFIRMED: &str = "DELETE_NOT_CONFIRMED";
+    /// "Select all N matching": the set is not the one the user confirmed
+    /// any more (mail came or went); `detail` has the new count.
+    pub const BULK_SET_CHANGED: &str = "BULK_SET_CHANGED";
+    /// Empty Trash and Junk: the settings were changed since the page loaded them.
+    pub const AUTO_EMPTY_CHANGED: &str = "AUTO_EMPTY_CHANGED";
+    /// Empty Trash and Junk: a folder turned on or shortened without its preview.
+    pub const AUTO_EMPTY_NOT_PREVIEWED: &str = "AUTO_EMPTY_NOT_PREVIEWED";
+    /// "Select all N matching" or its Undo: the server renumbered a folder's
+    /// messages (UIDVALIDITY changed); `detail` has the folder.
+    pub const BULK_FOLDER_RENUMBERED: &str = "BULK_FOLDER_RENUMBERED";
     /// A standard folder (Inbox, Sent, ...) cannot be archived as tags or
     /// restored into; `detail` has the folder.
     pub const FOLDER_NOT_ARCHIVABLE: &str = "FOLDER_NOT_ARCHIVABLE";
@@ -308,12 +368,32 @@ pub mod codes {
     pub const ARCHIVE_FOLDER_MISSING: &str = "ARCHIVE_FOLDER_MISSING";
     /// AI agents (MCP) are turned off on this server (`MCP_ENABLED=false`).
     pub const MCP_DISABLED: &str = "MCP_DISABLED";
+    /// OAuth for AI agents is off (`MCP_OAUTH_ENABLED=false`, `MCP_ENABLED=false`).
+    pub const OAUTH_DISABLED: &str = "OAUTH_DISABLED";
+    /// An app's OAuth authorization request is not valid (unknown app, a
+    /// redirect URI it did not register, no PKCE); the message says why.
+    pub const OAUTH_REQUEST_INVALID: &str = "OAUTH_REQUEST_INVALID";
     /// Webhooks are off on this server (WEBHOOKS_ENABLED=false, DEMO_MODE).
     pub const WEBHOOKS_DISABLED: &str = "WEBHOOKS_DISABLED";
     /// The user has the most webhooks allowed.
     pub const WEBHOOK_LIMIT: &str = "WEBHOOK_LIMIT";
     /// The webhook address is not allowed; `detail`: bad_url | refused | http_not_allowed.
     pub const WEBHOOK_URL_REFUSED: &str = "WEBHOOK_URL_REFUSED";
+    /// No Immich server is connected (Settings → Accounts).
+    pub const IMMICH_NOT_CONNECTED: &str = "IMMICH_NOT_CONNECTED";
+    /// The Immich address is not allowed; `detail`: bad_url | refused | http_not_allowed.
+    pub const IMMICH_URL_REFUSED: &str = "IMMICH_URL_REFUSED";
+    /// Immich does not know the API key.
+    pub const IMMICH_BAD_KEY: &str = "IMMICH_BAD_KEY";
+    /// The API key lacks a permission; `detail`: Immich's name for it (`asset.download`).
+    pub const IMMICH_PERMISSION: &str = "IMMICH_PERMISSION";
+    /// The Immich server could not be reached or failed; `detail`: connect,
+    /// timeout, tls, redirect, status <n>.
+    pub const IMMICH_UNREACHABLE: &str = "IMMICH_UNREACHABLE";
+    /// The address answers, but not as an Immich server.
+    pub const IMMICH_NOT_IMMICH: &str = "IMMICH_NOT_IMMICH";
+    /// No such photo or album in Immich (or not one the key may see).
+    pub const IMMICH_NOT_FOUND: &str = "IMMICH_NOT_FOUND";
     /// An AI agent's own check refused the request (`crate::mcp`: a scope the
     /// token lacks, its send limit). Its message is Rave's, not mail content.
     pub const MCP_REFUSED: &str = "MCP_REFUSED";
@@ -325,9 +405,45 @@ pub mod codes {
     pub const CALENDAR_NOT_ORGANIZER: &str = "CALENDAR_NOT_ORGANIZER";
     /// A CalDAV event changed on its server meanwhile; Rave has reloaded it.
     pub const CALENDAR_CONFLICT: &str = "CALENDAR_CONFLICT";
+    /// No such calendar among the user's own (or one that was deleted meanwhile).
+    pub const CALENDAR_NOT_FOUND: &str = "CALENDAR_NOT_FOUND";
+    /// The default calendar (where new events go) cannot be deleted.
+    pub const CALENDAR_IS_DEFAULT: &str = "CALENDAR_IS_DEFAULT";
+    /// The user has as many calendars as allowed.
+    pub const CALENDAR_LIMIT: &str = "CALENDAR_LIMIT";
+    /// A calendar needs a name (at most 100 characters).
+    pub const CALENDAR_NAME_INVALID: &str = "CALENDAR_NAME_INVALID";
+    /// Not a login a calendar can be shared with on this server (unknown,
+    /// disabled or being deleted: one answer for all).
+    pub const CALENDAR_SHARE_USER_NOT_FOUND: &str = "CALENDAR_SHARE_USER_NOT_FOUND";
+    /// Too many logins that could not be shared with; wait a few minutes.
+    pub const CALENDAR_SHARE_LOOKUP_LIMIT: &str = "CALENDAR_SHARE_LOOKUP_LIMIT";
+    /// A calendar cannot be shared with its owner.
+    pub const CALENDAR_SHARE_SELF: &str = "CALENDAR_SHARE_SELF";
+    /// The calendar has as many members as allowed, or the member as many
+    /// calendars shared with them.
+    pub const CALENDAR_SHARE_LIMIT: &str = "CALENDAR_SHARE_LIMIT";
+    /// Accounts on another mail server cannot share calendars out.
+    pub const CALENDAR_SHARING_CUSTOM_SERVER: &str = "CALENDAR_SHARING_CUSTOM_SERVER";
     /// A CalDAV server refused or failed a change; `detail` is the fetch code
     /// (`auth`, `denied`, `connect`...).
     pub const CALENDAR_SERVER_FAILED: &str = "CALENDAR_SERVER_FAILED";
+    /// Invitations were not sent: the user has sent as many as allowed this
+    /// hour or day (`ITIP_MAX_PER_HOUR` / `ITIP_MAX_PER_DAY`). The event is saved.
+    pub const CALENDAR_INVITES_LIMIT: &str = "CALENDAR_INVITES_LIMIT";
+    /// Invitations were not sent: no identity of the user sends as the
+    /// meeting's organizer address. The event is saved.
+    pub const CALENDAR_INVITES_NO_SENDER: &str = "CALENDAR_INVITES_NO_SENDER";
+    /// Invitations are not sent in the demo. The event is saved.
+    pub const CALENDAR_INVITES_DEMO: &str = "CALENDAR_INVITES_DEMO";
+    /// Invitations from a phone waited for a sign-in (no mail login was
+    /// kept to send them with) and were dropped after 14 days.
+    pub const CALENDAR_INVITES_EXPIRED: &str = "CALENDAR_INVITES_EXPIRED";
+    /// More guests than one event may have (100).
+    pub const CALENDAR_TOO_MANY_GUESTS: &str = "CALENDAR_TOO_MANY_GUESTS";
+    /// The identity chosen to organize a calendar's meetings is not one of
+    /// the user's own addresses.
+    pub const CALENDAR_ORGANIZER_INVALID: &str = "CALENDAR_ORGANIZER_INVALID";
     /// A CardDAV contact changed on its server meanwhile; Rave has reloaded it.
     pub const CONTACT_CONFLICT: &str = "CONTACT_CONFLICT";
     /// A contact with nothing to know it by: it needs a name, an address, a
@@ -336,6 +452,49 @@ pub mod codes {
     /// Another contact has the address (one of an address book, or for an
     /// AI agent any): the save would remove it, so it is refused.
     pub const CONTACT_ADDRESS_TAKEN: &str = "CONTACT_ADDRESS_TAKEN";
+    /// Contacts to merge changed since they were shown (the preview's
+    /// token): reviewed again.
+    pub const CONTACT_MERGE_STALE: &str = "CONTACT_MERGE_STALE";
+    /// A contact of an address book: not merged in Rave (yet).
+    pub const CONTACT_MERGE_NOT_OWN: &str = "CONTACT_MERGE_NOT_OWN";
+    /// Contacts of one address book that Rave cannot write to (read-only,
+    /// or its service not set up here): merged where they are kept.
+    pub const CONTACT_MERGE_READ_ONLY: &str = "CONTACT_MERGE_READ_ONLY";
+    /// Merging contacts of one address book: the book refused the change of
+    /// the contact that stays (`detail`: `conflict`, `read_only`,
+    /// `not_kept`, `server:<code>`...). Nothing was deleted or changed.
+    pub const CONTACT_MERGE_WRITE: &str = "CONTACT_MERGE_WRITE";
+    /// *Merge all likely*: the contacts disagree on a field; left for review.
+    pub const CONTACT_MERGE_CONFLICT: &str = "CONTACT_MERGE_CONFLICT";
+    /// A merge undone already, or older than the undo window.
+    pub const CONTACT_MERGE_GONE: &str = "CONTACT_MERGE_GONE";
+    /// The contact that stayed was changed after the merge: keep the
+    /// changes or restore it as before (`mode`).
+    pub const CONTACT_MERGE_CHANGED: &str = "CONTACT_MERGE_CHANGED";
+    /// The contact that stayed was merged again (`detail`: into which) or
+    /// deleted: that is undone first.
+    pub const CONTACT_MERGE_LATER: &str = "CONTACT_MERGE_LATER";
+    /// A later merge or link of the same contacts (`detail`: its log row)
+    /// is still in place: that is undone first.
+    pub const CONTACT_UNDO_LATER: &str = "CONTACT_UNDO_LATER";
+    /// Contacts to link as one person are not of two or more address books
+    /// (contacts of one place are merged instead).
+    pub const CONTACT_LINK_NOT_LINKABLE: &str = "CONTACT_LINK_NOT_LINKABLE";
+    /// Linking with writes to the address books (fill in both, move into
+    /// one book), its finish or its undo is already running for the user.
+    pub const CONTACT_WRITE_BUSY: &str = "CONTACT_WRITE_BUSY";
+    /// An undo of a link's writes could not change every address book back
+    /// (`detail`: the contacts, by name); nothing was unlinked. Try again.
+    pub const CONTACT_WRITE_PARTIAL: &str = "CONTACT_WRITE_PARTIAL";
+    /// A suggested chat link: the person was linked to a contact since.
+    pub const CHAT_LINK_LINKED: &str = "CHAT_LINK_LINKED";
+    /// Undoing a suggested chat link: the user linked the person to another
+    /// contact since.
+    pub const CHAT_LINK_CHANGED: &str = "CHAT_LINK_CHANGED";
+    /// Removing chat messages from Rave: more than one request takes
+    /// (`detail`: the most).
+    #[cfg_attr(not(feature = "matrix"), allow(dead_code))]
+    pub const CHAT_REMOVE_TOO_MANY: &str = "CHAT_REMOVE_TOO_MANY";
 }
 
 /// Whether a mail server's reply says the mailbox is over its quota (IMAP
@@ -469,6 +628,12 @@ impl AppError {
     }
 }
 
+/// What the client sees for an internal error: no internal text, a
+/// reference that is also in the log entry.
+fn internal_message(reference: &str) -> String {
+    format!("Something went wrong on the server (reference {reference}). The administrator can find the details in Rave's log.")
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status_code();
@@ -482,6 +647,19 @@ impl IntoResponse for AppError {
             tracing::warn!(message = %msg, code = self.error_code(), "returning 503 Service Unavailable");
         }
 
+        // 500s are logged here too, for the same reason. A plain
+        // `InternalError` carries internal text (SQLite, I/O, library errors)
+        // that is for the log, not the browser: the client gets a generic
+        // message with a reference to find the entry.
+        let mut message = self.message().to_string();
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            let reference = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+            tracing::error!(reference = %reference, message = %message, code = self.error_code(), "returning 500 Internal Server Error");
+            if matches!(self, AppError::InternalError(_)) {
+                message = internal_message(&reference);
+            }
+        }
+
         let detail = match &self {
             AppError::Coded { detail, .. } => detail.clone(),
             _ => None,
@@ -489,7 +667,7 @@ impl IntoResponse for AppError {
         let envelope = ErrorEnvelope {
             error: ErrorBody {
                 code: self.error_code().to_string(),
-                message: self.message().to_string(),
+                message,
                 status: status.as_u16(),
                 detail,
             },
@@ -530,11 +708,14 @@ mod tests {
 
     #[tokio::test]
     async fn internal_error_returns_500() {
-        let (status, json) = error_to_json(AppError::InternalError("something broke".into())).await;
+        let (status, json) = error_to_json(AppError::InternalError("Database error: no such table: secret_things".into())).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(json["error"]["code"], "INTERNAL_ERROR");
-        assert_eq!(json["error"]["message"], "something broke");
         assert_eq!(json["error"]["status"], 500);
+        // The internal text stays in the log; the client gets a reference.
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("secret_things") && !message.contains("Database"), "{message}");
+        assert!(message.starts_with("Something went wrong on the server (reference "), "{message}");
     }
 
     #[tokio::test]

@@ -56,3 +56,9 @@ pub async fn redirect(
         }
     }
 }
+
+/// The link proxy (`routes::registry`): signed like the image proxy,
+/// cookie-less; 404 unless LINK_PROXY_ENABLED.
+pub(crate) fn routes() -> crate::routes::Routes {
+    crate::routes::Routes::new().route("/link/{user}", axum::routing::get(redirect)).demo_hidden()
+}

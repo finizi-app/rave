@@ -1,6 +1,6 @@
 //! What the chat search index still has to do (V110): history per room read
 //! backwards (resumable), messages waiting for their room key, files waiting
-//! for Tika. See `crate::matrix::index`.
+//! to be read. See `crate::matrix::index`.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -57,7 +57,7 @@ pub fn page_read(conn: &Connection, account: &str, room: &str, token: Option<&st
     conn.execute(
         "UPDATE chat_index_rooms SET token = ?3, done = ?4, events = events + ?5, updated_at = ?6,
                 synced_ts = CASE WHEN ?7 THEN last_ts ELSE synced_ts END
-         WHERE account = ?1 AND room_id = ?2",
+         WHERE account = ?1 AND room_id = ?2 AND done = 0",
         params![account, room, token, i64::from(token.is_none()), events, now, from_newest],
     )
     .map(|_| ())
@@ -102,6 +102,9 @@ pub struct Progress {
     pub rooms_done: i64,
     pub pending_decrypt: i64,
     pub pending_files: i64,
+    /// Removed conversations whose history scan is not finished yet: their
+    /// new messages show when it is (`matrix::history`).
+    pub history_scans: i64,
 }
 
 pub fn progress(conn: &Connection, accounts: &[&str]) -> Result<Progress, String> {
@@ -126,6 +129,13 @@ pub fn progress(conn: &Connection, accounts: &[&str]) -> Result<Progress, String
                 |r| r.get::<_, i64>(0),
             )
             .map_err(err("Failed to count chat files"))?;
+        p.history_scans += conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_history WHERE account = ?1 AND cutoff > 0 AND page_from IS NOT NULL",
+                params![a],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(err("Failed to count chat history scans"))?;
     }
     Ok(p)
 }
@@ -198,7 +208,7 @@ pub fn utd_failed(conn: &Connection, account: &str, event_id: &str, now: i64) ->
     .map_err(err("Failed to record an undecrypted chat message"))
 }
 
-/// A file whose text Tika should read (once).
+/// A file whose text is to be read (once).
 pub fn add_file(conn: &Connection, account: &str, room: &str, event_id: &str, ts: i64) -> Result<bool, String> {
     conn.execute(
         "INSERT OR IGNORE INTO chat_index_files (account, event_id, room_id, ts) VALUES (?1, ?2, ?3, ?4)",
@@ -286,6 +296,18 @@ pub fn clear_room(conn: &Connection, account: &str, room: &str) -> Result<(), St
         conn.execute(&format!("DELETE FROM {table} WHERE account = ?1 AND room_id = ?2"), params![account, room])
             .map_err(err("Failed to clear chat index room"))?;
     }
+    Ok(())
+}
+
+/// Drop the payload and pending work while retaining a completed backfill.
+pub fn clear_history(conn: &Connection, account: &str, room: &str) -> Result<(), String> {
+    for table in ["chat_index_utd", "chat_index_files", "chat_kept"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE account=?1 AND room_id=?2"), params![account, room])
+            .map_err(err("Failed to clear chat index history"))?;
+    }
+    conn.execute("INSERT INTO chat_index_rooms(account,room_id,done) VALUES (?1,?2,1)
+        ON CONFLICT(account,room_id) DO UPDATE SET done=1,token=NULL,synced_ts=last_ts,events=0",
+        params![account,room]).map_err(err("Failed to stop chat history backfill"))?;
     Ok(())
 }
 

@@ -28,8 +28,14 @@
 //!   its ledger result `import` is not a delivered one, and the copy-here
 //!   branch leaves its Message-IDs out; removing an imported archive at the
 //!   source would be a separate, confirmed action).
-//! - How: UID MOVE to the folder marked `\Trash`; only when the account has
-//!   no trash folder are the messages deleted and expunged.
+//! - How: moved to the folder marked `\Trash`, else to the one the user
+//!   picked as the trash (`trash_for`; UID MOVE, or COPY + UID EXPUNGE with
+//!   UIDPLUS; see `RemoteSession::move_to`). Nothing at the source is ever
+//!   expunged outright: an account without a trash folder (none marked, none
+//!   picked, or the picked one gone), or a server with neither MOVE nor
+//!   UIDPLUS, gets nothing cleaned up, and the preview says why (`blocked`). (Before, such an account had its old
+//!   mail deleted and expunged; without UIDPLUS a plain EXPUNGE also removed
+//!   any other message marked `\Deleted` in the folder.)
 //! - At most `MAX_PER_RUN` messages per run; the rest go next time. A folder
 //!   whose UIDVALIDITY changed between the plan and the move is left alone.
 //!
@@ -45,7 +51,7 @@ use chrono::Duration as ChronoDuration;
 use serde::Serialize;
 
 use super::matching::{local_copies, own_addresses, same_message};
-use super::remote::{message_key, RemoteFolder, RemoteSession};
+use super::remote::{can_move, message_key, RemoteFolder, RemoteSession};
 use super::{codes, now, FetchError, FetchService};
 use crate::db;
 use crate::db::fetch_accounts::FetchAccount;
@@ -75,8 +81,12 @@ pub struct KeptMessage {
 /// What cleanup would do (or did).
 #[derive(Debug, Default, Clone, Serialize, PartialEq)]
 pub struct Plan {
-    /// Where the messages go; `None`: deleted (no trash folder).
+    /// Where the messages go (the source's `\Trash` folder).
     pub trash: Option<String>,
+    /// Why nothing goes: "no_trash" (no `\Trash` folder at the source and
+    /// none picked), "trash_missing" (the picked one is gone) or "no_move"
+    /// (neither MOVE nor UIDPLUS); nothing was looked at then.
+    pub blocked: Option<&'static str>,
     /// The folders looked at.
     pub folders: Vec<String>,
     /// To move because Rave fetched them and they are still here.
@@ -102,6 +112,16 @@ pub struct Plan {
     /// (folder, its UIDVALIDITY when planned, UIDs to move).
     #[serde(skip)]
     pub selected: Vec<(String, u32, Vec<u32>)>,
+    /// Sizes of the messages to move, by (folder, UID).
+    #[serde(skip)]
+    pub sizes: std::collections::HashMap<(String, u32), u64>,
+    /// The messages to move as the Activity log lists them, by (folder, UID).
+    #[serde(skip)]
+    pub listed: std::collections::HashMap<(String, u32), crate::db::activity_log::MessageRow>,
+    /// Deletions here that go at the source on the next run (`mirror`), when
+    /// the account has that on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<super::mirror::MirrorPlan>,
 }
 
 /// The folders cleanup looks at, and the trash: (sources, trash).
@@ -123,6 +143,83 @@ pub fn cleanup_folders(folders: &[RemoteFolder]) -> (Vec<String>, Option<String>
     (sources, trash)
 }
 
+/// Special uses a folder picked as the trash must not have: mail lives there.
+const NOT_TRASH: &[&str] = &["\\Noselect", "\\NonExistent", "\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Sent", "\\Important"];
+
+/// Leaf names (lower case) trash folders go by on servers without
+/// special-use, offered first when the user picks one.
+const LIKELY_TRASH: &[&str] = &[
+    "trash", "deleted", "deleted items", "deleted messages", "bin", "trash can", "recycle bin",
+    // de, fr, es, it, nl, sv, fi, da/nb, pt
+    "papierkorb", "gelöscht", "gelöschte elemente", "gelöschte objekte", "corbeille", "éléments supprimés",
+    "papelera", "elementos eliminados", "cestino", "posta eliminata", "elementi eliminati", "prullenbak",
+    "verwijderde items", "papperskorgen", "papperskorg", "borttaget", "borttagna objekt", "roskakori",
+    "poistetut", "poistetut kohteet", "papirkurv", "slettet", "slettede elementer", "lixeira", "lixo",
+    "itens excluídos", "itens eliminados",
+];
+
+/// The trash at the source: the folder it marks `\Trash`, else the one the
+/// user picked (`picked`), when it is still listed and may be one. `Err`
+/// says why there is none (`mirror::blocked`): "no_trash" (none marked,
+/// none picked) or "trash_missing" (the picked one is gone).
+pub fn trash_for(folders: &[RemoteFolder], picked: Option<&str>) -> Result<String, &'static str> {
+    use db::fetch_accounts::mirror::blocked;
+    if let (_, Some(marked)) = cleanup_folders(folders) {
+        return Ok(marked);
+    }
+    let Some(picked) = picked else { return Err(blocked::NO_TRASH) };
+    folders
+        .iter()
+        .find(|f| f.name == picked && may_be_trash(f))
+        .map(|f| f.name.clone())
+        .ok_or(blocked::TRASH_MISSING)
+}
+
+/// Whether a folder may be picked as the trash: selectable, not INBOX, not
+/// a folder with another special use.
+fn may_be_trash(f: &RemoteFolder) -> bool {
+    !f.name.eq_ignore_ascii_case("INBOX") && !NOT_TRASH.iter().any(|a| f.has(a))
+}
+
+/// Whether a folder's name says it holds deleted mail (`LIKELY_TRASH`; the
+/// leaf after `/` or `.`, in modified UTF-7 as listed, so decoded first).
+fn likely_trash(name: &str) -> bool {
+    let decoded = crate::imap_utf7::decode(name);
+    let leaf = decoded.rsplit(['/', '.']).next().unwrap_or(&decoded).trim().to_lowercase();
+    LIKELY_TRASH.contains(&leaf.as_str())
+}
+
+/// What Settings offers when the user picks the trash folder.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TrashChoices {
+    /// The folder the server marks `\Trash`: it is used, nothing to pick.
+    pub marked: Option<String>,
+    /// The folder picked (`None`: none).
+    pub picked: Option<String>,
+    /// Whether the picked one is still at the source.
+    pub picked_present: bool,
+    /// The folders that may be picked (IMAP names), likely trash folders first.
+    pub folders: Vec<TrashChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TrashChoice {
+    pub name: String,
+    /// Its name says it holds deleted mail.
+    pub likely: bool,
+}
+
+/// The folders that may be picked as the trash: likely ones first (each
+/// group by name), INBOX and folders of another special use left out.
+pub fn trash_choices(folders: &[RemoteFolder], picked: Option<&str>) -> TrashChoices {
+    let (_, marked) = cleanup_folders(folders);
+    let mut list: Vec<TrashChoice> =
+        folders.iter().filter(|f| may_be_trash(f)).map(|f| TrashChoice { name: f.name.clone(), likely: likely_trash(&f.name) }).collect();
+    list.sort_by(|a, b| b.likely.cmp(&a.likely).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    let picked_present = picked.is_some_and(|p| list.iter().any(|f| f.name == p));
+    TrashChoices { marked, picked: picked.map(str::to_string), picked_present, folders: list }
+}
+
 /// Work out what cleanup would move. The folders end up unselected.
 pub async fn plan(
     svc: &FetchService,
@@ -132,7 +229,14 @@ pub async fn plan(
     session: &mut dyn RemoteSession,
 ) -> Result<Plan, FetchError> {
     let folders = session.list_folders().await?;
-    let (sources, trash) = cleanup_folders(&folders);
+    let (sources, _) = cleanup_folders(&folders);
+    let trash = match trash_for(&folders, account.trash_folder.as_deref()) {
+        Ok(t) => Some(t),
+        Err(why) => return Ok(Plan { folders: sources, blocked: Some(why), ..Plan::default() }),
+    };
+    if !can_move(session).await? {
+        return Ok(Plan { folders: sources, blocked: Some(db::fetch_accounts::mirror::blocked::NO_MOVE), ..Plan::default() });
+    }
     let before = chrono::Utc::now().date_naive() - ChronoDuration::days(days as i64);
     let creds = svc.local_login(user_hash);
     let mut own = own_addresses(svc, user_hash, account).await;
@@ -249,6 +353,17 @@ pub async fn plan(
                         }
                     }
                     None => {
+                        p.sizes.insert((folder.clone(), m.uid), u64::from(m.size));
+                        let row = crate::activity_log::message(
+                            crate::activity_log::status::MOVED,
+                            Some(folder.as_str()),
+                            p.trash.as_deref(),
+                            &m.subject,
+                            &m.from,
+                            &m.date,
+                            m.message_id.as_deref(),
+                        );
+                        p.listed.insert((folder.clone(), m.uid), row);
                         chosen.push(m.uid);
                         total += 1;
                         if total >= MAX_PER_RUN {
@@ -265,31 +380,88 @@ pub async fn plan(
     Ok(p)
 }
 
-/// Plan and carry out a cleanup, recording the result.
+/// The counts of a cleanup, as the Activity log keeps them.
+fn log_counts(p: &Plan) -> serde_json::Value {
+    serde_json::json!({
+        "moved": p.moved, "by_ledger": p.by_ledger, "by_deleted": p.by_deleted, "by_local": p.by_local,
+        "kept": p.kept, "not_delivered": p.not_delivered, "missing_here": p.missing_here, "imported": p.imported,
+        "capped": p.capped,
+    })
+}
+
+/// Plan and carry out a cleanup, recording the result (and in the Activity
+/// log, as started by `trigger`).
 pub async fn run(
     svc: &FetchService,
     user_hash: &str,
     account: &FetchAccount,
     days: u32,
     session: &mut dyn RemoteSession,
+    trigger: &str,
 ) -> Result<Plan, FetchError> {
-    let mut p = plan(svc, user_hash, account, days, session).await?;
-    for (folder, uid_validity, uids) in &p.selected {
-        if uids.is_empty() {
-            continue;
+    use crate::activity_log::{self as alog, kind, outcome, status};
+    let mut p = match plan(svc, user_hash, account, days, session).await {
+        Ok(p) => p,
+        Err(e) => {
+            let mut entry = alog::failed(alog::account_entry(account, kind::CLEANUP, trigger, ""), &e);
+            entry.details = serde_json::json!({ "policy": { "days": days } });
+            alog::record(&svc.db, user_hash, entry).await;
+            return Err(e);
         }
-        // The UIDs are only valid while UIDVALIDITY is unchanged.
-        if session.select(folder).await?.uid_validity != *uid_validity {
-            tracing::warn!(account = account.id, folder = %folder, "Other accounts: folder renumbered during cleanup, left for the next run");
-            continue;
-        }
-        for chunk in uids.chunks(500) {
-            match &p.trash {
-                Some(trash) => session.move_to(chunk, trash).await?,
-                None => session.delete(chunk).await?,
+    };
+    let trash = p.trash.clone().unwrap_or_default();
+    let policy = serde_json::json!({ "days": days, "trash": p.trash, "folders": p.folders });
+    let entry = {
+        let mut entry = alog::account_entry(account, kind::CLEANUP, trigger, if p.blocked.is_some() { outcome::BLOCKED } else { outcome::RUNNING });
+        entry.error_code = p.blocked.map(alog::blocked_code);
+        entry.details = serde_json::json!({ "counts": log_counts(&p), "policy": policy });
+        alog::record(&svc.db, user_hash, entry).await
+    };
+    // Cut off (the task or request dropped mid-run): shown as interrupted.
+    let mut watch = alog::Watch::new(&svc.db, user_hash, entry.filter(|_| p.blocked.is_none()));
+    let mut moved_any = false;
+    let result: Result<(), FetchError> = async {
+        for (folder, uid_validity, uids) in &p.selected {
+            if uids.is_empty() {
+                continue;
             }
-            p.moved += chunk.len() as u32;
+            // The UIDs are only valid while UIDVALIDITY is unchanged.
+            if session.select(folder).await?.uid_validity != *uid_validity {
+                tracing::warn!(account = account.id, folder = %folder, "Other accounts: folder renumbered during cleanup, left for the next run");
+                continue;
+            }
+            for chunk in uids.chunks(500) {
+                let rows = |st: &str| -> Vec<crate::db::activity_log::MessageRow> {
+                    chunk
+                        .iter()
+                        .filter_map(|u| p.listed.get(&(folder.clone(), *u)))
+                        .map(|m| crate::db::activity_log::MessageRow { status: st.to_string(), ..m.clone() })
+                        .collect()
+                };
+                if let Err(e) = session.move_to(chunk, &trash).await {
+                    alog::add_messages(&svc.db, user_hash, entry, rows(alog::move_failed(&e))).await;
+                    return Err(e);
+                }
+                alog::add_messages(&svc.db, user_hash, entry, rows(status::MOVED)).await;
+                moved_any = true;
+                p.moved += chunk.len() as u32;
+                let bytes = chunk.iter().filter_map(|u| p.sizes.get(&(folder.clone(), *u))).sum();
+                svc.db.stats().messages(user_hash, crate::internal_stats::Key::SourceRemoved, crate::internal_stats::Key::SourceRemovedBytes, chunk.len() as u64, bytes);
+            }
         }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        let details = serde_json::json!({ "counts": log_counts(&p), "policy": policy });
+        alog::finish(&svc.db, user_hash, entry, alog::finish_from(Err(&e), moved_any, details)).await;
+        watch.done();
+        return Err(e);
+    }
+    if p.blocked.is_none() {
+        let details = serde_json::json!({ "counts": log_counts(&p), "policy": policy });
+        alog::finish(&svc.db, user_hash, entry, alog::finish_from(Ok(()), moved_any, details)).await;
+        watch.done();
     }
     tracing::info!(
         account = account.id,
@@ -299,7 +471,7 @@ pub async fn run(
         kept = p.kept,
         missing_here = p.missing_here,
         capped = p.capped,
-        to_trash = p.trash.is_some(),
+        blocked = ?p.blocked,
         "Other accounts: cleaned up at the source"
     );
     let (id, at, moved) = (account.id, now(), p.moved);
@@ -308,25 +480,147 @@ pub async fn run(
 }
 
 impl FetchService {
-    /// Preview (`execute` false) or run a cleanup of one account now.
-    #[allow(unreachable_code, unused_variables)]
-    pub async fn cleanup_now(&self, user_hash: &str, id: i64, days: u32, execute: bool) -> Result<Plan, FetchError> {
-        // Read-only contract: cleanup at the source is never executed.
+    /// Preview (`execute` false) or run a cleanup of one account now; with
+    /// `days` `None` only the mirrored deletions (`mirror`), which a preview
+    /// shows (and a run carries out) whenever the account has them on.
+    ///
+    /// Nothing in the binary calls it: the cleanup route refuses (read-only),
+    /// and `cleanup_now_as` refuses too. Kept for the tests that exercise the
+    /// legacy path with read-only off.
+    #[allow(dead_code)]
+    pub async fn cleanup_now(&self, user_hash: &str, id: i64, days: Option<u32>, execute: bool) -> Result<Plan, FetchError> {
+        self.cleanup_now_as(user_hash, id, days, execute, crate::activity_log::trigger::MANUAL).await
+    }
+
+    /// `cleanup_now`, started by `trigger` (the Activity log; a preview is
+    /// never logged).
+    pub async fn cleanup_now_as(&self, user_hash: &str, id: i64, days: Option<u32>, execute: bool, trigger: &'static str) -> Result<Plan, FetchError> {
+        // Read-only contract: nothing is ever moved or deleted at the source,
+        // neither by the cleanup nor by the mirrored deletions.
         if super::is_read_only() {
             return Ok(Plan::default());
         }
+        let lock = self.account_lock(user_hash, id);
+        let _one = lock.lock().await;
+        let account = self.load_fetchable(user_hash, id).await?;
+        let connected = match self.login_for(user_hash, &account).await {
+            Ok(login) => self.connector.connect(&login).await,
+            Err(e) => Err(e),
+        };
+        let mut session = match connected {
+            Ok(s) => s,
+            Err(e) => {
+                // Not even connected: the run that was asked for failed.
+                if execute {
+                    use crate::activity_log::{self as alog, kind};
+                    let k = if days.is_some() { kind::CLEANUP } else { kind::MIRROR };
+                    let mut entry = alog::failed(alog::account_entry(&account, k, trigger, ""), &e);
+                    entry.details = serde_json::json!({ "policy": { "days": days } });
+                    alog::record(&self.db, user_hash, entry).await;
+                }
+                return Err(e);
+            }
+        };
+        let mirror_on = account.mirror_deletes != db::fetch_accounts::mirror::OFF;
+        let result = async {
+            if !execute {
+                let p = match days {
+                    Some(days) => plan(self, user_hash, &account, days, session.as_mut()).await?,
+                    None => Plan::default(),
+                };
+                let mirrored = if mirror_on { Some(super::mirror::plan(self, user_hash, &account, session.as_mut()).await?) } else { None };
+                return Ok(Plan { mirror: mirrored, ..p });
+            }
+            let p = match days {
+                Some(days) => run(self, user_hash, &account, days, session.as_mut(), trigger).await?,
+                None => Plan::default(),
+            };
+            // A failed mirror does not undo the cleanup just done; the next
+            // fetch run tries it again.
+            let mirrored = if !mirror_on {
+                None
+            } else {
+                let mut log = super::mirror::LogCtx::new(if trigger == crate::activity_log::trigger::MANUAL { trigger } else { crate::activity_log::trigger::AUTO });
+                match super::mirror::run(self, user_hash, &account, session.as_mut(), &mut log).await {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        super::mirror::log_failure(self, user_hash, &account, &mut log, &e, None).await;
+                        if days.is_none() {
+                            return Err(e);
+                        }
+                        tracing::warn!(account = id, error = %e, "Other accounts: mirroring deletions after cleanup failed");
+                        None
+                    }
+                }
+            };
+            Ok(Plan { mirror: mirrored, ..p })
+        }
+        .await;
+        session.logout().await;
+        result
+    }
 
+    /// The folders at the source that may be picked as the account's trash
+    /// (a LIST at the source), and what is marked or picked now.
+    pub async fn trash_choices(&self, user_hash: &str, id: i64) -> Result<TrashChoices, FetchError> {
         let lock = self.account_lock(user_hash, id);
         let _one = lock.lock().await;
         let account = self.load_fetchable(user_hash, id).await?;
         let login = self.login_for(user_hash, &account).await?;
         let mut session = self.connector.connect(&login).await?;
-        let result = if execute {
-            run(self, user_hash, &account, days, session.as_mut()).await
-        } else {
-            plan(self, user_hash, &account, days, session.as_mut()).await
-        };
+        let folders = session.list_folders().await;
         session.logout().await;
-        result
+        Ok(trash_choices(&folders?, account.trash_folder.as_deref()))
+    }
+
+    /// Pick the folder at the source mail is moved to as its trash, for a
+    /// server that marks none `\Trash`; `None` forgets the pick (no
+    /// connection then). The folder must be listed there now and may be one
+    /// (`trash_choices`). A note on the account that there was no trash goes:
+    /// the next run checks the folder again.
+    pub async fn pick_trash(&self, user_hash: &str, id: i64, folder: Option<String>) -> Result<Option<String>, FetchError> {
+        use db::fetch_accounts::mirror::blocked;
+        let lock = self.account_lock(user_hash, id);
+        let _one = lock.lock().await;
+        let account = self.load_fetchable(user_hash, id).await?;
+        let db_err = |e: String| FetchError::new(codes::PROTOCOL, &e);
+        let Some(folder) = folder else {
+            // Without a pick, a server that marks none has no trash again.
+            let missing = account.mirror_blocked.as_deref() == Some(blocked::TRASH_MISSING);
+            db::pool::with_user_db(&self.db, user_hash, move |c| {
+                db::fetch_accounts::set_trash_folder(c, id, None)?;
+                if missing {
+                    db::fetch_accounts::set_mirror_blocked(c, id, Some(blocked::NO_TRASH))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(db_err)?;
+            return Ok(None);
+        };
+        let login = self.login_for(user_hash, &account).await?;
+        let mut session = self.connector.connect(&login).await?;
+        let folders = session.list_folders().await;
+        session.logout().await;
+        let choices = trash_choices(&folders?, None);
+        if let Some(marked) = choices.marked {
+            return Err(FetchError::new(codes::TRASH_NOT_PICKABLE, "The account's server marks its own trash folder; that one is used").with_detail(marked));
+        }
+        if !choices.folders.iter().any(|f| f.name == folder) {
+            return Err(FetchError::new(codes::TRASH_NOT_PICKABLE, "That folder cannot be the account's trash").with_detail(folder));
+        }
+        let unblock = matches!(account.mirror_blocked.as_deref(), Some(blocked::NO_TRASH | blocked::TRASH_MISSING));
+        let picked = folder.clone();
+        db::pool::with_user_db(&self.db, user_hash, move |c| {
+            db::fetch_accounts::set_trash_folder(c, id, Some(&picked))?;
+            if unblock {
+                db::fetch_accounts::set_mirror_blocked(c, id, None)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_err)?;
+        tracing::info!(account = id, "Other accounts: trash folder at the source picked");
+        Ok(Some(folder))
     }
 }

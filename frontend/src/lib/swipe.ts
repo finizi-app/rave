@@ -99,6 +99,8 @@ export function removesRow(action: SwipeAction): boolean {
 export interface FolderLike {
   name: string;
   attributes?: string[];
+  /** A shared mailbox's folder (GET /api/folders). */
+  shared?: { mailbox_id: number; kind?: string } | null;
 }
 
 type SpecialKind = "archive" | "trash" | "spam";
@@ -118,9 +120,17 @@ const SPECIAL_NAMES: Record<SpecialKind, string[]> = {
 /**
  * The account's Archive / Trash / Spam folder: the plain name the rest of the
  * app uses first ("Archive", "Trash", "Spam"), then the special-use attribute,
- * then other common names. Null when the account has none.
+ * then other common names. Null when the account has none. With `from`, a
+ * folder of a shared mailbox: that mailbox's own (`shared.kind`).
  */
-export function findSpecialFolder(folders: FolderLike[], kind: SpecialKind): string | null {
+export function findSpecialFolder(all: FolderLike[], kind: SpecialKind, from?: string | null): string | null {
+  // Mail in a shared mailbox goes to that mailbox's own folder, never across.
+  const mailbox = from ? all.find((f) => f.name === from)?.shared?.mailbox_id : undefined;
+  if (mailbox != null) {
+    const want = kind === "spam" ? "junk" : kind;
+    return all.find((f) => f.shared?.mailbox_id === mailbox && f.shared.kind === want)?.name ?? null;
+  }
+  const folders = all.filter((f) => !f.shared);
   const plain = { archive: "Archive", trash: "Trash", spam: "Spam" }[kind];
   if (folders.some((f) => f.name === plain)) return plain;
   const byFlag = folders.find((f) => f.attributes?.some((a) => a.toLowerCase() === SPECIAL_USE[kind]));

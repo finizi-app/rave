@@ -11,16 +11,19 @@ import { useTranslations } from "@/lib/i18n";
  * the size is the start size plus the distance moved (so hitting a limit and
  * coming back does not drift); and the panel is resized at most once a frame.
  * Arrow keys move it too. `axis` "x" sizes the panel to its left (a width),
- * "y" the panel above it (a height).
+ * "y" the panel above it (a height). `reverse` sizes the panel to its right
+ * (or below it) instead: moving left makes it wider.
  */
 export function ResizeHandle({
   getSize,
   setSize,
   axis = "x",
+  reverse = false,
 }: {
   getSize: () => number;
   setSize: (size: number) => void;
   axis?: "x" | "y";
+  reverse?: boolean;
 }) {
   const t = useTranslations("shell");
   const onPointerDown = useCallback(
@@ -39,7 +42,7 @@ export function ResizeHandle({
         setSize(pending);
       };
       const move = (ev: PointerEvent) => {
-        pending = startSize + (coord(ev) - start);
+        pending = startSize + (reverse ? start - coord(ev) : coord(ev) - start);
         if (!frame) frame = requestAnimationFrame(paint);
       };
       const end = () => {
@@ -60,19 +63,20 @@ export function ResizeHandle({
       handle.addEventListener("pointercancel", end);
       handle.addEventListener("lostpointercapture", end);
     },
-    [axis, getSize, setSize],
+    [axis, reverse, getSize, setSize],
   );
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       const step = e.shiftKey ? 64 : 16;
-      const [less, more] = axis === "x" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+      const keys = axis === "x" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+      const [less, more] = reverse ? [keys[1], keys[0]] : keys;
       if (e.key === less) setSize(getSize() - step);
       else if (e.key === more) setSize(getSize() + step);
       else return;
       e.preventDefault();
     },
-    [axis, getSize, setSize],
+    [axis, reverse, getSize, setSize],
   );
 
   return (
@@ -86,11 +90,21 @@ export function ResizeHandle({
         axis === "x" ? "w-0 cursor-col-resize" : "h-0 w-full shrink-0 cursor-row-resize",
       )}
     >
-      {/* Invisible wider hit area */}
+      {/* Invisible wider hit area: wider still for a finger (a tablet, an unfolded phone). */}
       <div
         className={cn(
           "absolute group-hover:bg-primary/20 group-focus-visible:bg-primary/30 group-active:bg-primary/30",
-          axis === "x" ? "inset-y-0 -left-1 w-2" : "inset-x-0 -top-1 h-2",
+          axis === "x"
+            ? "inset-y-0 -left-1 w-2 pointer-coarse:-left-3 pointer-coarse:w-6"
+            : "inset-x-0 -top-1 h-2 pointer-coarse:-top-3 pointer-coarse:h-6",
+        )}
+      />
+      {/* On a touch screen a grip shows where to drag. */}
+      <span
+        aria-hidden
+        className={cn(
+          "pointer-events-none absolute hidden rounded-full bg-muted-foreground/40 pointer-coarse:block",
+          axis === "x" ? "top-1/2 -left-0.5 h-10 w-1 -translate-y-1/2" : "left-1/2 -top-0.5 h-1 w-10 -translate-x-1/2",
         )}
       />
     </button>

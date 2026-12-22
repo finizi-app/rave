@@ -185,6 +185,7 @@ struct OutboxDeps {
 async fn worker_loop(shared_creds: Arc<RwLock<SendCredentials>>, deps: OutboxDeps, bell: Arc<Notify>) {
     let user_hash = shared_creds.read().unwrap_or_else(|e| e.into_inner()).user_hash.clone();
     let db_pool_manager = deps.db_pool_manager.clone();
+    recover_interrupted(&user_hash, &deps).await;
     loop {
         let due_result = db::pool::with_user_db(&db_pool_manager, &user_hash, |conn| {
             db::outbox::list_due(conn, &now_iso())
@@ -250,6 +251,28 @@ async fn worker_loop(shared_creds: Arc<RwLock<SendCredentials>>, deps: OutboxDep
     }
 }
 
+/// A starting worker fails the sends its predecessor left `sending`
+/// ([`db::outbox::fail_interrupted`]) and tells open clients.
+async fn recover_interrupted(user_hash: &str, deps: &OutboxDeps) {
+    let ids = match db::pool::with_user_db(&deps.db_pool_manager, user_hash, db::outbox::fail_interrupted).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(user_hash = %user_hash, error = %e, "Outbox worker: could not recover interrupted sends");
+            return;
+        }
+    };
+    for id in ids {
+        tracing::warn!(user_hash = %user_hash, id = %id, "Outbox send was interrupted mid-send; marked failed");
+        deps.event_bus
+            .publish(user_hash, MailEvent::OutboxStateChanged {
+                id,
+                state: "failed".to_string(),
+                fail_reason: Some(db::outbox::INTERRUPTED_REASON.to_string()),
+            })
+            .await;
+    }
+}
+
 async fn process_entry(entry: &OutboxEntry, creds: &SendCredentials, deps: &OutboxDeps) {
     let user_hash = creds.user_hash.as_str();
     let OutboxDeps { config, imap_client, smtp_client, transport, event_bus, db_pool_manager } = deps;
@@ -297,18 +320,27 @@ async fn process_entry(entry: &OutboxEntry, creds: &SendCredentials, deps: &Outb
                 draft_id: entry.draft_id.clone(),
                 from_identity_id: entry.from_identity_id,
                 pgp,
-                calendar: None,
+                // An invitation, update or cancellation (`calendar::scheduling`).
+                calendar: entry.calendar.clone(),
             };
-            send::perform_send(config, transport, smtp_client, imap_client, db_pool_manager, creds, job).await
+            send::send_and_keep(config, transport, smtp_client, imap_client, db_pool_manager, creds, job).await
         }
         Err(e) => Err(e),
     };
 
     match result {
-        Ok(_message_id) => {
+        Ok(send::Sent { message_id, copy }) => {
             let _ = db::pool::with_user_db(db_pool_manager, user_hash, {
                 let id = entry.id.clone();
-                move |conn| db::outbox::delete(conn, &id)
+                let thread = db::messages::compute_thread_id(Some(&message_id), entry.in_reply_to.as_deref(), entry.references_hdr.as_deref());
+                move |conn| {
+                    // A follow-up reminder chosen in Compose counts from now,
+                    // about the copy in the Sent folder.
+                    if let Err(e) = db::follow_up::attach_sent(conn, &id, &message_id, thread.as_deref(), chrono::Utc::now().timestamp(), copy.as_ref()) {
+                        tracing::warn!(error = %e, "Follow-up: could not start the reminder");
+                    }
+                    db::outbox::delete(conn, &id)
+                }
             })
             .await;
             event_bus
@@ -388,7 +420,13 @@ mod identity_transport_tests {
                 smtp_connect_host: "127.0.0.1".into(),
                 smtp_tls_params: None,
                 imap_host: None,
+                imap_port: 993,
+                imap_tls: true,
                 smtp_host: None,
+                smtp_port: 587,
+                smtp_tls: true,
+                allow_private_hosts: true,
+                imap_allowed_ports: vec![993, 143],
             }),
             event_bus: Arc::new(EventBus::new()),
             db_pool_manager: Arc::new(db::pool::DbPoolManager::new(dir, 2, std::time::Duration::from_secs(60), 10)),
@@ -419,7 +457,11 @@ mod identity_transport_tests {
     }
 
     async fn scheduled(e: &Env, from_identity_id: Option<i64>) -> OutboxEntry {
-        db::pool::with_user_db(&e.deps.db_pool_manager, USER, move |c| {
+        scheduled_for(e, USER, from_identity_id).await
+    }
+
+    async fn scheduled_for(e: &Env, user: &str, from_identity_id: Option<i64>) -> OutboxEntry {
+        db::pool::with_user_db(&e.deps.db_pool_manager, user, move |c| {
             let to = vec!["kund@example.com".to_string()];
             db::outbox::enqueue(
                 c,
@@ -438,6 +480,7 @@ mod identity_transport_tests {
                     pgp_json: None,
                     send_after: "2026-01-01T00:00:00Z",
                     scheduled: true,
+                    calendar: None,
                 },
             )
         })
@@ -466,6 +509,88 @@ mod identity_transport_tests {
         assert!(e.smtp.last_sent().unwrap().from.contains("anna@company.example"));
         let left = db::pool::with_user_db(&e.deps.db_pool_manager, USER, move |c| db::outbox::get(c, &entry.id)).await.unwrap();
         assert!(left.is_none(), "sent and removed from the outbox");
+    }
+
+    #[tokio::test]
+    async fn a_send_rings_the_sync_to_cache_the_sent_copy() {
+        let e = env();
+        // Its own user: the bells are shared by every test in the process.
+        let user = "cafe02";
+        crate::auth::user_data::provision_user_data(&e.deps.config.data_dir, user).unwrap();
+        let mut events = e.deps.event_bus.subscribe(user).await;
+        let bell = crate::realtime::worker::test_bell(user);
+        let entry = scheduled_for(&e, user, None).await;
+        process_entry(&entry, &SendCredentials { user_hash: user.into(), ..creds() }, &e.deps).await;
+        tokio::time::timeout(Duration::from_secs(1), bell.notified()).await.expect("the sync worker was rung");
+        let mut states = Vec::new();
+        while let Ok(MailEvent::OutboxStateChanged { state, .. }) = events.try_recv() {
+            states.push(state);
+        }
+        assert_eq!(states, ["sending", "sent"]);
+    }
+
+    #[tokio::test]
+    async fn a_send_interrupted_mid_way_is_failed_when_the_worker_starts_not_sent_again() {
+        let e = env();
+        let user = "cafe03";
+        crate::auth::user_data::provision_user_data(&e.deps.config.data_dir, user).unwrap();
+        let mut events = e.deps.event_bus.subscribe(user).await;
+        let stuck = scheduled_for(&e, user, None).await;
+        let waiting = scheduled_for(&e, user, None).await;
+        let id = stuck.id.clone();
+        assert!(db::pool::with_user_db(&e.deps.db_pool_manager, user, move |c| db::outbox::mark_sending(c, &id)).await.unwrap());
+
+        recover_interrupted(user, &e.deps).await;
+
+        let (s, w) = (stuck.id.clone(), waiting.id.clone());
+        let (s, w) = db::pool::with_user_db(&e.deps.db_pool_manager, user, move |c| {
+            Ok((db::outbox::get(c, &s)?.unwrap(), db::outbox::get(c, &w)?.unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!((s.state.as_str(), s.fail_reason.as_deref()), ("failed", Some(db::outbox::INTERRUPTED_REASON)));
+        assert_eq!(w.state, "scheduled", "entries not yet sending are left to go out");
+        assert!(e.smtp.last_sent().is_none(), "nothing is sent again");
+        match events.try_recv() {
+            Ok(MailEvent::OutboxStateChanged { id, state, .. }) => assert_eq!((id, state.as_str()), (stuck.id, "failed")),
+            other => panic!("expected the failed state to reach clients, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_invitations_go_out_with_their_calendar_part_from_the_organizer() {
+        let e = env();
+        let id = relayed_identity(&e).await;
+        let entry = db::pool::with_user_db(&e.deps.db_pool_manager, USER, move |c| {
+            c.execute("INSERT INTO calendar_events (id, title, start_time, end_time, attendees) VALUES ('m', 'Planning', '2027-01-05T09:00:00Z', '2027-01-05T10:00:00Z', '[\"kund@example.com\"]')", [])
+                .map_err(|e| e.to_string())?;
+            let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:m@rave\r\nDTSTAMP:20261221T100000Z\r\n\
+                       DTSTART:20270105T090000Z\r\nSUMMARY:Planning\r\nORGANIZER:mailto:anna@company.example\r\nATTENDEE:mailto:kund@example.com\r\n\
+                       END:VEVENT\r\nEND:VCALENDAR\r\n";
+            let o = crate::calendar::scheduling::Object::parse(ics, None).unwrap();
+            let message = crate::calendar::scheduling::Message {
+                method: crate::calendar::scheduling::Method::Request,
+                to: vec!["kund@example.com".into()],
+                ics: ics.into(),
+                uid: o.uid.clone(),
+                recurrence_id: String::new(),
+                sequence: 0,
+                summary: "Planning".into(),
+                subject: "Invitation: Planning".into(),
+                text: "Planning\r\n".into(),
+            };
+            let sender = crate::calendar::scheduling::deliver::Sender { identity_id: Some(id), email: "anna@company.example".into(), name: "Anna".into() };
+            let settings = crate::calendar::scheduling::Settings::default();
+            let ids = crate::calendar::scheduling::deliver::queue(c, &sender, &[message], "m", chrono::Utc::now().timestamp(), &settings).map_err(|e| format!("{e:?}"))?;
+            Ok(db::outbox::get(c, &ids[0])?.unwrap())
+        })
+        .await
+        .unwrap();
+        process_entry(&entry, &creds(), &e.deps).await;
+        let sent = e.smtp.last_sent().expect("sent");
+        assert!(sent.from.contains("anna@company.example"), "{}", sent.from);
+        assert_eq!(sent.to, ["kund@example.com"]);
+        assert!(sent.calendar.as_deref().is_some_and(|c| c.contains("METHOD:REQUEST")), "the text/calendar part goes with it");
     }
 
     #[tokio::test]
@@ -508,5 +633,38 @@ mod identity_transport_tests {
         process_entry(&entry, &creds(), &e.deps).await;
         let pgp = e.smtp.last_sent().unwrap().pgp.expect("sent with its OpenPGP settings");
         assert_eq!(pgp.mode, crate::smtp::types::PgpMode::Encrypt);
+    }
+
+    /// A draft with an attachment whose file is gone: only a send that reads
+    /// the attachments fails on it.
+    async fn with_missing_attachment(e: &Env, mut entry: OutboxEntry) -> OutboxEntry {
+        let draft = uuid::Uuid::new_v4().to_string();
+        db::pool::with_user_db(&e.deps.db_pool_manager, USER, {
+            let draft = draft.clone();
+            move |c| db::drafts::add_draft_attachment(c, "att1", &draft, "Bericht.pdf", "application/pdf", 8, "/nonexistent/Bericht.pdf")
+        })
+        .await
+        .unwrap();
+        entry.draft_id = Some(draft);
+        entry
+    }
+
+    #[tokio::test]
+    async fn an_openpgp_send_does_not_read_the_attachments() {
+        let e = env();
+        let mut entry = with_missing_attachment(&e, scheduled(&e, None).await).await;
+        entry.pgp_json = Some(r#"{"mode":"encrypt","signature":null,"ciphertext":"-----BEGIN PGP MESSAGE-----","micalg":"pgp-sha256"}"#.into());
+        process_entry(&entry, &creds(), &e.deps).await;
+        let sent = e.smtp.last_sent().expect("sent without reading the attachment file");
+        assert!(sent.attachments.is_empty());
+
+        // Without OpenPGP the same draft is read, and fails on the missing file.
+        let e = env();
+        let entry = with_missing_attachment(&e, scheduled(&e, None).await).await;
+        process_entry(&entry, &creds(), &e.deps).await;
+        assert!(e.smtp.last_sent().is_none());
+        let left = db::pool::with_user_db(&e.deps.db_pool_manager, USER, move |c| db::outbox::get(c, &entry.id)).await.unwrap().unwrap();
+        assert_eq!(left.state, "failed");
+        assert!(left.fail_reason.as_deref().unwrap_or("").contains("Failed to read attachment file"), "{:?}", left.fail_reason);
     }
 }

@@ -6,21 +6,57 @@ import type { MessageSelectionKey } from "@/lib/messageSelection";
 import type { AnimationMode } from "@/lib/motion/config";
 import { isPhoneLayout } from "@/lib/layout";
 import { QUICK_FILTERS, type QuickFilter } from "@/lib/quickFilters";
-import { DEFAULT_SHORTCUT_PRESET, type ShortcutPresetId } from "@/lib/shortcuts/presets";
+import { DEFAULT_SHORTCUT_PRESET, type ShortcutOverridesBySet, type ShortcutPresetId } from "@/lib/shortcuts/presets";
+import type { SharedContacts } from "@/lib/vcardShare";
 
 const STORAGE_KEY = "rav-ui-settings";
 
 
 export type ReadingPanePosition = "right" | "bottom" | "off";
 
+/** How the Files view shows a place: the list or the grid. */
+export type FilesViewMode = "list" | "grid";
+
+/** The Files places with a List/Grid choice of their own (My files and its folders share `filesView`). */
+export type FilesViewPlace = "mail" | "chat";
+
+/** What a view (not mail) says it shows, for the window title. */
+export interface WindowPlace {
+  view: "contacts" | "calendar" | "tasks" | "chat" | "files" | "notes";
+  label: string;
+}
+
 /** What the reader shows after Delete or Junk (Settings → Reading). */
 export type AfterDelete = "next" | "list";
+
+/** How the open message was reached; see UiState.openedBy. */
+export type OpenedBy = "step" | "open";
 
 interface PersistedSettings {
   sidebarWidth: number;
   messageListWidth: number;
   /** Width of the chat list beside the open chat (wider layouts). */
   chatListWidth: number;
+  /** Width of the thread panel beside a chat (wider layouts). */
+  chatThreadWidth: number;
+  /** Tasks view: width of the lists column and of the open task (wider layouts). */
+  taskListsWidth: number;
+  taskDetailWidth: number;
+  filesSidebarWidth: number;
+  filesDetailWidth: number;
+  filesShowDetails: boolean;
+  /** Notes view: width of the tree and of the details panel (wider layouts). */
+  notesSidebarWidth: number;
+  notesInfoWidth: number;
+  /** Notes: the note's text across the whole pane instead of a readable column. */
+  /** Notes: the side panel (the day-note calendar) shown beside the note. */
+  notesSidePanel: boolean;
+  /** Task notes edited as Markdown text instead of formatted. */
+  taskNotesRaw: boolean;
+  /** Files view: the compact list (default) or tiles with thumbnails. */
+  filesView: FilesViewMode;
+  /** The same for Mail attachments and Chat files, each its own. */
+  filesPlaceViews: Record<FilesViewPlace, FilesViewMode>;
   /** Height of the message list when the reading pane is below it. */
   messageListHeight: number;
   /** The account's layout settings as last seen here, so a reload draws the
@@ -35,6 +71,18 @@ const DEFAULT_SETTINGS: PersistedSettings = {
   sidebarWidth: 200,
   messageListWidth: 420,
   chatListWidth: 320,
+  chatThreadWidth: 380,
+  taskListsWidth: 240,
+  taskDetailWidth: 360,
+  filesSidebarWidth: 240,
+  filesDetailWidth: 320,
+  filesShowDetails: false,
+  notesSidebarWidth: 256,
+  notesInfoWidth: 288,
+  notesSidePanel: true,
+  taskNotesRaw: false,
+  filesView: "list",
+  filesPlaceViews: { mail: "list", chat: "list" },
   messageListHeight: 320,
   readingPane: "right",
   lastReadingPane: "right",
@@ -53,6 +101,22 @@ function loadSettings(): PersistedSettings {
         messageListWidth: parsed.messageListWidth ?? DEFAULT_SETTINGS.messageListWidth,
         messageListHeight: parsed.messageListHeight ?? DEFAULT_SETTINGS.messageListHeight,
         chatListWidth: typeof parsed.chatListWidth === "number" ? parsed.chatListWidth : DEFAULT_SETTINGS.chatListWidth,
+        chatThreadWidth:
+          typeof parsed.chatThreadWidth === "number" ? parsed.chatThreadWidth : DEFAULT_SETTINGS.chatThreadWidth,
+        taskListsWidth: typeof parsed.taskListsWidth === "number" ? parsed.taskListsWidth : DEFAULT_SETTINGS.taskListsWidth,
+        taskDetailWidth: typeof parsed.taskDetailWidth === "number" ? parsed.taskDetailWidth : DEFAULT_SETTINGS.taskDetailWidth,
+        filesSidebarWidth: typeof parsed.filesSidebarWidth === "number" ? parsed.filesSidebarWidth : DEFAULT_SETTINGS.filesSidebarWidth,
+        filesDetailWidth: typeof parsed.filesDetailWidth === "number" ? parsed.filesDetailWidth : DEFAULT_SETTINGS.filesDetailWidth,
+        filesShowDetails: typeof parsed.filesShowDetails === "boolean" ? parsed.filesShowDetails : DEFAULT_SETTINGS.filesShowDetails,
+        notesSidebarWidth: typeof parsed.notesSidebarWidth === "number" ? parsed.notesSidebarWidth : DEFAULT_SETTINGS.notesSidebarWidth,
+        notesInfoWidth: typeof parsed.notesInfoWidth === "number" ? parsed.notesInfoWidth : DEFAULT_SETTINGS.notesInfoWidth,
+        notesSidePanel: parsed.notesSidePanel !== false,
+        taskNotesRaw: parsed.taskNotesRaw === true,
+        filesView: parsed.filesView === "grid" ? "grid" : "list",
+        filesPlaceViews: {
+          mail: parsed.filesPlaceViews?.mail === "grid" ? "grid" : "list",
+          chat: parsed.filesPlaceViews?.chat === "grid" ? "grid" : "list",
+        },
         readingPane: pane === "bottom" || pane === "off" ? pane : "right",
         lastReadingPane: parsed.lastReadingPane === "bottom" ? "bottom" : "right",
         conversationView: parsed.conversationView !== false,
@@ -107,9 +171,26 @@ export interface UiState {
   listCursorUid: number | null;
   /** The selected message was opened automatically (newest on folder open), not by the user. */
   selectedAutoOpened: boolean;
+  /** How the open message was reached: "step" by moving through the list with the
+   *  keyboard (j/k, arrows), the next one after a delete or archive, or shown
+   *  automatically; "open" picked on purpose (click, Enter, search, link). With
+   *  "On open" a stepped-to message waits a moment before it is marked read. */
+  openedBy: OpenedBy;
   sidebarWidth: number;
   messageListWidth: number;
   chatListWidth: number;
+  chatThreadWidth: number;
+  taskListsWidth: number;
+  taskDetailWidth: number;
+  filesSidebarWidth: number;
+  filesDetailWidth: number;
+  filesShowDetails: boolean;
+  notesSidebarWidth: number;
+  notesInfoWidth: number;
+  notesSidePanel: boolean;
+  taskNotesRaw: boolean;
+  filesView: FilesViewMode;
+  filesPlaceViews: Record<FilesViewPlace, FilesViewMode>;
   messageListHeight: number;
   /** Reading pane right of the list, below it, or off (a message opens in place of the list). */
   readingPane: ReadingPanePosition;
@@ -127,7 +208,7 @@ export interface UiState {
   theme: ThemeMode;
   searchQuery: string;
   searchActive: boolean;
-  viewMode: "mail" | "contacts" | "settings" | "calendar" | "tasks" | "chat";
+  viewMode: "mail" | "contacts" | "settings" | "calendar" | "tasks" | "chat" | "files" | "notes";
   /** Tasks view: the open list (null: the default one) and task (mirrored in the URL). */
   taskListId: number | null;
   taskId: string | null;
@@ -135,14 +216,52 @@ export interface UiState {
   chatRoomId: string | null;
   /** A message of the open room to show (a link to it, a saved message), until the room has shown it. */
   chatFocusEventId: string | null;
-  /** Chat view: what is typed in the chat list's search field (also filled by "Show all in chat" in mail search). */
+  /** Contacts view: the open contact (mirrored in the URL, so Back returns to the list). */
+  contactId: string | null;
+  /**
+   * Files view: the place open (lib/filesPlace: a folder's id, "recent",
+   * "trash", "mail", "search:<query>"); null: the top of My files.
+   */
+  filesPlace: string | null;
+  /** Notes view: the note open (its id), "trash" or "search:<query>"; null: none chosen. */
+  notesPlace: string | null;
+  /**
+   * Where the open view is, as it names it (the chat's name, the folder, the
+   * board, the contact group), for the window title; set by the view itself.
+   */
+  windowPlace: WindowPlace | null;
+  /** Contacts shared to Rave (a vCard from the share sheet), waiting for Contacts to offer them. */
+  sharedContacts: SharedContacts | null;
+  /** A board invite (its room) to show under Tasks (from the chat list's hint), until Tasks has shown it. */
+  boardInviteFocus: string | null;
+  /** A shared board (its list) to open with only its changed cards shown (the Tasks icon), until the board has read it. */
+  boardChangedFocus: number | null;
+  /** Chat view: what is typed in the chat list's search field (also filled by "Show all in Chat" in global search). */
   chatSearchQuery: string;
+  /** Global search (issue #116): the overlay is open. */
+  globalSearchOpen: boolean;
+  /**
+   * "Show all in Contacts / Tasks" from global search: the query their own
+   * search field starts with; the view takes it and clears it.
+   */
+  searchSeed: { view: "contacts" | "tasks"; query: string } | null;
+  /** Files view: a file to show (selected, its preview open) once its folder has loaded; from global search. */
+  filesFocus: number | null;
   /** The "Make task" dialog for this message (null: closed). */
   makeTaskFor: MakeTaskTarget | null;
   /** Active tab of the settings view (mirrored in the URL); "" is the list of
    *  tabs on a phone (a wide screen shows the first tab). */
   settingsTab: string;
+  /** The open tab's own state in the URL (#/settings/<tab>?<query>), e.g. the
+   *  Activity log's filters; cleared when another tab opens. */
+  settingsQuery: string;
   selectedMessageUids: MessageSelectionKey[];
+  /**
+   * "Select all N matching": the selection it was turned on for. It holds
+   * while that very selection does (any change of the selection makes a new
+   * array, which ends it); see `selectsAllMatching`.
+   */
+  selectAllMatchingFor: MessageSelectionKey[] | null;
   bulkSelectMode: boolean;
   activeTagId: string | null;
   shortcutsOpen: boolean;
@@ -153,6 +272,8 @@ export interface UiState {
   tagMenuOpen: boolean;
   /** The keyboard shortcut set (Settings → Reading, saved with the account). */
   shortcutPreset: ShortcutPresetId;
+  /** The user's own keys per set (Settings → Reading → Customize keys, saved with the account). */
+  shortcutOverrides: ShortcutOverridesBySet;
   /** The sidebar's Outbox panel is open (also opened by clicking a scheduled draft). */
   outboxOpen: boolean;
   commandPaletteOpen: boolean;
@@ -179,7 +300,8 @@ export interface UiState {
   /** Switch a quick filter on or off. */
   toggleListFilter: (filter: QuickFilter) => void;
   setListFilters: (filters: readonly QuickFilter[]) => void;
-  selectMessage: (uid: number | null, folder?: string) => void;
+  /** Open a message (null: none). `openedBy` "step" when the list was stepped through (see openedBy). */
+  selectMessage: (uid: number | null, folder?: string, openedBy?: OpenedBy) => void;
   /** Close the open message and leave the list's cursor on its row. */
   closeMessage: () => void;
   /** Show a message without the user picking it; it is not marked read until they do. */
@@ -187,6 +309,18 @@ export interface UiState {
   setSidebarWidth: (width: number) => void;
   setMessageListWidth: (width: number) => void;
   setChatListWidth: (width: number) => void;
+  setChatThreadWidth: (width: number) => void;
+  setTaskListsWidth: (width: number) => void;
+  setFilesSidebarWidth: (width: number) => void;
+  setFilesDetailWidth: (width: number) => void;
+  setFilesShowDetails: (show: boolean) => void;
+  setNotesSidebarWidth: (width: number) => void;
+  setNotesInfoWidth: (width: number) => void;
+  setNotesSidePanel: (open: boolean) => void;
+  setTaskDetailWidth: (width: number) => void;
+  setTaskNotesRaw: (raw: boolean) => void;
+  setFilesView: (view: FilesViewMode) => void;
+  setFilesPlaceView: (place: FilesViewPlace, view: FilesViewMode) => void;
   setMessageListHeight: (height: number) => void;
   setReadingPane: (position: ReadingPanePosition) => void;
   setConversationView: (on: boolean) => void;
@@ -199,23 +333,41 @@ export interface UiState {
   setSearchActive: (active: boolean) => void;
   setMobileSearchOpen: (open: boolean) => void;
   clearSearch: () => void;
-  setViewMode: (mode: "mail" | "contacts" | "settings" | "calendar" | "tasks" | "chat") => void;
+  setViewMode: (mode: "mail" | "contacts" | "settings" | "calendar" | "tasks" | "chat" | "files" | "notes") => void;
   setSettingsTab: (tab: string) => void;
+  /** Open a settings tab with its own state (`settingsQuery`). */
+  setSettingsTabQuery: (tab: string, query: string) => void;
   /** Open a list (and a task in it) in the Tasks view. */
   setTaskSelection: (listId: number | null, taskId: string | null) => void;
   setChatRoom: (roomId: string | null) => void;
   setChatFocus: (eventId: string | null) => void;
+  setBoardInviteFocus: (room: string | null) => void;
+  setBoardChangedFocus: (listId: number | null) => void;
+  /** Open a contact (null: the list); `show` also goes to the Contacts view. */
+  setContact: (id: string | null, show?: boolean) => void;
+  setSharedContacts: (shared: SharedContacts | null) => void;
+  /** Open a place of Files; `show` also goes to the Files view. */
+  setFilesPlace: (place: string | null, show?: boolean) => void;
+  /** Open a note (or the trash, a search) in Notes; `show` also goes to the Notes view. */
+  setNotesPlace: (place: string | null, show?: boolean) => void;
+  setWindowPlace: (place: WindowPlace | null) => void;
   setChatSearchQuery: (query: string) => void;
+  setGlobalSearchOpen: (open: boolean) => void;
+  setSearchSeed: (seed: { view: "contacts" | "tasks"; query: string } | null) => void;
+  setFilesFocus: (id: number | null) => void;
   setMakeTaskFor: (target: MakeTaskTarget | null) => void;
   toggleBulkSelect: (uid: MessageSelectionKey) => void;
   selectAllMessages: (uids: MessageSelectionKey[]) => void;
   clearBulkSelection: () => void;
+  /** Turn "Select all N matching" on (for the selection now) or off. */
+  setSelectAllMatching: (on: boolean) => void;
   setBulkSelectMode: (mode: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setSnoozeMenuOpen: (open: boolean) => void;
   setMoveMenuOpen: (open: boolean) => void;
   setTagMenuOpen: (open: boolean) => void;
   setShortcutPreset: (preset: ShortcutPresetId) => void;
+  setShortcutOverrides: (overrides: ShortcutOverridesBySet) => void;
   setOutboxOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setKeyboardNav: (active: boolean) => void;
@@ -232,7 +384,28 @@ export interface UiState {
 
 const initial = loadSettings();
 
-export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set) => ({
+
+// The task list or board open in Tasks, so a reload opens it again (this browser only).
+const OPEN_TASK_LIST_KEY = "rave.tasks.openList";
+function readOpenTaskList(): number | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const v = Number(localStorage.getItem(OPEN_TASK_LIST_KEY));
+    return Number.isInteger(v) && v > 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+function rememberOpenTaskList(id: number | null) {
+  try {
+    if (id === null) localStorage.removeItem(OPEN_TASK_LIST_KEY);
+    else localStorage.setItem(OPEN_TASK_LIST_KEY, String(id));
+  } catch {
+    // No storage: the first list next time.
+  }
+}
+
+export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set, get) => ({
   activeFolder: "INBOX",
   activeYear: null,
   activeSource: null,
@@ -240,9 +413,22 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
   selectedMessageUid: null,
   listCursorUid: null,
   selectedAutoOpened: false,
+  openedBy: "open",
   sidebarWidth: initial.sidebarWidth,
   messageListWidth: initial.messageListWidth,
   chatListWidth: initial.chatListWidth,
+  chatThreadWidth: initial.chatThreadWidth,
+  taskListsWidth: initial.taskListsWidth,
+  taskDetailWidth: initial.taskDetailWidth,
+  filesSidebarWidth: initial.filesSidebarWidth,
+  filesDetailWidth: initial.filesDetailWidth,
+  filesShowDetails: initial.filesShowDetails,
+  notesSidebarWidth: initial.notesSidebarWidth,
+  notesInfoWidth: initial.notesInfoWidth,
+  notesSidePanel: initial.notesSidePanel,
+  taskNotesRaw: initial.taskNotesRaw,
+  filesView: initial.filesView,
+  filesPlaceViews: initial.filesPlaceViews,
   messageListHeight: initial.messageListHeight,
   readingPane: initial.readingPane,
   lastReadingPane: initial.lastReadingPane,
@@ -257,7 +443,9 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
   searchActive: false,
   viewMode: "mail",
   settingsTab: "",
+  settingsQuery: "",
   selectedMessageUids: [],
+  selectAllMatchingFor: null,
   bulkSelectMode: false,
   activeTagId: null,
   shortcutsOpen: false,
@@ -265,6 +453,7 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
   moveMenuOpen: false,
   tagMenuOpen: false,
   shortcutPreset: DEFAULT_SHORTCUT_PRESET,
+  shortcutOverrides: {},
   outboxOpen: false,
   commandPaletteOpen: false,
   keyboardNav: false,
@@ -294,7 +483,7 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
     }),
   setListFilters: (filters) =>
     set({ listFilters: QUICK_FILTERS.filter((f) => filters.includes(f)), selectedMessageUids: [], bulkSelectMode: false }),
-  selectMessage: (uid, folder) => set({ ...(folder === undefined ? {} : { activeFolder: folder }), selectedMessageUid: uid, listCursorUid: null, selectedAutoOpened: false, mobilePanelView: uid !== null ? "reading" : "list", readingShowHeaders: false, moveMenuOpen: false, tagMenuOpen: false }),
+  selectMessage: (uid, folder, openedBy = "open") => set({ ...(folder === undefined ? {} : { activeFolder: folder }), selectedMessageUid: uid, listCursorUid: null, selectedAutoOpened: false, openedBy, mobilePanelView: uid !== null ? "reading" : "list", readingShowHeaders: false, moveMenuOpen: false, tagMenuOpen: false }),
   closeMessage: () =>
     set((s) => ({
       selectedMessageUid: null,
@@ -305,7 +494,7 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
       moveMenuOpen: false,
       tagMenuOpen: false,
     })),
-  autoOpenMessage: (uid) => set({ selectedMessageUid: uid, listCursorUid: null, selectedAutoOpened: true, readingShowHeaders: false }),
+  autoOpenMessage: (uid) => set({ selectedMessageUid: uid, listCursorUid: null, selectedAutoOpened: true, openedBy: "step", readingShowHeaders: false }),
   setSidebarWidth: (width) => {
     saveSettings({ sidebarWidth: width });
     set({ sidebarWidth: width });
@@ -317,6 +506,55 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
   setChatListWidth: (width) => {
     saveSettings({ chatListWidth: width });
     set({ chatListWidth: width });
+  },
+  setChatThreadWidth: (width) => {
+    saveSettings({ chatThreadWidth: width });
+    set({ chatThreadWidth: width });
+  },
+  setTaskListsWidth: (width) => {
+    saveSettings({ taskListsWidth: width });
+    set({ taskListsWidth: width });
+  },
+  setFilesSidebarWidth: (width) => {
+    saveSettings({ filesSidebarWidth: width });
+    set({ filesSidebarWidth: width });
+  },
+  setFilesDetailWidth: (width) => {
+    saveSettings({ filesDetailWidth: width });
+    set({ filesDetailWidth: width });
+  },
+  setFilesShowDetails: (show) => {
+    saveSettings({ filesShowDetails: show });
+    set({ filesShowDetails: show });
+  },
+  setNotesSidebarWidth: (width) => {
+    saveSettings({ notesSidebarWidth: width });
+    set({ notesSidebarWidth: width });
+  },
+  setNotesInfoWidth: (width) => {
+    saveSettings({ notesInfoWidth: width });
+    set({ notesInfoWidth: width });
+  },
+  setNotesSidePanel: (open) => {
+    saveSettings({ notesSidePanel: open });
+    set({ notesSidePanel: open });
+  },
+  setTaskDetailWidth: (width) => {
+    saveSettings({ taskDetailWidth: width });
+    set({ taskDetailWidth: width });
+  },
+  setFilesView: (view) => {
+    saveSettings({ filesView: view });
+    set({ filesView: view });
+  },
+  setFilesPlaceView: (place, view) => {
+    const views = { ...get().filesPlaceViews, [place]: view };
+    saveSettings({ filesPlaceViews: views });
+    set({ filesPlaceViews: views });
+  },
+  setTaskNotesRaw: (raw) => {
+    saveSettings({ taskNotesRaw: raw });
+    set({ taskNotesRaw: raw });
   },
   setMessageListHeight: (height) => {
     saveSettings({ messageListHeight: height });
@@ -357,17 +595,44 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
         ? { viewMode: mode, settingsTab: "" }
         : { viewMode: mode },
     ),
-  setSettingsTab: (tab) => set({ settingsTab: tab }),
-  taskListId: null,
+  setSettingsTab: (tab) => set((s) => (tab === s.settingsTab ? { settingsTab: tab } : { settingsTab: tab, settingsQuery: "" })),
+  setSettingsTabQuery: (tab, query) => set({ settingsTab: tab, settingsQuery: query }),
+  taskListId: readOpenTaskList(),
   taskId: null,
   makeTaskFor: null,
-  setTaskSelection: (listId, taskId) => set({ taskListId: listId, taskId }),
+  setTaskSelection: (listId, taskId) => {
+    rememberOpenTaskList(listId);
+    set({ taskListId: listId, taskId });
+  },
   chatRoomId: null,
   setChatRoom: (roomId) => set({ chatRoomId: roomId }),
   chatFocusEventId: null,
   setChatFocus: (eventId) => set({ chatFocusEventId: eventId }),
+  boardInviteFocus: null,
+  setBoardInviteFocus: (room) => set({ boardInviteFocus: room }),
+  boardChangedFocus: null,
+  setBoardChangedFocus: (listId) => set({ boardChangedFocus: listId }),
+  contactId: null,
+  setContact: (id, show = false) => set(show ? { contactId: id, viewMode: "contacts" } : { contactId: id }),
+  sharedContacts: null,
+  setSharedContacts: (shared) => set({ sharedContacts: shared }),
+  filesPlace: null,
+  setFilesPlace: (place, show = false) => set(show ? { filesPlace: place, viewMode: "files" } : { filesPlace: place }),
+  notesPlace: null,
+  setNotesPlace: (place, show = false) => set(show ? { notesPlace: place, viewMode: "notes" } : { notesPlace: place }),
+  windowPlace: null,
+  setWindowPlace: (place) =>
+    set((s) =>
+      s.windowPlace?.view === place?.view && s.windowPlace?.label === place?.label ? s : { windowPlace: place },
+    ),
   chatSearchQuery: "",
   setChatSearchQuery: (query) => set({ chatSearchQuery: query }),
+  globalSearchOpen: false,
+  setGlobalSearchOpen: (open) => set({ globalSearchOpen: open }),
+  searchSeed: null,
+  setSearchSeed: (seed) => set({ searchSeed: seed }),
+  filesFocus: null,
+  setFilesFocus: (id) => set({ filesFocus: id }),
   setMakeTaskFor: (target) => set({ makeTaskFor: target }),
   toggleBulkSelect: (uid) =>
     set((state) => {
@@ -382,6 +647,8 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
     }),
   selectAllMessages: (uids) => set({ selectedMessageUids: uids, bulkSelectMode: true }),
   clearBulkSelection: () => set({ selectedMessageUids: [], bulkSelectMode: false }),
+  setSelectAllMatching: (on) =>
+    set((s) => ({ selectAllMatchingFor: on && s.selectedMessageUids.length > 0 ? s.selectedMessageUids : null })),
   setBulkSelectMode: (mode) =>
     set({ bulkSelectMode: mode, selectedMessageUids: mode ? [] : [] }),
   setShortcutsOpen: (open) => set({ shortcutsOpen: open }),
@@ -389,6 +656,7 @@ export const useUiStore: UseBoundStore<StoreApi<UiState>> = create<UiState>((set
   setMoveMenuOpen: (open) => set({ moveMenuOpen: open }),
   setTagMenuOpen: (open) => set({ tagMenuOpen: open }),
   setShortcutPreset: (preset) => set({ shortcutPreset: preset }),
+  setShortcutOverrides: (overrides) => set({ shortcutOverrides: overrides }),
   setOutboxOpen: (open) => set({ outboxOpen: open }),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setKeyboardNav: (active) => set({ keyboardNav: active }),

@@ -94,7 +94,7 @@ pub fn release(conn: &Connection, account: i64, keep: bool) -> Result<(), String
     let Some(email) = conn.query_row("SELECT email FROM google_accounts WHERE id = ?1", [account], |r| r.get::<_, String>(0)).optional().map_err(store::sql)? else {
         return Ok(());
     };
-    let tx = conn.unchecked_transaction().map_err(store::sql)?;
+    let tx = store::write_tx(conn)?;
     store::release_source(&tx, "google", account, keep, &email)?;
     tx.execute("UPDATE google_accounts SET tasks = 0, task_status = NULL, task_error = NULL, task_last_ok_at = NULL WHERE id = ?1", [account])
         .map_err(store::sql)?;
@@ -216,7 +216,9 @@ fn google_body(patch: &Patch) -> Result<Value, TaskError> {
         };
         body.insert("due".into(), v);
     }
-    if let Some(done) = patch.completed {
+    // A board column's STATUS, as far as Google can hold it.
+    let done = patch.completed.or(patch.status.as_deref().map(|s| matches!(s, "COMPLETED" | "CANCELLED")));
+    if let Some(done) = done {
         body.insert("status".into(), json!(if done { "completed" } else { "needsAction" }));
         if !done {
             body.insert("completed".into(), Value::Null);
@@ -368,7 +370,7 @@ impl<'a> GoogleTasks<'a> {
         let listed = self.lists(&token).await?;
         db::pool::with_user_db(pool, user, move |c| {
             let email = email_of(c, account)?;
-            let tx = c.unchecked_transaction().map_err(store::sql)?;
+            let tx = store::write_tx(c)?;
             store::apply_listing(&tx, "google", account, &email, &listed, key_of)?;
             tx.commit().map_err(store::sql)
         })
@@ -412,7 +414,8 @@ impl<'a> GoogleTasks<'a> {
         .await
         .map_err(|e| TaskError::Internal(e.to_string()))?;
         db::pool::with_user_db(pool, user, move |c| {
-            let tx = c.unchecked_transaction().map_err(store::sql)?;
+            let tx = store::write_tx(c)?;
+            let _by = super::hooks::acting(if super::hooks::first_sync(&tx, list_id)? { super::hooks::Actor::Quiet } else { super::hooks::Actor::Sync });
             for href in store::etags(&tx, list_id)?.into_keys().filter(|h| !keep.contains(h)) {
                 store::remove_by_href(&tx, list_id, &href)?;
             }
@@ -505,6 +508,14 @@ impl<'a> GoogleTasks<'a> {
                 let at = RemoteRef { href: Some(id.clone()), url_path: None, etag: current.etag.clone() };
                 return Err(TaskError::Conflict { fresh: Some((at, fresh_raw)) });
             }
+        }
+        // Appended to the notes as Google has them now.
+        if let Some(add) = &patch.notes_append {
+            let notes = vtodo::append_notes(current.notes.as_deref().unwrap_or(""), add);
+            if notes.chars().count() > MAX_GOOGLE_NOTES {
+                return Err(TaskError::Invalid(format!("Invalid {}", vtodo::NOTES_TOO_LONG)));
+            }
+            body["notes"] = json!(notes);
         }
         let mut t = current;
         if let Some(obj) = body.as_object_mut()

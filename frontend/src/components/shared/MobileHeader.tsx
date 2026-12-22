@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-import { ChevronLeft, Menu, Reply, MoreHorizontal, Trash2, Archive, Forward, Type, FileCode, Search, AlarmClock, AlarmClockOff, Printer, ListTodo, Download, Paperclip } from "lucide-react";
+import { ChevronLeft, Menu, Reply, MoreHorizontal, Trash2, Archive, Forward, Type, FileCode, Search, AlarmClock, AlarmClockOff, Printer, ListTodo, Download, Paperclip, Bell, BellOff, FileArchive, NotebookPen, FilePlus2 } from "lucide-react";
 import { SnoozePicker, useSnoozeWithUndo, useUnsnoozeNow } from "@/components/mail/SnoozeMenu";
+import { mutedKey, useMutedMessages, useMuteWithUndo, useUnmuteNow } from "@/hooks/useMute";
 import { useSnoozedFolder } from "@/hooks/useSnooze";
 import { SearchBar } from "@/components/mail/SearchBar";
 import { SelectionAppBar } from "@/components/mail/SelectionAppBar";
@@ -16,6 +17,8 @@ import { useReplyToOpenMessage } from "@/hooks/useReplyToOpenMessage";
 import { useSwipeActions } from "@/hooks/useSwipeActions";
 import { usePrintMessage } from "@/hooks/usePrintMessage";
 import { useDownloadEml } from "@/hooks/useDownloadEml";
+import { useExportMbox } from "@/hooks/useExportMbox";
+import { DemoLockedMenuItem, useDemo } from "@/components/shared/DemoLocked";
 import { useForwardAsAttachment, useForwardAttachments } from "@/hooks/useForwardAsAttachment";
 import { formatFolderName } from "@/components/mail/FolderTree";
 import { useListScope, useListTitle } from "@/hooks/useFolderSources";
@@ -26,6 +29,7 @@ import {
 } from "@/lib/email-utils";
 import { cn } from "@/lib/utils";
 import { useTranslations } from "@/lib/i18n";
+import { useNoteFromMail } from "@/components/notebook/NoteFromMail";
 
 /** Props for MobileHeader - controls which panel variant is rendered. */
 type MobileHeaderProps = {
@@ -95,6 +99,8 @@ function ReadingHeader() {
   const ta = useTranslations("reader.actions");
   const tv = useTranslations("reader.view");
   const tc = useTranslations("common");
+  const tx = useTranslations("mboxExport");
+  const demo = useDemo();
   const { goBack } = useMobileNav();
   const activeFolder = useUiStore((s) => s.activeFolder);
   const selectedMessageUid = useUiStore((s) => s.selectedMessageUid);
@@ -122,8 +128,17 @@ function ReadingHeader() {
   const snoozedFolder = useSnoozedFolder();
   const snoozeWithUndo = useSnoozeWithUndo();
   const unsnoozeNow = useUnsnoozeNow();
+  const tm = useTranslations("mute");
+  const tnc = useTranslations("notes.capture");
+  // Save as note / Add to note… (with Notes on the server).
+  const noteFromMail = useNoteFromMail();
+  const mutedMessages = useMutedMessages();
+  const muteWithUndo = useMuteWithUndo();
+  const unmuteNow = useUnmuteNow();
+  const mutedThread = data ? mutedMessages.get(mutedKey(activeFolder, data.uid)) : undefined;
   const printMessage = usePrintMessage();
   const downloadEml = useDownloadEml();
+  const exportMbox = useExportMbox();
   const forwardAsAttachment = useForwardAsAttachment();
   const forwardAttachments = useForwardAttachments();
 
@@ -347,6 +362,24 @@ function ReadingHeader() {
               <Download className="size-3.5" />
               {ta("downloadEml")}
             </button>
+            {demo ? (
+              <DemoLockedMenuItem reason="lockedJobs" icon={<FileArchive className="size-3.5" />}>
+                {tx("exportConversation")}
+              </DemoLockedMenuItem>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  if (data) void exportMbox({ kind: "thread", folder: data.folder_id, uid: data.uid });
+                }}
+                disabled={!data}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70 disabled:pointer-events-none disabled:opacity-40"
+              >
+                <FileArchive className="size-3.5" />
+                {tx("exportConversation")}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -358,6 +391,48 @@ function ReadingHeader() {
             >
               <ListTodo className="size-3.5" />
               {ta("makeTask")}
+            </button>
+            {noteFromMail.actions && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    if (data) noteFromMail.actions?.save({ folderId: data.folder_id, uid: data.uid });
+                  }}
+                  disabled={!data}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70 disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <NotebookPen className="size-3.5" />
+                  {tnc("saveAsNote")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    if (data) noteFromMail.actions?.add({ folderId: data.folder_id, uid: data.uid });
+                  }}
+                  disabled={!data}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70 disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <FilePlus2 className="size-3.5" />
+                  {tnc("addToNote")}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                if (!data) return;
+                if (mutedThread) unmuteNow({ threadIds: [mutedThread] });
+                else muteWithUndo(activeFolder, [data.uid]);
+              }}
+              disabled={!data}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70 disabled:pointer-events-none disabled:opacity-40"
+            >
+              {mutedThread ? <Bell className="size-3.5" /> : <BellOff className="size-3.5" />}
+              {mutedThread ? tm("unmute") : tm("muteConversation")}
             </button>
             <div className="my-1 border-t border-border" />
             <button
@@ -395,6 +470,7 @@ function ReadingHeader() {
           </div>
         )}
       </div>
+      {noteFromMail.dialog}
     </div>
   );
 }

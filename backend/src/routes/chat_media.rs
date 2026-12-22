@@ -68,48 +68,266 @@ fn clean_filename(name: &str) -> String {
     if s.is_empty() || s == "." || s == ".." { "file".to_string() } else { s }
 }
 
+/// The new content of a message's latest edit (as the room's timeline has
+/// it, so only an edit by the message's sender) when that is a media message.
+async fn latest_media_edit(c: &crate::matrix::UserClient, room: &matrix_sdk::Room, eid: &OwnedEventId) -> Option<Value> {
+    let t = c.timeline(room.room_id()).await.ok()?;
+    let item = t.item_by_event_id(eid).await?;
+    let edit: Value = item.latest_edit_json()?.deserialize_as().ok()?;
+    media_edit_content(&edit)
+}
+
+/// An edit event's `m.new_content` when it is a media message.
+fn media_edit_content(edit: &Value) -> Option<Value> {
+    let new = &edit["content"]["m.new_content"];
+    new["msgtype"].as_str().filter(|t| MEDIA_TYPES.contains(t))?;
+    Some(new.clone())
+}
+
 /// `GET /api/chat/rooms/{id}/media/{event_id}` (`?thumbnail=1`,
-/// `?download=1`, `?preview=<index>` for a link preview's picture): the
+/// `?thumbnail=small` for a list's thumbnail, `?thumbnail=grid` for a tile's,
+/// `?thumbnail=frame` for a video's poster, `?download=1`,
+/// `?preview=<index>` for a link preview's picture): the
 /// file of a media message or sticker in a joined room,
 /// decrypted, with the headers of a mail attachment (sandboxed, `nosniff`,
 /// inline only for passive types) and single byte ranges for players.
 pub async fn media(
     Extension(session): Extension<SessionState>,
+    Extension(config): Extension<std::sync::Arc<crate::config::AppConfig>>,
     Path((id, event_id)): Path<(String, String)>,
     Query(q): Query<MediaQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let (c, room) = joined(&session.user_hash, &id).await?;
-    let eid = OwnedEventId::try_from(event_id.as_str()).map_err(|_| AppError::BadRequest("bad event id".to_string()))?;
-    let not_found = || AppError::NotFound("No such file".to_string());
-    let ev = room.load_or_fetch_event(&eid, None).await.map_err(|_| not_found())?;
+    let found = message_content(&session.user_hash, &id, &event_id).await?;
+    let content = &found.content;
+    if let Some(index) = q.preview {
+        return preview_image(&found.client.client, content, index).await;
+    }
+    let msgtype = found.msgtype.as_deref().ok_or_else(no_file)?;
+    if q.thumbnail.as_deref() == Some("frame") {
+        return video_poster(&config.data_dir, &session.user_hash, &id, &event_id, &found, msgtype).await;
+    }
+    if let Some(side) = match q.thumbnail.as_deref() {
+        Some("small") => Some(media::LIST_THUMB),
+        Some("grid") => Some(media::GRID_THUMB),
+        _ => None,
+    } {
+        return small_thumbnail(&found.client.client, msgtype, content, side).await;
+    }
+    let (data, mime) = fetch_bytes(&found.client.client, msgtype, content, flag(&q.thumbnail)).await?;
+    let name = q
+        .name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| content_name(content));
+    Ok(file_response(data, &mime, &clean_filename(&name), flag(&q.download), headers.get(header::RANGE)))
+}
+
+/// `?thumbnail=small|grid`: a list's (or tile's) thumbnail of a picture or video
+/// ([`media::fetch_list_thumbnail`]), never the original; 404 when there is
+/// none, and the list shows the file's icon.
+async fn small_thumbnail(client: &matrix_sdk::Client, msgtype: &str, content: &Value, side: u32) -> Result<Response, AppError> {
+    let name = content_name(content);
+    let heic = super::files_chat::is_heic(content["info"]["mimetype"].as_str().unwrap_or_default(), &name);
+    if !super::files_chat::list_thumbnail(msgtype, content, heic) {
+        return Err(no_file());
+    }
+    let (data, mime) = media::fetch_list_thumbnail(client, msgtype, content, heic, side).await.map_err(fetch_error)?;
+    Ok(file_response(data, mime, &clean_filename(&name), false, None))
+}
+
+/// Videos larger than this get no frame from the server (the whole file
+/// would be downloaded for one picture): the player shows none until Play.
+pub(crate) const MAX_FRAME_SOURCE: u64 = 50 * 1024 * 1024;
+/// How long a poster that could not be made is not tried again.
+const POSTER_FAILED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+/// Posters that failed lately (by their cache path), at most this many.
+const MAX_POSTER_FAILED: usize = 4096;
+
+static POSTER_FAILED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether the poster at `path` failed lately; noted with `fail`.
+fn poster_failed(path: &std::path::Path, fail: bool) -> bool {
+    let mut map = POSTER_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if fail {
+        if map.len() >= MAX_POSTER_FAILED {
+            map.retain(|_, at| at.elapsed() < POSTER_FAILED_FOR);
+            if map.len() >= MAX_POSTER_FAILED {
+                map.clear();
+            }
+        }
+        map.insert(path.to_path_buf(), std::time::Instant::now());
+        return true;
+    }
+    match map.get(path) {
+        Some(at) if at.elapsed() < POSTER_FAILED_FOR => true,
+        Some(_) => {
+            map.remove(path);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Whether `content` (`msgtype`) is a video: a video message, or a file
+/// message that is one by its type or name.
+pub(crate) fn video_message(msgtype: &str, content: &Value) -> bool {
+    msgtype == "m.video"
+        || (msgtype == "m.file" && crate::ocr::video::is_video(content["info"]["mimetype"].as_str().unwrap_or_default(), Some(&content_name(content))))
+}
+
+/// Whether the server may take a frame of the video in `content`: not
+/// larger than [`MAX_FRAME_SOURCE`] by the size its sender noted.
+pub(crate) fn frame_allowed(content: &Value) -> bool {
+    content["info"]["size"].as_u64().is_none_or(|n| n <= MAX_FRAME_SOURCE)
+}
+
+/// `?thumbnail=frame`: what a video message's (or a video file message's)
+/// player shows before it plays: the sender's thumbnail when there is one,
+/// else a frame of the video by ffmpeg as Files makes its video thumbnails
+/// (capability `video_thumbs`), at most 256 px, made once and kept with the
+/// mail attachments' thumbnails ([`crate::files::mail_thumbs::chat_video_key`]).
+/// The video is fetched for it once, at most
+/// [`crate::files::mail_thumbs::PER_USER_FETCHES`] at a time per user, and
+/// only up to [`MAX_FRAME_SOURCE`]; one that failed is not tried again for
+/// [`POSTER_FAILED_FOR`]. 404 when there is none.
+async fn video_poster(data_dir: &str, user: &str, room: &str, event_id: &str, found: &MessageContent, msgtype: &str) -> Result<Response, AppError> {
+    use crate::files::{mail_thumbs, thumbs};
+    let content = &found.content;
+    let info = &content["info"];
+    if !video_message(msgtype, content) {
+        return Err(no_file());
+    }
+    let has_thumb = info["thumbnail_url"].as_str().is_some() || info["thumbnail_file"]["url"].as_str().is_some();
+    if has_thumb {
+        match fetch_bytes(&found.client.client, msgtype, content, true).await {
+            Ok((data, mime)) if media::sniff_image(&data).is_some() => return Ok(poster_response(data, &mime)),
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "Chat: a video's own thumbnail failed, a frame instead"),
+        }
+    }
+    if !crate::ocr::video::available() || !frame_allowed(content) {
+        return Err(no_file());
+    }
+    let file = content["url"].as_str().or_else(|| content["file"]["url"].as_str()).ok_or_else(no_file)?;
+    let dir = mail_thumbs::dir_for(data_dir, user).ok_or_else(no_file)?;
+    let path = dir.join(mail_thumbs::chat_video_key(room, event_id, file));
+    let cached = |t: Option<thumbs::Thumb>| t.map(|t| poster_response(t.bytes, t.mime)).ok_or_else(no_file);
+    let io = |e: std::io::Error| {
+        tracing::warn!(error = %e, "Chat: a video's poster could not be made");
+        poster_failed(&path, true);
+        AppError::InternalError("The thumbnail could not be made".into())
+    };
+    if let Some(t) = thumbs::read_cached(&path).await.map_err(io)? {
+        return cached(t);
+    }
+    if poster_failed(&path, false) {
+        return Err(no_file());
+    }
+    let _slot = mail_thumbs::fetch_slot(user).await;
+    // Made by another request while this one waited.
+    if let Some(t) = thumbs::read_cached(&path).await.map_err(io)? {
+        return cached(t);
+    }
+    let (data, mime) = fetch_bytes(&found.client.client, msgtype, content, false).await.inspect_err(|_| {
+        poster_failed(&path, true);
+    })?;
+    if data.len() as u64 > MAX_FRAME_SOURCE {
+        // Its size was not noted: none for it (remembered as made).
+        thumbs::write_cached(&path, &[]).await;
+        return Err(no_file());
+    }
+    let may_cache = || false;
+    let maker = thumbs::Maker { user, office: None, may_cache: &may_cache };
+    let fresh = !path.exists();
+    // Named as a video whatever the sender called it: the content decides.
+    let made = thumbs::thumbnail(&maker, thumbs::Source::Bytes(&data), &mime, "video.mp4", &path).await.map_err(io)?;
+    drop(data);
+    if fresh && path.exists() {
+        tokio::task::spawn_blocking(move || mail_thumbs::evict(&dir, mail_thumbs::CACHE_BYTES, mail_thumbs::MAX_ENTRIES, &path));
+    }
+    cached(made)
+}
+
+/// A poster picture: kept by the browser for an hour (a media edit may
+/// change the file).
+fn poster_response(data: Vec<u8>, mime: &str) -> Response {
+    let mut res = file_response(data, mime, "poster.jpg", false, None);
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    res
+}
+
+fn no_file() -> AppError {
+    AppError::NotFound("No such file".to_string())
+}
+
+/// A message of a joined room the user may see, with the content its file
+/// is in.
+pub(crate) struct MessageContent {
+    pub client: std::sync::Arc<crate::matrix::UserClient>,
+    /// The content shown: a media edit's new content, a kept file's noted one.
+    pub content: Value,
+    /// `m.image`, `m.file`, `m.video`, `m.audio` or `m.sticker`; `None` for
+    /// a message without a file.
+    pub msgtype: Option<String>,
+}
+
+/// The message `event_id` of the user's joined room `id`, as its file is
+/// served (not one hidden by a removal of history or of the message).
+pub(crate) async fn message_content(user: &str, id: &str, event_id: &str) -> Result<MessageContent, AppError> {
+    let (c, room) = joined(user, id).await?;
+    super::chat_actions::check_visible(user, &c, id, event_id).await?;
+    let eid = OwnedEventId::try_from(event_id).map_err(|_| AppError::BadRequest("bad event id".to_string()))?;
+    let ev = room.load_or_fetch_event(&eid, None).await.map_err(|_| no_file())?;
     let v: Value = ev.raw().deserialize_as().unwrap_or_default();
     // A deleted file the user kept (its content noted when it arrived; the
     // homeserver pruned the event's): that content.
     let kept = if v["unsigned"]["redacted_because"].is_object() || v["content"].as_object().is_some_and(|o| o.is_empty()) {
-        crate::matrix::index::kept_media(&session.user_hash, c.account, &event_id).await
+        crate::matrix::index::kept_media(user, c.account, event_id).await
     } else {
         None
     };
-    let (v, content) = match kept {
-        Some(k) => (json!({ "type": "m.room.message" }), k),
+    let (kind, content) = match kept {
+        Some(k) => (Some("m.room.message".to_string()), k),
         None => {
-            let content = v["content"].clone();
-            (v, content)
+            let content = match latest_media_edit(&c, &room, &eid).await {
+                // A placeholder the bridge later edited into the file (Google
+                // Messages sends "Waiting for attachment …" until the phone
+                // has delivered it): the edit's file, as the timeline shows it.
+                Some(edited) => edited,
+                None => v["content"].clone(),
+            };
+            (v["type"].as_str().map(str::to_string), content)
         }
     };
-    let content = &content;
-    if let Some(index) = q.preview {
-        return preview_image(&c.client, content, index).await;
-    }
-    let msgtype = match v["type"].as_str() {
-        Some("m.room.message") => content["msgtype"].as_str().filter(|t| MEDIA_TYPES.contains(t)),
-        Some("m.sticker") => Some("m.sticker"),
+    let msgtype = match kind.as_deref() {
+        Some("m.room.message") => content["msgtype"].as_str().filter(|t| MEDIA_TYPES.contains(t)).map(str::to_string),
+        Some("m.sticker") => Some("m.sticker".to_string()),
         _ => None,
-    }
-    .ok_or_else(not_found)?;
-    let (data, mime) = media::fetch(&c.client, msgtype, content, flag(&q.thumbnail)).await.map_err(|e| match e {
-        FetchError::NotFound => not_found(),
+    };
+    Ok(MessageContent { client: c, content, msgtype })
+}
+
+/// A media message's file name: `filename`, else `body`, else "file".
+pub(crate) fn content_name(content: &Value) -> String {
+    content["filename"]
+        .as_str()
+        .filter(|f| !f.is_empty())
+        .or_else(|| content["body"].as_str().filter(|b| !b.is_empty()))
+        .unwrap_or("file")
+        .to_string()
+}
+
+/// The file (or its thumbnail) of a media content, decrypted, with its type.
+pub(crate) async fn fetch_bytes(client: &matrix_sdk::Client, msgtype: &str, content: &Value, thumbnail: bool) -> Result<(Vec<u8>, String), AppError> {
+    media::fetch(client, msgtype, content, thumbnail).await.map_err(fetch_error)
+}
+
+fn fetch_error(e: FetchError) -> AppError {
+    match e {
+        FetchError::NotFound => no_file(),
         FetchError::TooLarge => AppError::Status {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             code: CHAT_FILE_TOO_LARGE,
@@ -119,15 +337,58 @@ pub async fn media(
             tracing::warn!(error = %e, "Matrix: media download failed");
             AppError::Status { status: StatusCode::BAD_GATEWAY, code: "CHAT_MEDIA_FAILED", message: "The file could not be fetched".to_string() }
         }
-    })?;
-    let name = q
-        .name
-        .as_deref()
-        .filter(|n| !n.trim().is_empty())
-        .or_else(|| content["filename"].as_str().filter(|f| !f.is_empty()))
-        .or_else(|| content["body"].as_str())
-        .unwrap_or("file");
-    Ok(file_response(data, &mime, &clean_filename(name), flag(&q.download), headers.get(header::RANGE)))
+    }
+}
+
+/// A chat file as Files saves or converts it: bytes, type, a clean name.
+pub(crate) struct ChatFile {
+    pub data: Vec<u8>,
+    pub mime: String,
+    pub name: String,
+    pub account: crate::matrix::Account,
+}
+
+/// The file of an image, file, video or audio message (not a sticker) the
+/// user may see.
+pub(crate) async fn chat_file(user: &str, id: &str, event_id: &str) -> Result<ChatFile, AppError> {
+    let found = message_content(user, id, event_id).await?;
+    let msgtype = found.msgtype.as_deref().filter(|t| MEDIA_TYPES.contains(t)).ok_or_else(no_file)?;
+    let (data, mime) = fetch_bytes(&found.client.client, msgtype, &found.content, false).await?;
+    Ok(ChatFile { data, mime, name: clean_filename(&content_name(&found.content)), account: found.client.account })
+}
+
+/// `GET /api/chat/rooms/{id}/media/{event_id}/preview.pdf`: an office file
+/// posted in a chat as PDF for the preview, through the converter (and
+/// cache) mail attachments and Files use.
+pub async fn preview_pdf(
+    Extension(session): Extension<SessionState>,
+    services: super::AppServices,
+    Path((id, event_id)): Path<(String, String)>,
+) -> Result<Response, AppError> {
+    use super::messages::office_preview::{busy, converted_pdf, pdf_stem, status as preview_status};
+    use crate::office_preview::{looks_like, office_extension};
+    let Some(converter) = services.office_preview.clone() else {
+        return Err(AppError::NotFound("Office previews are not enabled on this server".into()));
+    };
+    let Some(_slot) = converter.begin(&session.user_hash) else {
+        return Ok(busy(StatusCode::TOO_MANY_REQUESTS, "Other previews are still being converted", "5"));
+    };
+    let file = chat_file(&session.user_hash, &id, &event_id).await?;
+    let Some(ext) = office_extension(&file.mime, Some(&file.name)).filter(|e| converter.handles(e)) else {
+        return Err(preview_status(StatusCode::UNSUPPORTED_MEDIA_TYPE, "PREVIEW_UNSUPPORTED_TYPE", "Not an office document"));
+    };
+    if file.data.is_empty() {
+        return Err(preview_status(StatusCode::UNPROCESSABLE_ENTITY, "PREVIEW_UNREADABLE", "The file is empty"));
+    }
+    if file.data.len() as u64 > converter.max_bytes {
+        return Err(preview_status(StatusCode::PAYLOAD_TOO_LARGE, "PREVIEW_TOO_LARGE", "The file is too large to preview"));
+    }
+    // LibreOffice goes by the content, not the name.
+    if !looks_like(ext, &file.data) {
+        return Err(preview_status(StatusCode::UNSUPPORTED_MEDIA_TYPE, "PREVIEW_UNSUPPORTED_TYPE", "Not an office document"));
+    }
+    let stem = Some(pdf_stem(&file.name)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "file".to_string());
+    converted_pdf(&session, &services.db_pool_manager, &converter, ext, &file.data, &stem).await
 }
 
 /// Avatar thumbnail sizes the web app asks for (CSS pixels 24–48 at 1× and
@@ -417,6 +678,27 @@ pub async fn send_attachment(
     Ok(Json(json!({ "status": "sent" })).into_response())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones logged (`matrix::timing`).
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, post};
+
+    Routes::new()
+        .route("/chat/rooms/{id}/media/{event_id}", get(media))
+        .route("/chat/rooms/{id}/media/{event_id}/preview.pdf", get(preview_pdf))
+        .route("/chat/rooms/{id}/media/{event_id}/video.mp4", get(super::video_preview::chat))
+        .route("/chat/avatar", get(avatar))
+        .route(
+            "/chat/rooms/{id}/attachments",
+            post(send_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(crate::matrix::media::MAX_UPLOAD + crate::matrix::media::MAX_THUMBNAIL + 256 * 1024)),
+        )
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +714,46 @@ mod tests {
         avatar_headers(&mut h, &a);
         assert_eq!(h[header::CACHE_CONTROL], AVATAR_CACHE);
         assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn frames_are_taken_of_video_messages_and_video_files_up_to_a_size() {
+        let video = serde_json::json!({ "msgtype": "m.video", "body": "clip", "info": { "size": 1000 } });
+        assert!(video_message("m.video", &video) && frame_allowed(&video));
+        let file = serde_json::json!({ "msgtype": "m.file", "body": "IMG_0001.MOV", "info": { "mimetype": "application/octet-stream" } });
+        assert!(video_message("m.file", &file) && frame_allowed(&file), "a video sent as a file, its size not noted");
+        let pdf = serde_json::json!({ "msgtype": "m.file", "body": "a.pdf", "info": { "mimetype": "application/pdf" } });
+        assert!(!video_message("m.file", &pdf) && !video_message("m.image", &video));
+        let large = serde_json::json!({ "msgtype": "m.video", "body": "long.mp4", "info": { "size": MAX_FRAME_SOURCE + 1 } });
+        assert!(!frame_allowed(&large));
+        let edge = serde_json::json!({ "msgtype": "m.video", "body": "x.mp4", "info": { "size": MAX_FRAME_SOURCE } });
+        assert!(frame_allowed(&edge));
+    }
+
+    #[test]
+    fn a_failed_poster_is_not_tried_again_for_a_while() {
+        let path = std::path::Path::new("/nonexistent/poster-test-key");
+        assert!(!poster_failed(path, false));
+        poster_failed(path, true);
+        assert!(poster_failed(path, false));
+        POSTER_FAILED.lock().unwrap().insert(path.to_path_buf(), std::time::Instant::now() - POSTER_FAILED_FOR);
+        assert!(!poster_failed(path, false));
+    }
+
+    #[test]
+    fn a_placeholder_edited_into_a_file_serves_the_file() {
+        // Google Messages: "Waiting for attachment" first, the picture as an edit.
+        let edit = json!({"type": "m.room.message", "content": {
+            "msgtype": "m.image", "body": "* photo.jpeg",
+            "m.new_content": {"msgtype": "m.image", "body": "photo.jpeg", "url": "mxc://example.com/p", "info": {"mimetype": "image/jpeg"}},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$placeholder"}}});
+        let new = media_edit_content(&edit).expect("the edit's file");
+        assert_eq!(new["url"], "mxc://example.com/p");
+        assert!(media::source(&new).is_some());
+        // A text edit is not a file.
+        let text = json!({"content": {"m.new_content": {"msgtype": "m.text", "body": "hi"}}});
+        assert!(media_edit_content(&text).is_none());
+        assert!(media_edit_content(&json!({"content": {}})).is_none());
     }
 
     #[test]

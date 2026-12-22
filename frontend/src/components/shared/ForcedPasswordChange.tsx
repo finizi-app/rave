@@ -23,6 +23,7 @@ import { useTranslations } from "@/lib/i18n";
 export function ForcedPasswordChange() {
   const t = useTranslations("auth.mustChange");
   const tp = useTranslations("settings.password");
+  const ta = useTranslations("accounts");
   const account = useAuthStore((s) => s.accounts.find((a) => a.id === s.activeAccountId));
   const setMustChangePassword = useAuthStore((s) => s.setMustChangePassword);
   const setAccounts = useAuthStore((s) => s.setAccounts);
@@ -55,13 +56,19 @@ export function ForcedPasswordChange() {
   async function signOut() {
     try {
       await apiPost("/auth/logout", {}, await pushEndpointHeader());
+    } catch {
+      // Clear local state and go to the login page anyway, and say the
+      // server session may still be active.
+      toast.error(ta("signOutServerUnreachable"));
+    }
+    try {
       await unsubscribeThisBrowser();
     } catch {
-      // Go to the login page anyway.
+      // Local caches are cleared as far as the browser allows.
     }
     setAccounts([]);
     queryClient.clear();
-    router.push("/");
+    router.push("/?signed_out=1");
   }
 
   return (

@@ -9,7 +9,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 
-use super::{build_creds, cipher_for};
+use super::build_creds;
 use crate::auth::session::SessionState;
 use crate::db;
 use crate::error::AppError;
@@ -29,14 +29,27 @@ const MAX_STEM_CHARS: usize = 80;
 /// `.eml`. "message.eml" for an empty subject. Non-ASCII letters stay: the
 /// header carries them as `filename*` (RFC 5987) and an ASCII fallback.
 pub(crate) fn eml_filename(subject: &str) -> String {
-    let cleaned: String = subject
+    let stem = safe_stem(subject);
+    if stem.is_empty() { "message.eml".to_string() } else { format!("{stem}.eml") }
+}
+
+/// A file name stem made from `text` as [`eml_filename`] does; empty when
+/// nothing is left.
+pub(crate) fn safe_stem(text: &str) -> String {
+    let cleaned: String = text
         .chars()
         .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { ' ' } else { c })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let stem: String = collapsed.chars().take(MAX_STEM_CHARS).collect();
-    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    if stem.is_empty() { "message.eml".to_string() } else { format!("{stem}.eml") }
+    let mut stem: String = collapsed.chars().take(MAX_STEM_CHARS).collect();
+    // A cut subject ends at a whole word ("… in another" rather than "… in another f"),
+    // unless that would throw away more than half of it.
+    if collapsed.chars().count() > MAX_STEM_CHARS
+        && let Some(i) = stem.rfind(' ').filter(|&i| i >= stem.len() / 2)
+    {
+        stem.truncate(i);
+    }
+    stem.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string()
 }
 
 /// The subject from the source itself, for a message not in the cache.
@@ -57,7 +70,7 @@ pub async fn download_raw(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path((folder_id, uid)): Path<(FolderId, u32)>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = super::folder_for(&session, &folder_id)?;
 
     // The cached row gives the decoded subject and the size before fetching.
     let cached = {
@@ -111,6 +124,11 @@ mod tests {
         assert_eq!(eml_filename(&long), format!("{}.eml", "x".repeat(MAX_STEM_CHARS)));
         let long_utf8 = "å".repeat(200);
         assert_eq!(eml_filename(&long_utf8).chars().count(), MAX_STEM_CHARS + 4);
+        let subject = "[henrikekblad/rave] [Bug]: The Mail icon opens an old unread message in another folder instead of the Inbox";
+        assert_eq!(
+            eml_filename(subject),
+            "[henrikekblad rave] [Bug] The Mail icon opens an old unread message in another.eml"
+        );
     }
 
     #[test]

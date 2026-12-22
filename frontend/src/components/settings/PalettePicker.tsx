@@ -29,6 +29,7 @@ export function PalettePicker({ prefs }: { prefs: DisplayPreferences }) {
     palette: (prefs.palette ?? "rave") as PaletteId,
     accent,
     tint: (prefs.custom_tint ?? "warm") as Tint,
+    contrast: prefs.text_contrast === "high" ? "high" : "standard",
   };
 
   const choose = (next: Partial<PaletteChoice>) => {

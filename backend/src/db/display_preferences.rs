@@ -1,5 +1,48 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
 use rusqlite::Connection;
 use serde::{Deserialize, Deserializer, Serialize};
+
+/// Why a change of the display preferences was refused or failed.
+#[derive(Debug)]
+pub enum PrefsError {
+    /// A value that is not allowed: the field (for the translated message) and what was wrong.
+    Invalid { field: &'static str, message: String },
+    /// Reading or writing the database failed.
+    Db(String),
+}
+
+impl PrefsError {
+    fn invalid(field: &'static str, value: impl fmt::Display) -> Self {
+        PrefsError::Invalid { field, message: format!("Invalid {field}: {value}") }
+    }
+}
+
+impl fmt::Display for PrefsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PrefsError::Invalid { message, .. } => f.write_str(message),
+            PrefsError::Db(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PrefsError {}
+
+/// The shared database helpers still say what failed as text.
+impl From<String> for PrefsError {
+    fn from(message: String) -> Self {
+        PrefsError::Db(message)
+    }
+}
+
+/// For callers whose own errors are text.
+impl From<PrefsError> for String {
+    fn from(e: PrefsError) -> Self {
+        e.to_string()
+    }
+}
 
 /// What a swipe on a message row can do (Settings → Display, phones).
 pub const SWIPE_ACTIONS: &[&str] = &["none", "archive", "delete", "read", "star", "spam", "snooze"];
@@ -10,11 +53,22 @@ pub const READER_SWIPE_ACTIONS: &[&str] = &["none", "back", "previous", "next"];
 pub const DEFAULT_READER_SWIPE_RIGHT: &str = "back";
 pub const DEFAULT_READER_SWIPE_LEFT: &str = "next";
 /// Interface languages: "auto" follows the browser (frontend lib/i18n/languages.ts).
-pub const LANGUAGES: &[&str] = &["auto", "en", "sv", "da", "de", "es", "fi", "fr", "it", "nb", "nl", "pt"];
+pub const LANGUAGES: &[&str] = &["auto", "en", "sv", "da", "de", "es", "fi", "fr", "it", "nb", "nl", "pt", "ru"];
 pub const DEFAULT_LANGUAGE: &str = "auto";
 /// Keyboard shortcut sets (frontend lib/shortcuts/presets.ts); "off" turns them off.
 pub const KEYBOARD_SHORTCUT_SETS: &[&str] = &["gmail", "outlook", "thunderbird", "off"];
 pub const DEFAULT_KEYBOARD_SHORTCUTS: &str = "gmail";
+/// The user's own keys on top of a shortcut set (issue #39): one `user_meta`
+/// key per set, a JSON object of action → keys, so switching sets keeps each
+/// set's changes. Actions and keys are the frontend's (lib/shortcuts); the
+/// server checks only their shape and size.
+const SHORTCUTS_PREFIX: &str = "display.shortcuts.";
+/// The most actions changed in one set, keys for one action, characters in a
+/// key ("Ctrl+Shift+ArrowDown") and chords in one (a sequence such as "g i").
+pub const MAX_SHORTCUT_OVERRIDES: usize = 100;
+pub const MAX_KEYS_PER_SHORTCUT: usize = 4;
+const MAX_SHORTCUT_KEY_LEN: usize = 40;
+const MAX_SHORTCUT_CHORDS: usize = 2;
 /// Quick filter chips above the message list (frontend QuickFilterChips.tsx),
 /// in the order they are shown.
 pub const QUICK_FILTERS: &[&str] = &["unread", "flagged", "attachments"];
@@ -44,27 +98,269 @@ const META_READING_PANE_BUTTONS: &str = "display.reading_pane_buttons";
 pub const CHAT_LAYOUT_CHOICES: &[&str] = &["auto", "bubbles", "compact"];
 pub const DEFAULT_CHAT_LAYOUT: &str = "auto";
 const META_CHAT_LAYOUT: &str = "display.chat_layout";
+/// Text contrast (Settings → Appearance, issue #153): "standard", or "high",
+/// which takes all text meant to be read to WCAG AAA (7:1) with any palette.
+/// In `user_meta`.
+pub const TEXT_CONTRAST_CHOICES: &[&str] = &["standard", "high"];
+pub const DEFAULT_TEXT_CONTRAST: &str = "standard";
+const META_TEXT_CONTRAST: &str = "display.text_contrast";
 /// How long chat media stay in the server's cache after they were last
 /// opened (Settings → Chat): 30, 90 or 365 days, or "forever" (only the
 /// cache's size cap applies). In `user_meta`.
 pub const CHAT_MEDIA_RETENTION_CHOICES: &[&str] = &["30", "90", "365", "forever"];
 pub const DEFAULT_CHAT_MEDIA_RETENTION: &str = "90";
 const META_CHAT_MEDIA_RETENTION: &str = "display.chat_media_retention";
+const META_FOLDER_VIEW: &str = "display.folder_view";
+const PIN_PREFIX: &str = "display.folder_pin.";
 const META_INBOX_BY_ACCOUNT: &str = "display.inbox_by_account";
 /// Whether the people in a chat see that the user is typing (Settings →
 /// Chat, default on). In `user_meta`.
 const META_CHAT_SEND_TYPING: &str = "display.chat_send_typing";
+/// Whether WhatsApp's status updates (its "Status Broadcast" room) are in the
+/// chat list (Settings → Chat, default off; issue #152). In `user_meta`.
+const META_CHAT_STATUS_UPDATES: &str = "display.chat_status_updates";
+/// The colour of the mailbox's own mail's dot where the inbox mixes accounts
+/// (issue #85): a `fetch_accounts::colour` setting, "auto" by default. The
+/// connected accounts keep theirs in `display.account_colours` (see
+/// `fetch_accounts::colour`). In `user_meta`.
+const META_MAILBOX_COLOUR: &str = "display.mailbox_colour";
+/// The account colour dots on message rows at all (default on); off hides
+/// them and keeps every account's colour. In `user_meta`.
+const META_ACCOUNT_DOTS: &str = "display.account_dots";
+/// Task lists whose due tasks the calendar leaves out (issue #157): a comma
+/// list of task list ids. Hidden ones are kept, so a new list shows by
+/// default. In `user_meta`.
+const META_CALENDAR_HIDDEN_TASK_LISTS: &str = "calendar.hidden_task_lists";
+/// The most task lists kept hidden from the calendar.
+pub const MAX_CALENDAR_HIDDEN_TASK_LISTS: usize = 1000;
+/// Calendars and task lists hidden from the calendar view for now with the
+/// calendar's quick list (issue #171), unlike the switches in Settings, which
+/// take a calendar out of Rave: a JSON array of quick-list keys (see
+/// [`valid_calendar_quick_key`]). Hidden ones are kept, so a new calendar
+/// shows by default. In `user_meta`.
+const META_CALENDAR_QUICK_HIDDEN: &str = "calendar.quick_hidden";
+/// The most calendars kept hidden in the quick list.
+pub const MAX_CALENDAR_QUICK_HIDDEN: usize = 1000;
+/// The longest quick-list key (a Google calendar id is an address).
+const MAX_CALENDAR_QUICK_KEY: usize = 512;
+
+/// Whether `key` names a calendar or task list the quick list can hide:
+/// `rave:<calendar>` (Rave's own calendars, `calendars.id`; `rave:1` is the
+/// default V155 made from the one calendar there was before), `google:<account>:<calendar id>`, `cal:<calendar>`
+/// (CalDAV, Microsoft and subscribed calendars, as their event ids name
+/// them), `tasks:<list>`, or `share:<share>` (a calendar shared with the
+/// user, `calendar::sharing`: 32 hex digits). A key of a calendar that is
+/// gone is harmless and dropped with the next "Show all" or "Show only this".
+pub fn valid_calendar_quick_key(key: &str) -> bool {
+    let positive = |n: &str| !n.starts_with('+') && n.parse::<i64>().is_ok_and(|n| n > 0);
+    if key.len() > MAX_CALENDAR_QUICK_KEY || key.chars().any(char::is_control) {
+        return false;
+    }
+    match key.split_once(':') {
+        Some(("rave" | "cal" | "tasks", n)) => positive(n),
+        Some(("share", id)) => crate::calendar::sharing::id_shape_ok(id),
+        Some(("google", rest)) => rest.split_once(':').is_some_and(|(account, cal)| positive(account) && !cal.trim().is_empty()),
+        _ => false,
+    }
+}
+
+/// The calendars hidden in the quick list, in stored order, without repeats
+/// or junk.
+pub fn calendar_quick_hidden(conn: &Connection) -> Result<Vec<String>, String> {
+    let stored: Vec<String> = meta_get(conn, META_CALENDAR_QUICK_HIDDEN)?
+        .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+        .unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for key in stored {
+        if valid_calendar_quick_key(&key) && !out.contains(&key) && out.len() < MAX_CALENDAR_QUICK_HIDDEN {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+fn store_calendar_quick_hidden(conn: &Connection, keys: &[String]) -> Result<(), PrefsError> {
+    let value = serde_json::to_string(keys).map_err(|e| PrefsError::from(e.to_string()))?;
+    Ok(meta_set(conn, META_CALENDAR_QUICK_HIDDEN, &value)?)
+}
+
+/// Replaces the hidden calendars ("Show all", "Show only this").
+fn set_calendar_quick_hidden(conn: &Connection, keys: &[String]) -> Result<(), PrefsError> {
+    if keys.len() > MAX_CALENDAR_QUICK_HIDDEN {
+        return Err(PrefsError::invalid("calendar_quick_hidden", "too many hidden calendars"));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !valid_calendar_quick_key(key) {
+            return Err(PrefsError::invalid("calendar_quick_hidden", key.chars().take(80).collect::<String>()));
+        }
+        if !out.contains(key) {
+            out.push(key.clone());
+        }
+    }
+    store_calendar_quick_hidden(conn, &out)
+}
+
+/// Shows or hides one calendar in the quick list; the others are left as
+/// they are (two devices changing different calendars both keep theirs).
+fn set_calendar_quick_one(conn: &Connection, choice: &CalendarQuickChoice) -> Result<(), PrefsError> {
+    if !valid_calendar_quick_key(&choice.key) {
+        return Err(PrefsError::invalid("calendar_quick", choice.key.chars().take(80).collect::<String>()));
+    }
+    let mut keys = calendar_quick_hidden(conn)?;
+    let at = keys.iter().position(|k| *k == choice.key);
+    match (at, choice.shown) {
+        (Some(at), true) => {
+            keys.remove(at);
+        }
+        (None, false) => {
+            if keys.len() >= MAX_CALENDAR_QUICK_HIDDEN {
+                return Err(PrefsError::invalid("calendar_quick", "too many hidden calendars"));
+            }
+            keys.push(choice.key.clone());
+        }
+        _ => return Ok(()),
+    }
+    store_calendar_quick_hidden(conn, &keys)
+}
+
+/// The task list ids in a stored hidden list, sorted, without repeats or junk.
+fn parse_task_list_ids(value: &str) -> Vec<i64> {
+    let mut ids: Vec<i64> = value.split(',').filter_map(|p| p.trim().parse().ok()).filter(|id| *id > 0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.truncate(MAX_CALENDAR_HIDDEN_TASK_LISTS);
+    ids
+}
+
+/// The task lists whose tasks are left out of the calendar.
+pub fn calendar_hidden_task_lists(conn: &Connection) -> Result<Vec<i64>, String> {
+    Ok(meta_get(conn, META_CALENDAR_HIDDEN_TASK_LISTS)?.map(|v| parse_task_list_ids(&v)).unwrap_or_default())
+}
+
+/// Shows or hides one task list's tasks in the calendar; the others are left
+/// as they are (two devices changing different lists both keep theirs).
+fn set_calendar_task_list(conn: &Connection, choice: &CalendarTaskList) -> Result<(), PrefsError> {
+    if choice.id <= 0 {
+        return Err(PrefsError::invalid("calendar_task_list", choice.id));
+    }
+    let mut ids = calendar_hidden_task_lists(conn)?;
+    match (ids.binary_search(&choice.id), choice.shown) {
+        (Ok(at), true) => {
+            ids.remove(at);
+        }
+        (Err(at), false) => {
+            if ids.len() >= MAX_CALENDAR_HIDDEN_TASK_LISTS {
+                return Err(PrefsError::invalid("calendar_task_list", "too many hidden lists"));
+            }
+            ids.insert(at, choice.id);
+        }
+        _ => return Ok(()),
+    }
+    let value = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    Ok(meta_set(conn, META_CALENDAR_HIDDEN_TASK_LISTS, &value)?)
+}
 
 /// Checks a sender image source list ("" = none) and returns it in canonical order.
-fn normalize_sender_images(value: &str) -> Result<String, String> {
+fn normalize_sender_images(value: &str) -> Result<String, PrefsError> {
     let mut chosen = Vec::new();
     for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if !SENDER_IMAGE_SOURCES.contains(&part) {
-            return Err(format!("Invalid sender_images: {value}"));
+            return Err(PrefsError::invalid("sender_images", value));
         }
         chosen.push(part);
     }
     Ok(SENDER_IMAGE_SOURCES.iter().copied().filter(|f| chosen.contains(f)).collect::<Vec<_>>().join(","))
+}
+
+/// One set's changed actions: action → its keys ([] = no key).
+pub type ShortcutOverrides = BTreeMap<String, Vec<String>>;
+
+/// A shortcut set that can have the user's own keys (not "off").
+fn customizable_set(preset: &str) -> bool {
+    preset != "off" && KEYBOARD_SHORTCUT_SETS.contains(&preset)
+}
+
+fn valid_shortcut_action(action: &str) -> bool {
+    (1..=40).contains(&action.len()) && action.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn valid_shortcut_key(key: &str) -> bool {
+    let chords = key.split_whitespace().count();
+    !key.trim().is_empty()
+        && key.len() <= MAX_SHORTCUT_KEY_LEN
+        && !key.chars().any(char::is_control)
+        && (1..=MAX_SHORTCUT_CHORDS).contains(&chords)
+}
+
+/// The changed keys of every set that has any.
+fn shortcut_overrides(conn: &Connection) -> Result<BTreeMap<String, ShortcutOverrides>, String> {
+    let mut all = BTreeMap::new();
+    for preset in KEYBOARD_SHORTCUT_SETS.iter().copied().filter(|p| customizable_set(p)) {
+        // A value that does not read (written by hand) counts as no changes.
+        let stored = meta_get(conn, &format!("{SHORTCUTS_PREFIX}{preset}"))?
+            .and_then(|v| serde_json::from_str::<ShortcutOverrides>(&v).ok())
+            .unwrap_or_default();
+        if !stored.is_empty() {
+            all.insert(preset.to_string(), stored);
+        }
+    }
+    Ok(all)
+}
+
+/// Applies one change of a set's keys: the actions given get their new keys
+/// (or the set's own again, for null); the others are left as they are, so
+/// two devices changing different actions both keep theirs. `reset` drops
+/// the set's changes first.
+fn change_shortcut_overrides(conn: &Connection, change: &ShortcutOverridesChange) -> Result<(), PrefsError> {
+    const FIELD: &str = "shortcut_overrides";
+    if !customizable_set(&change.preset) {
+        return Err(PrefsError::invalid(FIELD, format!("unknown set {}", change.preset)));
+    }
+    for (action, keys) in &change.actions {
+        if !valid_shortcut_action(action) {
+            return Err(PrefsError::invalid(FIELD, "unknown action"));
+        }
+        let keys = keys.as_deref().unwrap_or_default();
+        if keys.len() > MAX_KEYS_PER_SHORTCUT {
+            return Err(PrefsError::invalid(FIELD, "too many keys for one action"));
+        }
+        if !keys.iter().all(|k| valid_shortcut_key(k)) {
+            return Err(PrefsError::invalid(FIELD, "invalid key"));
+        }
+    }
+    let meta_key = format!("{SHORTCUTS_PREFIX}{}", change.preset);
+    let mut stored: ShortcutOverrides = if change.reset {
+        ShortcutOverrides::new()
+    } else {
+        meta_get(conn, &meta_key)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+    };
+    for (action, keys) in &change.actions {
+        match keys {
+            Some(keys) => {
+                let mut unique: Vec<String> = Vec::with_capacity(keys.len());
+                for k in keys.iter().map(|k| k.trim().to_string()) {
+                    if !unique.contains(&k) {
+                        unique.push(k);
+                    }
+                }
+                stored.insert(action.clone(), unique);
+            }
+            None => {
+                stored.remove(action);
+            }
+        }
+    }
+    if stored.len() > MAX_SHORTCUT_OVERRIDES {
+        return Err(PrefsError::invalid(FIELD, "too many changed actions"));
+    }
+    if stored.is_empty() {
+        conn.execute("DELETE FROM user_meta WHERE key = ?1", [&meta_key])
+            .map_err(|e| PrefsError::Db(format!("Failed to update display preferences: {e}")))?;
+        return Ok(());
+    }
+    let json = serde_json::to_string(&stored).map_err(|e| PrefsError::Db(format!("Failed to update display preferences: {e}")))?;
+    Ok(meta_set(conn, &meta_key, &json)?)
 }
 
 fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>, String> {
@@ -79,6 +375,34 @@ fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     conn.execute("INSERT OR REPLACE INTO user_meta (key, value) VALUES (?1, ?2)", [key, value])
         .map(|_| ())
         .map_err(|e| format!("Failed to update display preferences: {e}"))
+}
+
+/// Each pin has its own key so independent updates from two devices merge.
+/// Only pins of folders the mailbox has are given out: a folder renamed or
+/// deleted in another mail client leaves its pin behind, and that pin must
+/// not come back on a later folder of the same name. The stale row stays
+/// (a folder list missing a folder for a moment never wipes a pin).
+fn folder_pins(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn.prepare("SELECT substr(m.key, length(?1) + 1) FROM user_meta m
+        WHERE substr(m.key, 1, length(?1)) = ?1
+          AND EXISTS (SELECT 1 FROM folders f WHERE f.name = substr(m.key, length(?1) + 1))
+        ORDER BY m.key").map_err(|e| e.to_string())?;
+    stmt.query_map([PIN_PREFIX], |r| r.get(0)).map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+pub fn delete_folder_pin(conn: &Connection, name: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM user_meta WHERE key = ?1", [format!("{PIN_PREFIX}{name}")])
+        .map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn rename_folder_pins(conn: &Connection, old: &str, new: &str, delimiter: Option<&str>) -> Result<(), String> {
+    let old_key = format!("{PIN_PREFIX}{old}");
+    let new_key = format!("{PIN_PREFIX}{new}");
+    conn.execute("UPDATE OR REPLACE user_meta SET key = ?2 || substr(key, length(?1) + 1)
+        WHERE key = ?1 OR substr(key, 1, length(?1 || ?3)) = ?1 || ?3",
+        rusqlite::params![old_key, new_key, delimiter.filter(|d| !d.is_empty())])
+        .map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// The sender image settings kept in `user_meta`, with their defaults.
@@ -97,9 +421,22 @@ fn with_meta(conn: &Connection, mut prefs: DisplayPreferences) -> Result<Display
     prefs.chat_layout = meta_get(conn, META_CHAT_LAYOUT)?
         .filter(|v| CHAT_LAYOUT_CHOICES.contains(&v.as_str()))
         .unwrap_or_else(|| DEFAULT_CHAT_LAYOUT.to_string());
+    prefs.text_contrast = meta_get(conn, META_TEXT_CONTRAST)?
+        .filter(|v| TEXT_CONTRAST_CHOICES.contains(&v.as_str()))
+        .unwrap_or_else(|| DEFAULT_TEXT_CONTRAST.to_string());
     prefs.chat_media_retention = chat_media_retention(conn)?;
+    prefs.folder_view = meta_get(conn, META_FOLDER_VIEW)?.unwrap_or_else(|| "all".into());
+    prefs.pinned_folders = folder_pins(conn)?;
     prefs.inbox_by_account = meta_get(conn, META_INBOX_BY_ACCOUNT)?.is_none_or(|v| v != "0");
     prefs.chat_send_typing = chat_send_typing(conn)?;
+    prefs.chat_status_updates = chat_status_updates(conn)?;
+    prefs.mailbox_colour = meta_get(conn, META_MAILBOX_COLOUR)?
+        .filter(|v| crate::db::fetch_accounts::colour::valid(v))
+        .unwrap_or_else(|| crate::db::fetch_accounts::colour::AUTO.to_string());
+    prefs.account_dots = meta_get(conn, META_ACCOUNT_DOTS)?.is_none_or(|v| v != "0");
+    prefs.calendar_hidden_task_lists = calendar_hidden_task_lists(conn)?;
+    prefs.calendar_quick_hidden = calendar_quick_hidden(conn)?;
+    prefs.keyboard_shortcut_overrides = shortcut_overrides(conn)?;
     Ok(prefs)
 }
 
@@ -115,6 +452,12 @@ pub fn chat_send_typing(conn: &Connection) -> Result<bool, String> {
     Ok(meta_get(conn, META_CHAT_SEND_TYPING)?.is_none_or(|v| v != "0"))
 }
 
+/// Whether status update rooms (WhatsApp's status broadcast) are shown
+/// (default off).
+pub fn chat_status_updates(conn: &Connection) -> Result<bool, String> {
+    Ok(meta_get(conn, META_CHAT_STATUS_UPDATES)?.is_some_and(|v| v == "1"))
+}
+
 /// The sender image sources chosen (see SENDER_IMAGE_SOURCES).
 pub fn sender_images(conn: &Connection) -> Result<String, String> {
     Ok(meta_get(conn, META_SENDER_IMAGES)?
@@ -124,16 +467,16 @@ pub fn sender_images(conn: &Connection) -> Result<String, String> {
 
 /// Checks a quick filter list ("" = none, otherwise a comma list of
 /// QUICK_FILTERS) and returns it in canonical order without repeats.
-fn normalize_quick_filters(value: &str) -> Result<String, String> {
+fn normalize_quick_filters(value: &str) -> Result<String, PrefsError> {
     let mut chosen = Vec::new();
     for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if !QUICK_FILTERS.contains(&part) {
-            return Err(format!("Invalid quick_filters: {value}"));
+            return Err(PrefsError::invalid("quick_filters", value));
         }
         chosen.push(part);
     }
     if !value.trim().is_empty() && chosen.is_empty() {
-        return Err(format!("Invalid quick_filters: {value}"));
+        return Err(PrefsError::invalid("quick_filters", value));
     }
     Ok(QUICK_FILTERS.iter().copied().filter(|f| chosen.contains(f)).collect::<Vec<_>>().join(","))
 }
@@ -166,6 +509,8 @@ pub struct DisplayPreferences {
     /// Accent of the custom palette (#rrggbb) and its background tone (warm/neutral/cool).
     pub custom_accent: String,
     pub custom_tint: String,
+    /// Text contrast, "standard" or "high" (see TEXT_CONTRAST_CHOICES).
+    pub text_contrast: String,
     /// Layout (V057): reading pane right, bottom or off; conversations in the
     /// list on/off; mark read after N seconds (0 = when opened, -1 = never).
     pub reading_pane: String,
@@ -178,6 +523,8 @@ pub struct DisplayPreferences {
     pub light_emails_dark: String,
     /// The keyboard shortcut set (see KEYBOARD_SHORTCUT_SETS, V086).
     pub keyboard_shortcuts: String,
+    /// The user's own keys per shortcut set (sets without changes left out).
+    pub keyboard_shortcut_overrides: BTreeMap<String, ShortcutOverrides>,
     /// The quick filter chips shown (V089): None = the default (all of
     /// QUICK_FILTERS), "" = none, otherwise a comma list of them.
     pub quick_filters: Option<String>,
@@ -196,11 +543,62 @@ pub struct DisplayPreferences {
     pub chat_layout: String,
     /// How long chat media stay cached (see CHAT_MEDIA_RETENTION_CHOICES).
     pub chat_media_retention: String,
+    /// The mail sidebar: "all" folders or "unread_pinned" (folders with
+    /// unread mail, pinned ones and their parents).
+    pub folder_view: String,
+    /// Full IMAP paths of the pinned folders, one `user_meta` key each.
+    pub pinned_folders: Vec<String>,
     /// The inbox's mail per connected account, as entries under it in the
     /// folder tree (default on).
     pub inbox_by_account: bool,
     /// The people in a chat see that the user is typing (default on).
     pub chat_send_typing: bool,
+    /// Status update rooms (WhatsApp's status broadcast) are in the chat
+    /// list (default off).
+    pub chat_status_updates: bool,
+    /// The colour of the dot on the mailbox's own mail where the inbox mixes
+    /// accounts ("auto", "none" or a colour name, see `fetch_accounts::colour`).
+    pub mailbox_colour: String,
+    /// Account colour dots on message rows (default on).
+    pub account_dots: bool,
+    /// Task lists whose tasks the calendar leaves out (none by default).
+    pub calendar_hidden_task_lists: Vec<i64>,
+    /// Calendars and task lists hidden from the calendar view with its quick
+    /// list (none by default; see [`valid_calendar_quick_key`]).
+    pub calendar_quick_hidden: Vec<String>,
+}
+
+/// A change of one shortcut set's keys (see `change_shortcut_overrides`).
+#[derive(Debug, Deserialize)]
+pub struct ShortcutOverridesChange {
+    pub preset: String,
+    /// Per action: its keys ([] = none), or null for the set's own keys again.
+    #[serde(default)]
+    pub actions: BTreeMap<String, Option<Vec<String>>>,
+    /// Drop all of the set's changes first ("Reset all").
+    #[serde(default)]
+    pub reset: bool,
+}
+
+/// One calendar to show or hide in the calendar's quick list.
+#[derive(Debug, Deserialize)]
+pub struct CalendarQuickChoice {
+    pub key: String,
+    pub shown: bool,
+}
+
+/// One task list to show in the calendar or hide from it.
+#[derive(Debug, Deserialize)]
+pub struct CalendarTaskList {
+    pub id: i64,
+    pub shown: bool,
+}
+
+/// One folder to pin or unpin in the "unread_pinned" sidebar.
+#[derive(Debug, Deserialize)]
+pub struct FolderPin {
+    pub name: String,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -233,6 +631,8 @@ pub struct UpdateDisplayPreferences {
     #[serde(default)]
     pub custom_tint: Option<String>,
     #[serde(default)]
+    pub text_contrast: Option<String>,
+    #[serde(default)]
     pub reading_pane: Option<String>,
     #[serde(default)]
     pub conversation_view: Option<bool>,
@@ -243,6 +643,9 @@ pub struct UpdateDisplayPreferences {
     pub light_emails_dark: Option<String>,
     #[serde(default)]
     pub keyboard_shortcuts: Option<String>,
+    /// Changes one set's keys; other sets and actions are left as they are.
+    #[serde(default)]
+    pub shortcut_overrides: Option<ShortcutOverridesChange>,
     /// Some(None) (JSON null) goes back to the default.
     #[serde(default, deserialize_with = "deserialize_animation_mode_field")]
     pub quick_filters: Option<Option<String>>,
@@ -263,7 +666,27 @@ pub struct UpdateDisplayPreferences {
     #[serde(default)]
     pub inbox_by_account: Option<bool>,
     #[serde(default)]
+    pub folder_view: Option<String>,
+    /// Pins or unpins one folder; other pins are left as they are.
+    #[serde(default)]
+    pub folder_pin: Option<FolderPin>,
+    #[serde(default)]
     pub chat_send_typing: Option<bool>,
+    #[serde(default)]
+    pub chat_status_updates: Option<bool>,
+    #[serde(default)]
+    pub mailbox_colour: Option<String>,
+    #[serde(default)]
+    pub account_dots: Option<bool>,
+    /// Shows or hides one task list's tasks in the calendar; other lists are left as they are.
+    #[serde(default)]
+    pub calendar_task_list: Option<CalendarTaskList>,
+    /// Shows or hides one calendar in the calendar's quick list; others are left as they are.
+    #[serde(default)]
+    pub calendar_quick: Option<CalendarQuickChoice>,
+    /// Replaces the calendars hidden in the quick list ([] shows all).
+    #[serde(default)]
+    pub calendar_quick_hidden: Option<Vec<String>>,
 }
 
 fn deserialize_animation_mode_field<'de, D>(
@@ -352,9 +775,18 @@ pub fn get_preferences(conn: &Connection) -> Result<DisplayPreferences, String> 
                 after_delete: String::new(),
                 reading_pane_buttons: String::new(),
                 chat_layout: String::new(),
+                text_contrast: String::new(),
                 chat_media_retention: String::new(),
+                folder_view: "all".into(),
+                pinned_folders: Vec::new(),
                 inbox_by_account: true,
                 chat_send_typing: true,
+                chat_status_updates: false,
+                mailbox_colour: String::new(),
+                account_dots: true,
+                calendar_hidden_task_lists: Vec::new(),
+                calendar_quick_hidden: Vec::new(),
+                keyboard_shortcut_overrides: BTreeMap::new(),
             })
         },
     );
@@ -396,9 +828,18 @@ pub fn get_preferences(conn: &Connection) -> Result<DisplayPreferences, String> 
             after_delete: String::new(),
             reading_pane_buttons: String::new(),
             chat_layout: String::new(),
+            text_contrast: String::new(),
             chat_media_retention: String::new(),
+            folder_view: "all".into(),
+            pinned_folders: Vec::new(),
             inbox_by_account: true,
             chat_send_typing: true,
+            chat_status_updates: false,
+            mailbox_colour: String::new(),
+            account_dots: true,
+            calendar_hidden_task_lists: Vec::new(),
+            calendar_quick_hidden: Vec::new(),
+            keyboard_shortcut_overrides: BTreeMap::new(),
         }),
         Err(e) => Err(format!("Failed to get display preferences: {e}")),
     }?;
@@ -410,7 +851,17 @@ pub fn get_preferences(conn: &Connection) -> Result<DisplayPreferences, String> 
 pub fn update_preferences(
     conn: &Connection,
     data: &UpdateDisplayPreferences,
-) -> Result<DisplayPreferences, String> {
+) -> Result<DisplayPreferences, PrefsError> {
+    if let Some(view) = &data.folder_view
+        && !matches!(view.as_str(), "all" | "unread_pinned")
+    {
+        return Err(PrefsError::invalid("folder_view", "unknown view"));
+    }
+    if let Some(pin) = &data.folder_pin
+        && (pin.name.is_empty() || pin.name.chars().any(char::is_control))
+    {
+        return Err(PrefsError::invalid("folder_pin", "invalid folder name"));
+    }
     // Ensure the row exists.
     conn.execute(
         // The reader swipe defaults are set here: their column defaults (V059) were swapped by V060.
@@ -418,7 +869,7 @@ pub fn update_preferences(
         "INSERT OR IGNORE INTO display_preferences (id, reader_swipe_right, reader_swipe_left, language, deep_index) VALUES (1, ?1, ?2, ?3, 1)",
         rusqlite::params![DEFAULT_READER_SWIPE_RIGHT, DEFAULT_READER_SWIPE_LEFT, DEFAULT_LANGUAGE],
     )
-    .map_err(|e| format!("Failed to ensure preferences row: {e}"))?;
+    .map_err(|e| PrefsError::Db(format!("Failed to ensure preferences row: {e}")))?;
 
     let mut sets = Vec::new();
     let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -426,7 +877,7 @@ pub fn update_preferences(
 
     if let Some(ref density) = data.density {
         if density != "compact" && density != "comfortable" {
-            return Err(format!("Invalid density: {density}"));
+            return Err(PrefsError::invalid("density", density));
         }
         sets.push(format!("density = ?{idx}"));
         values.push(Box::new(density.clone()));
@@ -434,7 +885,7 @@ pub fn update_preferences(
     }
     if let Some(ref theme) = data.theme {
         if theme != "light" && theme != "dark" && theme != "system" {
-            return Err(format!("Invalid theme: {theme}"));
+            return Err(PrefsError::invalid("theme", theme));
         }
         sets.push(format!("theme = ?{idx}"));
         values.push(Box::new(theme.clone()));
@@ -442,7 +893,7 @@ pub fn update_preferences(
     }
     if let Some(ref language) = data.language {
         if !LANGUAGES.contains(&language.as_str()) {
-            return Err(format!("Invalid language: {language}"));
+            return Err(PrefsError::invalid("language", language));
         }
         sets.push(format!("language = ?{idx}"));
         values.push(Box::new(language.clone()));
@@ -450,7 +901,7 @@ pub fn update_preferences(
     }
     if let Some(ref compose_format) = data.compose_format {
         if compose_format != "html" && compose_format != "text" {
-            return Err(format!("Invalid compose_format: {compose_format}"));
+            return Err(PrefsError::invalid("compose_format", compose_format));
         }
         sets.push(format!("compose_format = ?{idx}"));
         values.push(Box::new(compose_format.clone()));
@@ -468,7 +919,7 @@ pub fn update_preferences(
             && value != "subtle"
             && value != "off"
         {
-            return Err(format!("Invalid animation_mode: {value}"));
+            return Err(PrefsError::invalid("animation_mode", value));
         }
         sets.push(format!("animation_mode = ?{idx}"));
         values.push(Box::new(animation_mode.clone()));
@@ -476,7 +927,7 @@ pub fn update_preferences(
     }
     if let Some(ref v) = data.mobile_nav_style {
         if v != "tabs" && v != "drawer" {
-            return Err(format!("Invalid mobile_nav_style: {v}"));
+            return Err(PrefsError::invalid("mobile_nav_style", v));
         }
         sets.push(format!("mobile_nav_style = ?{idx}"));
         values.push(Box::new(v.clone()));
@@ -489,7 +940,7 @@ pub fn update_preferences(
     }
     if let Some(ref v) = data.mobile_compose {
         if v != "fab" && v != "tab" {
-            return Err(format!("Invalid mobile_compose: {v}"));
+            return Err(PrefsError::invalid("mobile_compose", v));
         }
         sets.push(format!("mobile_compose = ?{idx}"));
         values.push(Box::new(v.clone()));
@@ -503,7 +954,7 @@ pub fn update_preferences(
     ] {
         if let Some(v) = value {
             if !allowed.contains(&v.as_str()) {
-                return Err(format!("Invalid {column}: {v}"));
+                return Err(PrefsError::invalid(column, v));
             }
             sets.push(format!("{column} = ?{idx}"));
             values.push(Box::new(v.clone()));
@@ -512,7 +963,7 @@ pub fn update_preferences(
     }
     if let Some(ref v) = data.date_format {
         if v != "browser" && v != "iso" {
-            return Err(format!("Invalid date_format: {v}"));
+            return Err(PrefsError::invalid("date_format", v));
         }
         sets.push(format!("date_format = ?{idx}"));
         values.push(Box::new(v.clone()));
@@ -520,7 +971,7 @@ pub fn update_preferences(
     }
     if let Some(ref v) = data.palette {
         if !matches!(v.as_str(), "rave" | "nordic" | "forest" | "ocean" | "rose" | "graphite" | "contrast" | "custom") {
-            return Err(format!("Invalid palette: {v}"));
+            return Err(PrefsError::invalid("palette", v));
         }
         sets.push(format!("palette = ?{idx}"));
         values.push(Box::new(v.clone()));
@@ -529,7 +980,7 @@ pub fn update_preferences(
     if let Some(ref v) = data.custom_accent {
         let ok = v.len() == 7 && v.starts_with('#') && v[1..].chars().all(|c| c.is_ascii_hexdigit());
         if !ok {
-            return Err(format!("Invalid custom_accent: {v}"));
+            return Err(PrefsError::invalid("custom_accent", v));
         }
         sets.push(format!("custom_accent = ?{idx}"));
         values.push(Box::new(v.to_ascii_lowercase()));
@@ -537,7 +988,7 @@ pub fn update_preferences(
     }
     if let Some(ref v) = data.custom_tint {
         if !matches!(v.as_str(), "warm" | "neutral" | "cool") {
-            return Err(format!("Invalid custom_tint: {v}"));
+            return Err(PrefsError::invalid("custom_tint", v));
         }
         sets.push(format!("custom_tint = ?{idx}"));
         values.push(Box::new(v.clone()));
@@ -545,7 +996,7 @@ pub fn update_preferences(
     }
     if let Some(ref v) = data.reading_pane {
         if !matches!(v.as_str(), "right" | "bottom" | "off") {
-            return Err(format!("Invalid reading_pane: {v}"));
+            return Err(PrefsError::invalid("reading_pane", v));
         }
         sets.push(format!("reading_pane = ?{idx}"));
         values.push(Box::new(v.clone()));
@@ -562,14 +1013,14 @@ pub fn update_preferences(
         idx += 1;
     }
     if let Some(v) = &data.light_emails_dark {
-        let code = light_emails_dark_code(v).ok_or_else(|| format!("Invalid light_emails_dark: {v}"))?;
+        let code = light_emails_dark_code(v).ok_or_else(|| PrefsError::invalid("light_emails_dark", v))?;
         sets.push(format!("darken_light_emails = ?{idx}"));
         values.push(Box::new(code));
         idx += 1;
     }
     if let Some(v) = &data.keyboard_shortcuts {
         if !KEYBOARD_SHORTCUT_SETS.contains(&v.as_str()) {
-            return Err(format!("Invalid keyboard_shortcuts: {v}"));
+            return Err(PrefsError::invalid("keyboard_shortcuts", v));
         }
         sets.push(format!("keyboard_shortcuts = ?{idx}"));
         values.push(Box::new(v.clone()));
@@ -583,7 +1034,7 @@ pub fn update_preferences(
     }
     if let Some(v) = data.mark_read_delay {
         if !(-1..=60).contains(&v) {
-            return Err(format!("Invalid mark_read_delay: {v} (must be -1-60)"));
+            return Err(PrefsError::invalid("mark_read_delay", format!("{v} (must be -1-60)")));
         }
         sets.push(format!("mark_read_delay = ?{idx}"));
         values.push(Box::new(v));
@@ -591,7 +1042,7 @@ pub fn update_preferences(
     }
     if let Some(delay) = data.undo_send_delay {
         if !(0..=60).contains(&delay) {
-            return Err(format!("Invalid undo_send_delay: {delay} (must be 0-60)"));
+            return Err(PrefsError::invalid("undo_send_delay", format!("{delay} (must be 0-60)")));
         }
         sets.push(format!("undo_send_delay = ?{idx}"));
         values.push(Box::new(delay));
@@ -602,25 +1053,37 @@ pub fn update_preferences(
     let sender_images = data.sender_images.as_deref().map(normalize_sender_images).transpose()?;
     if let Some(v) = data.after_delete.as_deref() {
         if !AFTER_DELETE_CHOICES.contains(&v) {
-            return Err(format!("Invalid after_delete: {v}"));
+            return Err(PrefsError::invalid("after_delete", v));
         }
         meta_set(conn, META_AFTER_DELETE, v)?;
     }
     if let Some(v) = data.reading_pane_buttons.as_deref() {
         if !READING_PANE_BUTTONS_CHOICES.contains(&v) {
-            return Err(format!("Invalid reading_pane_buttons: {v}"));
+            return Err(PrefsError::invalid("reading_pane_buttons", v));
         }
         meta_set(conn, META_READING_PANE_BUTTONS, v)?;
     }
     if let Some(v) = data.chat_layout.as_deref() {
         if !CHAT_LAYOUT_CHOICES.contains(&v) {
-            return Err(format!("Invalid chat_layout: {v}"));
+            return Err(PrefsError::invalid("chat_layout", v));
         }
         meta_set(conn, META_CHAT_LAYOUT, v)?;
     }
+    if let Some(v) = data.text_contrast.as_deref() {
+        if !TEXT_CONTRAST_CHOICES.contains(&v) {
+            return Err(PrefsError::invalid("text_contrast", v));
+        }
+        meta_set(conn, META_TEXT_CONTRAST, v)?;
+    }
+    if let Some(v) = data.mailbox_colour.as_deref() {
+        if !crate::db::fetch_accounts::colour::valid(v) {
+            return Err(PrefsError::invalid("mailbox_colour", v));
+        }
+        meta_set(conn, META_MAILBOX_COLOUR, v)?;
+    }
     if let Some(v) = data.chat_media_retention.as_deref() {
         if !CHAT_MEDIA_RETENTION_CHOICES.contains(&v) {
-            return Err(format!("Invalid chat_media_retention: {v}"));
+            return Err(PrefsError::invalid("chat_media_retention", v));
         }
         meta_set(conn, META_CHAT_MEDIA_RETENTION, v)?;
     }
@@ -632,14 +1095,45 @@ pub fn update_preferences(
         (META_LIST_AVATARS_WIDE, data.list_avatars_wide),
         (META_INBOX_BY_ACCOUNT, data.inbox_by_account),
         (META_CHAT_SEND_TYPING, data.chat_send_typing),
+        (META_CHAT_STATUS_UPDATES, data.chat_status_updates),
+        (META_ACCOUNT_DOTS, data.account_dots),
     ] {
         if let Some(on) = value {
             meta_set(conn, key, if on { "1" } else { "0" })?;
         }
     }
 
+    if let Some(view) = &data.folder_view {
+        meta_set(conn, META_FOLDER_VIEW, view)?;
+    }
+    if let Some(choice) = &data.calendar_task_list {
+        set_calendar_task_list(conn, choice)?;
+    }
+    if let Some(keys) = &data.calendar_quick_hidden {
+        set_calendar_quick_hidden(conn, keys)?;
+    }
+    if let Some(choice) = &data.calendar_quick {
+        set_calendar_quick_one(conn, choice)?;
+    }
+    if let Some(change) = &data.shortcut_overrides {
+        change_shortcut_overrides(conn, change)?;
+    }
+    if let Some(pin) = &data.folder_pin {
+        if pin.pinned {
+            // A device with an old folder list may still show a deleted or renamed path.
+            let saved = conn.execute("INSERT OR REPLACE INTO user_meta (key, value)
+                SELECT ?1 || name, '1' FROM folders WHERE name = ?2",
+                rusqlite::params![PIN_PREFIX, pin.name]).map_err(|e| PrefsError::Db(format!("Failed to pin folder: {e}")))?;
+            if saved == 0 {
+                return Err(PrefsError::invalid("folder_pin", "folder no longer exists"));
+            }
+        } else {
+            delete_folder_pin(conn, &pin.name)?;
+        }
+    }
+
     if sets.is_empty() {
-        return get_preferences(conn);
+        return Ok(get_preferences(conn)?);
     }
 
     sets.push("updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')".to_string());
@@ -650,9 +1144,9 @@ pub fn update_preferences(
     let params_refs: Vec<&dyn rusqlite::types::ToSql> = values.iter().map(|v| v.as_ref()).collect();
 
     conn.execute(&sql, params_refs.as_slice())
-        .map_err(|e| format!("Failed to update display preferences: {e}"))?;
+        .map_err(|e| PrefsError::Db(format!("Failed to update display preferences: {e}")))?;
 
-    get_preferences(conn)
+    Ok(get_preferences(conn)?)
 }
 
 #[cfg(test)]
@@ -791,7 +1285,7 @@ mod tests {
                 &conn,
                 &UpdateDisplayPreferences { language: Some(bad.to_string()), ..Default::default() },
             )
-            .unwrap_err();
+            .unwrap_err().to_string();
             assert!(err.starts_with("Invalid language"), "{bad}: {err}");
         }
     }
@@ -850,7 +1344,7 @@ mod tests {
         );
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid density"));
+        assert!(result.unwrap_err().to_string().contains("Invalid density"));
     }
 
     #[test]
@@ -883,7 +1377,7 @@ mod tests {
         );
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid theme"));
+        assert!(result.unwrap_err().to_string().contains("Invalid theme"));
     }
 
     #[test]
@@ -950,7 +1444,7 @@ mod tests {
         );
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid compose_format"));
+        assert!(result.unwrap_err().to_string().contains("Invalid compose_format"));
     }
 
     #[test]
@@ -1058,7 +1552,7 @@ mod tests {
         );
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid animation_mode"));
+        assert!(result.unwrap_err().to_string().contains("Invalid animation_mode"));
     }
 
     #[test]
@@ -1182,6 +1676,64 @@ mod tests {
         assert_eq!(updated_prefs.animation_mode.as_deref(), Some("subtle"));
     }
 
+    #[test]
+    fn folder_view_and_individual_pins_follow_folder_changes() {
+        let conn = open_test_db();
+        let prefs = get_preferences(&conn).unwrap();
+        assert_eq!(prefs.folder_view, "all");
+        assert!(prefs.pinned_folders.is_empty());
+        let pin = |name: &str, pinned| update_preferences(&conn, &UpdateDisplayPreferences {
+            folder_pin: Some(FolderPin { name: name.into(), pinned }), ..Default::default()
+        }).unwrap();
+        update_preferences(&conn, &UpdateDisplayPreferences {
+            folder_view: Some("unread_pinned".into()), ..Default::default()
+        }).unwrap();
+        for name in ["Work", "Work.Customers", "Workshop", "Receipts"] {
+            crate::db::folders::insert_folder_if_new(&conn, name, Some("."), "").unwrap();
+        }
+        for name in ["Work", "Work.Customers", "Workshop", "Work.Customers"] {
+            pin(name, true);
+        }
+        conn.execute("INSERT INTO messages (uid, folder, date) VALUES (1, 'Work.Customers', '')", []).unwrap();
+        conn.execute("INSERT INTO tags (id, name) VALUES ('a','Work')", []).unwrap();
+        conn.execute("INSERT INTO message_tags (tag_id, message_uid, message_folder) VALUES ('a',1,'Work.Customers')", []).unwrap();
+        crate::db::folders::rename_folder_in_cache(&conn, "Work", "Clients").unwrap();
+        let tagged: String = conn.query_row("SELECT message_folder FROM message_tags WHERE tag_id='a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tagged, "Clients.Customers");
+        assert!(update_preferences(&conn, &UpdateDisplayPreferences {
+            folder_pin: Some(FolderPin { name: "Work".into(), pinned: true }), ..Default::default()
+        }).is_err());
+        // A second device adds a pin after the rename, using only the changed path.
+        let prefs = pin("Receipts", true);
+        assert_eq!(prefs.pinned_folders, ["Clients", "Clients.Customers", "Receipts", "Workshop"]);
+        assert_eq!(prefs.folder_view, "unread_pinned");
+        crate::db::folders::delete_folder_and_messages(&conn, "Clients").unwrap();
+        assert_eq!(pin("Workshop", false).pinned_folders, ["Clients.Customers", "Receipts"]);
+        assert!(update_preferences(&conn, &UpdateDisplayPreferences {
+            folder_view: Some("invalid".into()), ..Default::default()
+        }).is_err());
+    }
+
+    #[test]
+    fn pins_of_folders_gone_elsewhere_are_not_given_out() {
+        let conn = open_test_db();
+        for name in ["Projects", "Old"] {
+            crate::db::folders::insert_folder_if_new(&conn, name, Some("."), "").unwrap();
+        }
+        for name in ["Projects", "Old"] {
+            update_preferences(&conn, &UpdateDisplayPreferences {
+                folder_pin: Some(FolderPin { name: name.into(), pinned: true }), ..Default::default()
+            }).unwrap();
+        }
+        // Renamed in another mail client: the sync drops "Old" from the cache, the pin row stays.
+        conn.execute("DELETE FROM folders WHERE name = 'Old'", []).unwrap();
+        assert_eq!(get_preferences(&conn).unwrap().pinned_folders, ["Projects"]);
+        // The row is kept on purpose (a cache rebuilt from scratch must not lose pins),
+        // so the folder showing up again brings its pin back.
+        crate::db::folders::insert_folder_if_new(&conn, "Old", Some("."), "").unwrap();
+        assert_eq!(get_preferences(&conn).unwrap().pinned_folders, ["Old", "Projects"]);
+    }
+
     fn blank() -> UpdateDisplayPreferences {
         UpdateDisplayPreferences::default()
     }
@@ -1238,7 +1790,7 @@ mod tests {
             let prefs = update_preferences(&conn, &UpdateDisplayPreferences { reading_pane: Some(pane.to_string()), ..blank() }).unwrap();
             assert_eq!(prefs.reading_pane, pane);
         }
-        let err = update_preferences(&conn, &UpdateDisplayPreferences { reading_pane: Some("left".to_string()), ..blank() }).unwrap_err();
+        let err = update_preferences(&conn, &UpdateDisplayPreferences { reading_pane: Some("left".to_string()), ..blank() }).unwrap_err().to_string();
         assert!(err.starts_with("Invalid reading_pane"), "{err}");
         assert_eq!(get_preferences(&conn).unwrap().reading_pane, "right");
     }
@@ -1278,7 +1830,7 @@ mod tests {
             assert_eq!(prefs.mark_read_delay, delay);
         }
         for bad in [-2_i64, 61] {
-            let err = update_preferences(&conn, &UpdateDisplayPreferences { mark_read_delay: Some(bad), ..blank() }).unwrap_err();
+            let err = update_preferences(&conn, &UpdateDisplayPreferences { mark_read_delay: Some(bad), ..blank() }).unwrap_err().to_string();
             assert!(err.starts_with("Invalid mark_read_delay"), "{err}");
         }
         assert_eq!(get_preferences(&conn).unwrap().mark_read_delay, 60);
@@ -1305,9 +1857,9 @@ mod tests {
     #[test]
     fn swipe_actions_reject_unknown_values() {
         let conn = open_test_db();
-        let err = update_preferences(&conn, &UpdateDisplayPreferences { swipe_left: Some("explode".into()), ..blank() }).unwrap_err();
+        let err = update_preferences(&conn, &UpdateDisplayPreferences { swipe_left: Some("explode".into()), ..blank() }).unwrap_err().to_string();
         assert!(err.starts_with("Invalid swipe_left:"), "{err}");
-        let err = update_preferences(&conn, &UpdateDisplayPreferences { swipe_right: Some("".into()), ..blank() }).unwrap_err();
+        let err = update_preferences(&conn, &UpdateDisplayPreferences { swipe_right: Some("".into()), ..blank() }).unwrap_err().to_string();
         assert!(err.starts_with("Invalid swipe_right:"), "{err}");
         // A rejected update changes nothing.
         let prefs = get_preferences(&conn).unwrap();
@@ -1330,9 +1882,9 @@ mod tests {
         assert_eq!((prefs.swipe_right.as_str(), prefs.swipe_left.as_str()), ("read", "archive"));
 
         // A list action is not a reader action, and the other way round.
-        let err = update_preferences(&conn, &UpdateDisplayPreferences { reader_swipe_left: Some("archive".into()), ..blank() }).unwrap_err();
+        let err = update_preferences(&conn, &UpdateDisplayPreferences { reader_swipe_left: Some("archive".into()), ..blank() }).unwrap_err().to_string();
         assert!(err.starts_with("Invalid reader_swipe_left:"), "{err}");
-        let err = update_preferences(&conn, &UpdateDisplayPreferences { swipe_left: Some("next".into()), ..blank() }).unwrap_err();
+        let err = update_preferences(&conn, &UpdateDisplayPreferences { swipe_left: Some("next".into()), ..blank() }).unwrap_err().to_string();
         assert!(err.starts_with("Invalid swipe_left:"), "{err}");
         let prefs = get_preferences(&conn).unwrap();
         assert_eq!(prefs.reader_swipe_left, "none");
@@ -1380,6 +1932,77 @@ mod tests {
             assert!(update_preferences(&conn, &UpdateDisplayPreferences { keyboard_shortcuts: Some(bad.into()), ..Default::default() }).is_err(), "{bad}");
         }
         assert_eq!(get_preferences(&conn).unwrap().keyboard_shortcuts, "outlook", "a rejected value changes nothing");
+    }
+
+    fn shortcut_change(json: serde_json::Value) -> UpdateDisplayPreferences {
+        serde_json::from_value(serde_json::json!({ "shortcut_overrides": json })).unwrap()
+    }
+
+    #[test]
+    fn shortcut_overrides_are_kept_per_set_and_merge_per_action() {
+        let conn = crate::db::pool::open_test_db();
+        assert!(get_preferences(&conn).unwrap().keyboard_shortcut_overrides.is_empty());
+
+        update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "gmail", "actions": { "archive": ["y"] } }))).unwrap();
+        update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "outlook", "actions": { "archive": ["Ctrl+e"] } }))).unwrap();
+        // Another device changes another action: both stay; a repeated key is kept once.
+        let prefs = update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "gmail", "actions": { "delete": [" #", "#", "g x"], "spam": [] } }))).unwrap();
+        let gmail = &prefs.keyboard_shortcut_overrides["gmail"];
+        assert_eq!(gmail["archive"], vec!["y"]);
+        assert_eq!(gmail["delete"], vec!["#", "g x"]);
+        assert!(gmail["spam"].is_empty(), "[] keeps the action without a key");
+        assert_eq!(prefs.keyboard_shortcut_overrides["outlook"]["archive"], vec!["Ctrl+e"]);
+
+        // Switching sets leaves the changes alone.
+        let prefs = update_preferences(&conn, &UpdateDisplayPreferences { keyboard_shortcuts: Some("thunderbird".into()), ..Default::default() }).unwrap();
+        assert_eq!(prefs.keyboard_shortcut_overrides["gmail"]["archive"], vec!["y"]);
+
+        // null takes the set's own key again; reset drops the whole set.
+        let prefs = update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "gmail", "actions": { "archive": null } }))).unwrap();
+        assert!(!prefs.keyboard_shortcut_overrides["gmail"].contains_key("archive"));
+        let prefs = update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "gmail", "reset": true }))).unwrap();
+        assert!(!prefs.keyboard_shortcut_overrides.contains_key("gmail"), "an emptied set is left out");
+        assert!(prefs.keyboard_shortcut_overrides.contains_key("outlook"));
+        let stored: i64 = conn.query_row("SELECT COUNT(*) FROM user_meta WHERE key = 'display.shortcuts.gmail'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 0, "no empty row left behind");
+
+        // Reset with new keys: the set's other changes go, the new ones stay.
+        let prefs = update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "outlook", "reset": true, "actions": { "star": ["s"] } }))).unwrap();
+        assert_eq!(prefs.keyboard_shortcut_overrides["outlook"].len(), 1);
+        assert_eq!(prefs.keyboard_shortcut_overrides["outlook"]["star"], vec!["s"]);
+    }
+
+    #[test]
+    fn shortcut_overrides_refuse_bad_changes() {
+        let conn = crate::db::pool::open_test_db();
+        update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "gmail", "actions": { "archive": ["y"] } }))).unwrap();
+        let too_many_keys: Vec<String> = (0..=MAX_KEYS_PER_SHORTCUT).map(|i| format!("Alt+{i}")).collect();
+        for bad in [
+            serde_json::json!({ "preset": "off", "actions": { "archive": ["y"] } }),
+            serde_json::json!({ "preset": "vim", "actions": { "archive": ["y"] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "arch ive": ["y"] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "": ["y"] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "archive": [""] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "archive": ["  "] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "archive": ["g i x"] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "archive": ["a\u{7}"] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "archive": ["x".repeat(MAX_SHORTCUT_KEY_LEN + 1)] } }),
+            serde_json::json!({ "preset": "gmail", "actions": { "archive": too_many_keys } }),
+        ] {
+            let err = update_preferences(&conn, &shortcut_change(bad.clone())).unwrap_err();
+            assert!(matches!(err, PrefsError::Invalid { field: "shortcut_overrides", .. }), "{bad}: {err}");
+        }
+        let many: serde_json::Map<String, serde_json::Value> =
+            (0..=MAX_SHORTCUT_OVERRIDES).map(|i| (format!("action{i}"), serde_json::json!(["y"]))).collect();
+        assert!(update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "gmail", "actions": many }))).is_err());
+        let prefs = get_preferences(&conn).unwrap();
+        assert_eq!(prefs.keyboard_shortcut_overrides["gmail"].len(), 1, "a refused change writes nothing");
+
+        // A stored value that does not read counts as no changes.
+        conn.execute("UPDATE user_meta SET value = 'not json' WHERE key = 'display.shortcuts.gmail'", []).unwrap();
+        assert!(get_preferences(&conn).unwrap().keyboard_shortcut_overrides.is_empty());
+        update_preferences(&conn, &shortcut_change(serde_json::json!({ "preset": "gmail", "actions": { "star": ["s"] } }))).unwrap();
+        assert_eq!(get_preferences(&conn).unwrap().keyboard_shortcut_overrides["gmail"]["star"], vec!["s"]);
     }
 
     #[test]
@@ -1456,6 +2079,22 @@ mod tests {
     }
 
     #[test]
+    fn account_colours_default_to_automatic_dots_and_round_trip() {
+        let conn = open_test_db();
+        let prefs = get_preferences(&conn).unwrap();
+        assert_eq!((prefs.mailbox_colour.as_str(), prefs.account_dots), ("auto", true), "automatic colour, dots on");
+        let set = |u: UpdateDisplayPreferences| update_preferences(&conn, &u);
+        let prefs = set(UpdateDisplayPreferences { mailbox_colour: Some("green".into()), ..Default::default() }).unwrap();
+        assert_eq!(prefs.mailbox_colour, "green");
+        let prefs = set(UpdateDisplayPreferences { account_dots: Some(false), ..Default::default() }).unwrap();
+        assert_eq!((prefs.mailbox_colour.as_str(), prefs.account_dots), ("green", false), "dots off keeps the colour");
+        assert!(set(UpdateDisplayPreferences { mailbox_colour: Some("#00ff00".into()), ..Default::default() }).is_err());
+        assert_eq!(get_preferences(&conn).unwrap().mailbox_colour, "green", "a rejected value changes nothing");
+        let prefs = set(UpdateDisplayPreferences { mailbox_colour: Some("none".into()), account_dots: Some(true), ..Default::default() }).unwrap();
+        assert_eq!((prefs.mailbox_colour.as_str(), prefs.account_dots), ("none", true));
+    }
+
+    #[test]
     fn chat_layout_defaults_to_auto_and_is_kept_in_user_meta() {
         let conn = crate::db::pool::open_test_db();
         assert_eq!(get_preferences(&conn).unwrap().chat_layout, "auto", "per network");
@@ -1467,6 +2106,32 @@ mod tests {
         assert_eq!(get_preferences(&conn).unwrap().chat_layout, "compact", "a rejected value changes nothing");
         assert_eq!(set("bubbles").unwrap().chat_layout, "bubbles");
         assert_eq!(set("auto").unwrap().chat_layout, "auto");
+    }
+
+    #[test]
+    fn text_contrast_defaults_to_standard_and_is_kept_in_user_meta() {
+        let conn = crate::db::pool::open_test_db();
+        assert_eq!(get_preferences(&conn).unwrap().text_contrast, "standard");
+        let set = |v: &str| update_preferences(&conn, &UpdateDisplayPreferences { text_contrast: Some(v.into()), ..Default::default() });
+        assert_eq!(set("high").unwrap().text_contrast, "high");
+        let prefs = update_preferences(&conn, &UpdateDisplayPreferences { palette: Some("forest".into()), ..Default::default() }).unwrap();
+        assert_eq!(prefs.text_contrast, "high", "a palette change keeps it");
+        assert!(set("max").is_err());
+        assert_eq!(get_preferences(&conn).unwrap().text_contrast, "high", "a rejected value changes nothing");
+        assert_eq!(set("standard").unwrap().text_contrast, "standard");
+    }
+
+    #[test]
+    fn chat_status_updates_default_to_hidden_and_are_kept_in_user_meta() {
+        let conn = crate::db::pool::open_test_db();
+        assert!(!get_preferences(&conn).unwrap().chat_status_updates, "hidden by default");
+        assert!(!chat_status_updates(&conn).unwrap());
+        let set = |on: bool| update_preferences(&conn, &UpdateDisplayPreferences { chat_status_updates: Some(on), ..Default::default() });
+        assert!(set(true).unwrap().chat_status_updates);
+        let prefs = update_preferences(&conn, &UpdateDisplayPreferences { theme: Some("dark".into()), ..Default::default() }).unwrap();
+        assert!(prefs.chat_status_updates, "other updates leave it alone");
+        assert!(chat_status_updates(&conn).unwrap());
+        assert!(!set(false).unwrap().chat_status_updates);
     }
 
     #[test]
@@ -1507,5 +2172,79 @@ mod tests {
         assert_eq!(get_preferences(&conn).unwrap().reading_pane_buttons, "icons", "a rejected value changes nothing");
         assert_eq!(set("text").unwrap().reading_pane_buttons, "text");
         assert_eq!(set("auto").unwrap().reading_pane_buttons, "auto");
+    }
+
+    #[test]
+    fn calendar_task_lists_show_by_default_and_are_hidden_one_by_one() {
+        let conn = crate::db::pool::open_test_db();
+        assert!(get_preferences(&conn).unwrap().calendar_hidden_task_lists.is_empty(), "every list shows");
+        let set = |id: i64, shown: bool| update_preferences(&conn, &UpdateDisplayPreferences { calendar_task_list: Some(CalendarTaskList { id, shown }), ..Default::default() });
+        assert_eq!(set(7, false).unwrap().calendar_hidden_task_lists, [7]);
+        assert_eq!(set(3, false).unwrap().calendar_hidden_task_lists, [3, 7], "sorted, the other list kept");
+        assert_eq!(set(7, false).unwrap().calendar_hidden_task_lists, [3, 7], "hiding twice keeps one");
+        let prefs = update_preferences(&conn, &UpdateDisplayPreferences { theme: Some("dark".into()), ..Default::default() }).unwrap();
+        assert_eq!(prefs.calendar_hidden_task_lists, [3, 7], "other updates leave it alone");
+        assert_eq!(set(3, true).unwrap().calendar_hidden_task_lists, [7]);
+        assert_eq!(set(42, true).unwrap().calendar_hidden_task_lists, [7], "showing a shown list changes nothing");
+        assert!(set(0, false).is_err());
+        assert!(set(-5, false).is_err());
+        assert_eq!(calendar_hidden_task_lists(&conn).unwrap(), [7], "a rejected value changes nothing");
+    }
+
+    #[test]
+    fn calendar_quick_hidden_defaults_to_none_and_is_kept_in_user_meta() {
+        let conn = crate::db::pool::open_test_db();
+        assert!(get_preferences(&conn).unwrap().calendar_quick_hidden.is_empty(), "every calendar shows");
+        let one = |key: &str, shown: bool| {
+            update_preferences(&conn, &UpdateDisplayPreferences { calendar_quick: Some(CalendarQuickChoice { key: key.into(), shown }), ..Default::default() })
+        };
+        let all = |keys: &[&str]| {
+            update_preferences(&conn, &UpdateDisplayPreferences { calendar_quick_hidden: Some(keys.iter().map(|k| k.to_string()).collect()), ..Default::default() })
+        };
+        assert_eq!(one("cal:4", false).unwrap().calendar_quick_hidden, ["cal:4"]);
+        assert_eq!(one("google:2:holidays@group.v.calendar.google.com", false).unwrap().calendar_quick_hidden, ["cal:4", "google:2:holidays@group.v.calendar.google.com"]);
+        assert_eq!(one("cal:4", false).unwrap().calendar_quick_hidden.len(), 2, "hiding twice keeps one");
+        let prefs = update_preferences(&conn, &UpdateDisplayPreferences { theme: Some("dark".into()), ..Default::default() }).unwrap();
+        assert_eq!(prefs.calendar_quick_hidden.len(), 2, "other updates leave it alone");
+        assert_eq!(calendar_quick_hidden(&conn).unwrap(), prefs.calendar_quick_hidden, "kept in user_meta");
+        assert_eq!(one("cal:4", true).unwrap().calendar_quick_hidden, ["google:2:holidays@group.v.calendar.google.com"]);
+        let share = "share:0123456789abcdef0123456789abcdef";
+        assert_eq!(all(&["rave:1", "tasks:3", "rave:1", share]).unwrap().calendar_quick_hidden, ["rave:1", "tasks:3", share], "replaced, repeats dropped");
+        assert!(all(&[]).unwrap().calendar_quick_hidden.is_empty(), "show all");
+        for bad in ["", "rave", "rave:0", "shared:9", "share:9", "share:0123456789ABCDEF0123456789ABCDEF", "sub:2", "cal:", "cal:0", "cal:-1", "cal:x", "tasks:+3", "google:2", "google:0:x", "google:2: ", "mail:1", "cal:1\n"] {
+            assert!(one(bad, false).is_err(), "{bad:?} refused");
+            assert!(all(&[bad]).is_err(), "{bad:?} refused in a list");
+        }
+        assert!(all(&[&"x".repeat(600)]).is_err());
+        assert!(calendar_quick_hidden(&conn).unwrap().is_empty(), "a rejected value changes nothing");
+    }
+
+    #[test]
+    fn calendar_quick_hidden_is_bounded_and_ignores_junk() {
+        let conn = crate::db::pool::open_test_db();
+        meta_set(&conn, META_CALENDAR_QUICK_HIDDEN, "not json").unwrap();
+        assert!(calendar_quick_hidden(&conn).unwrap().is_empty());
+        meta_set(&conn, META_CALENDAR_QUICK_HIDDEN, r#"["cal:2","bogus","cal:2","rave:1"]"#).unwrap();
+        assert_eq!(calendar_quick_hidden(&conn).unwrap(), ["cal:2", "rave:1"]);
+        let full: Vec<String> = (1..=MAX_CALENDAR_QUICK_HIDDEN).map(|i| format!("cal:{i}")).collect();
+        meta_set(&conn, META_CALENDAR_QUICK_HIDDEN, &serde_json::to_string(&full).unwrap()).unwrap();
+        let hide = |key: &str| update_preferences(&conn, &UpdateDisplayPreferences { calendar_quick: Some(CalendarQuickChoice { key: key.into(), shown: false }), ..Default::default() });
+        assert!(hide("cal:5000").is_err(), "no more than the bound");
+        assert!(hide("cal:5").is_ok(), "an already hidden calendar is fine");
+        let too_many: Vec<String> = (1..=MAX_CALENDAR_QUICK_HIDDEN as i64 + 1).map(|i| format!("cal:{i}")).collect();
+        assert!(update_preferences(&conn, &UpdateDisplayPreferences { calendar_quick_hidden: Some(too_many), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn calendar_hidden_task_lists_are_bounded_and_ignore_junk() {
+        let conn = crate::db::pool::open_test_db();
+        meta_set(&conn, META_CALENDAR_HIDDEN_TASK_LISTS, "5,x,,-2,5,1").unwrap();
+        assert_eq!(calendar_hidden_task_lists(&conn).unwrap(), [1, 5]);
+        let full = (1..=MAX_CALENDAR_HIDDEN_TASK_LISTS as i64).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        meta_set(&conn, META_CALENDAR_HIDDEN_TASK_LISTS, &full).unwrap();
+        let hide = |id: i64| update_preferences(&conn, &UpdateDisplayPreferences { calendar_task_list: Some(CalendarTaskList { id, shown: false }), ..Default::default() });
+        assert!(hide(5000).is_err(), "no more than the bound");
+        assert!(hide(5).is_ok(), "an already hidden list is fine");
+        assert_eq!(calendar_hidden_task_lists(&conn).unwrap().len(), MAX_CALENDAR_HIDDEN_TASK_LISTS);
     }
 }

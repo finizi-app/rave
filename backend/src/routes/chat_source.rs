@@ -22,6 +22,7 @@ const FETCH: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub async fn source(Extension(session): Extension<SessionState>, Path((id, event)): Path<(String, String)>) -> Result<Response, AppError> {
     let (c, room) = joined(&session.user_hash, &id).await?;
+    super::chat_actions::check_visible(&session.user_hash, &c, &id, &event).await?;
     let eid = OwnedEventId::try_from(event.as_str()).map_err(|_| AppError::BadRequest("bad event id".to_string()))?;
     let ev = tokio::time::timeout(FETCH, room.load_or_fetch_event(&eid, None))
         .await
@@ -40,4 +41,16 @@ pub async fn source(Extension(session): Extension<SessionState>, Path((id, event
         edit = l;
     }
     Ok(Json(json!({ "event": v, "edit": edit, "encrypted": ev.encryption_info().is_some() })).into_response())
+}
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones logged (`matrix::timing`).
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::get;
+
+    Routes::new()
+        .route("/chat/rooms/{id}/events/{event_id}/source", get(source))
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
 }

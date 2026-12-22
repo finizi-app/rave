@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { FileText, File, FileImage, Mail } from "lucide-react";
 import { toBase64, type MimeFile } from "@/lib/mime";
 import { AttachmentPreviewer } from "./AttachmentPreviewer";
@@ -47,7 +47,12 @@ export function localBlobType(contentType: string): string {
  * a bar of them, each opening the attachment preview, paged through like a
  * message's attachments. Their blob: URLs are freed when the bar goes.
  */
-export function LocalFiles({ files, testId }: { files: MimeFile[]; testId?: string }) {
+export function LocalFiles({ files, testId, badge }: {
+  files: MimeFile[];
+  testId?: string;
+  /** Something shown on a file's chip (a decrypted file's own signature status). */
+  badge?: (index: number) => ReactNode;
+}) {
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const urls = useMemo(() => files.map(urlOf), [files]);
   useEffect(() => () => urls.forEach((u) => URL.revokeObjectURL(u)), [urls]);
@@ -79,6 +84,7 @@ export function LocalFiles({ files, testId }: { files: MimeFile[]; testId?: stri
               <Icon className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="max-w-[200px] truncate">{f.filename}</span>
               <span className="text-muted-foreground">({formatFileSize(f.data.length)})</span>
+              {badge?.(i)}
             </button>
           );
         })}

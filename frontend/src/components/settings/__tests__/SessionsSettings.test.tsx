@@ -4,6 +4,7 @@ import { renderWithIntl } from "@/test/intl";
 import { installFakeBridge } from "@/test/fakeNativeBridge";
 import { nativeDeviceId, setNativeDeviceId } from "@/lib/nativeBridge";
 import { SessionsSettings } from "../SessionsSettings";
+import { answerConfirm } from "@/test/confirm";
 
 const h = vi.hoisted(() => ({
   revoke: vi.fn(),
@@ -60,21 +61,21 @@ describe("SessionsSettings", () => {
     expect(screen.getByText("Push-enheter")).toBeDefined();
   });
 
-  it("signs out another session after confirming", () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  it("signs out another session after confirming", async () => {
     render(<SessionsSettings />);
     const row = screen.getAllByTestId("session-row")[1];
     fireEvent.click(within(row).getByRole("button", { name: "Sign out" }));
+    expect(await answerConfirm("Cancel")).toMatch(/^Sign out .*\? It has to sign in again/);
     expect(h.revoke).not.toHaveBeenCalled();
     fireEvent.click(within(row).getByRole("button", { name: "Sign out" }));
-    expect(confirm).toHaveBeenCalledTimes(2);
+    await answerConfirm("Sign out");
     expect(h.revoke).toHaveBeenCalledWith("bbb", expect.anything());
   });
 
-  it("signs out all other sessions", () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("signs out all other sessions", async () => {
     render(<SessionsSettings />);
     fireEvent.click(screen.getByRole("button", { name: /Sign out all other sessions/ }));
+    await answerConfirm("Sign out");
     expect(h.revokeOthers).toHaveBeenCalled();
   });
 
@@ -84,18 +85,17 @@ describe("SessionsSettings", () => {
     expect(screen.queryByRole("button", { name: /Sign out all other sessions/ })).toBeNull();
   });
 
-  it("lists push devices and removes one", () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("lists push devices and removes one", async () => {
     render(<SessionsSettings />);
     const rows = screen.getAllByTestId("push-device-row");
     expect(within(rows[0]).getByText("Chrome or Android")).toBeDefined();
     expect(within(rows[1]).getByText("This device")).toBeDefined();
     fireEvent.click(within(rows[0]).getByRole("button", { name: "Remove Chrome or Android" }));
+    await answerConfirm("Remove");
     expect(h.removeDevice).toHaveBeenCalledWith("d1", expect.anything());
   });
 
-  it("tells the app to stop when this app device is removed", () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("tells the app to stop when this app device is removed", async () => {
     h.removeDevice.mockImplementation((_id: string, opts: { onSuccess?: () => void }) => opts.onSuccess?.());
     h.devices = [
       { id: "app-other", service: "app", name: "Tablet", platform: "android", created_at: now - 500, current: false },
@@ -108,10 +108,12 @@ describe("SessionsSettings", () => {
       const rows = screen.getAllByTestId("push-device-row");
       // Another app device: no message to this app.
       fireEvent.click(within(rows[0]).getByRole("button", { name: /Remove/ }));
+      await answerConfirm("Remove");
       expect(h.removeDevice).toHaveBeenCalledWith("app-other", expect.anything());
       expect(bridge.sent.filter((m) => m.type === "push-disable")).toHaveLength(0);
       // This one: removed on the server, and the app is told.
       fireEvent.click(within(rows[1]).getByRole("button", { name: /Remove/ }));
+      await answerConfirm("Remove");
       expect(h.removeDevice).toHaveBeenCalledWith("app-this", expect.anything());
       expect(bridge.sent.filter((m) => m.type === "push-disable")).toHaveLength(1);
       expect(nativeDeviceId()).toBeNull();

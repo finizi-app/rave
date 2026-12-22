@@ -31,6 +31,101 @@ case $MAIL_FOLDERS_AUTO in no | create | subscribe) ;; *) fail "MAIL_FOLDERS_AUT
 case $MAIL_QUOTA in '' | [0-9]*[0-9KMGT]) ;; *) fail "MAIL_QUOTA is a size such as 10G, or empty for no quota" ;; esac
 case $MAIL_INBOX_DIR in */* | .*) fail "MAIL_INBOX_DIR is one directory name below the Maildir (e.g. Inbox)" ;; esac
 
+# --- Shared mailboxes (Administration → Shared mailboxes) ---------------------
+# A shared mailbox is a user nobody signs in as; its members see it under
+# shared/<mailbox>/ with their own login, with the rights Rave gives them
+# through the doveadm API (the acl plugin; no IMAP SETACL, so nobody shares
+# folders from a mail app). Read state is the mailbox's own, the same for every
+# member. Prints the settings for uid $1, gid $2, MAIL_HOME $3, MAIL_PATH $4,
+# MAIL_INBOX_DIR $5 and MAIL_LAYOUT $6; nothing (and a note) when the mail
+# path is not one per user, as with a single existing Maildir, or when a user
+# has a folder of their own named shared (the namespace would hide it). A
+# mailbox nobody was given rights to (every mailbox until one is shared)
+# behaves exactly as before. deploy/lxc/install.sh writes the same settings
+# (rave-shared.conf).
+# The Maildirs (MAIL_HOME $1, MAIL_PATH $2, MAIL_LAYOUT $3) with a folder of
+# their own named shared, or one below such a folder: the shared namespace
+# (prefix shared/) would hide it. One per line. deploy/lxc/rave-admin has the
+# same check for its layout (rave_shared_collisions).
+rave_shared_collisions() {
+  _home_glob=$(printf '%s' "$1" | sed 's/%{[^}]*}/*/g')
+  _glob=$(printf '%s' "$2" | awk -v h="$_home_glob" '{ gsub(/%[{]home[}]/, h); gsub(/%[{][^}]*[}]/, "*"); print }')
+  for _d in $_glob; do
+    [ -d "$_d" ] || continue
+    case $3 in
+      fs) if [ -d "$_d/shared" ]; then echo "$_d"; fi ;;
+      *)
+        for _f in "$_d/.shared" "$_d"/.shared.*; do
+          if [ -d "$_f" ]; then
+            echo "$_d"
+            break
+          fi
+        done
+        ;;
+    esac
+  done
+  return 0
+}
+
+rave_shared_namespace() {
+  _home=$3 _path=$4 _inbox=$5 _layout=$6
+  # The mailbox's Maildir: the user's variables become the owner's.
+  _owner_path=$(printf '%s' "$_path" | sed -e 's/%{home}/%{owner_home}/g' -e 's/%{user/%{owner_user/g')
+  case $_owner_path in
+    *%{owner_home}*) case $_home in *%{user*) ;; *) _owner_path= ;; esac ;;
+    *%{owner_user*) ;;
+    *) _owner_path= ;;
+  esac
+  if [ -z "$_owner_path" ]; then
+    echo "rave-stack dovecot: one mail path for all users (MAIL_HOME, MAIL_PATH): shared mailboxes are off" >&2
+    return 0
+  fi
+  _hidden=$(rave_shared_collisions "$_home" "$_path" "$_layout")
+  if [ -n "$_hidden" ]; then
+    {
+      echo "rave-stack dovecot: shared mailboxes are off: these Maildirs have a folder of their own named shared,"
+      echo "which the shared mailboxes (shared/...) would hide:"
+      printf '%s\n' "$_hidden" | sed 's/^/  /'
+      echo "Rename that folder (in Rave or a mail app), then restart: ./rave-stack restart dovecot"
+    } >&2
+    return 0
+  fi
+  cat <<CONF
+# Shared mailboxes: Rave decides who sees what (rave_shared_namespace in start.sh).
+mail_plugins {
+  acl = yes
+}
+acl_driver = vfile
+namespace shared {
+  type = shared
+  separator = /
+  prefix = shared/\$user/
+  mail_path = $_owner_path
+CONF
+  if [ -n "$_inbox" ]; then
+    echo "  mail_inbox_path = $_owner_path/$_inbox"
+  fi
+  cat <<CONF
+  subscriptions = no
+  list = children
+}
+# Who may see whose mailbox, so a LIST does not open every user's.
+acl_sharing_map {
+  dict file {
+    path = /srv/vmail/.rave/acl-sharing.db
+  }
+}
+# A member's IMAP process looks up the mailbox's home; with the mail user's
+# uid in the answer, it is allowed to.
+userdb passwd-file {
+  fields {
+    uid = $1
+    gid = $2
+  }
+}
+CONF
+}
+
 {
   echo "# Written by start.sh from the environment when the container starts. Edit .env, not this file."
   echo "mail_uid = $MAIL_UID"
@@ -67,6 +162,7 @@ case $MAIL_INBOX_DIR in */* | .*) fail "MAIL_INBOX_DIR is one directory name bel
     echo "}"
     echo "quota_full_tempfail = yes"
   fi
+  rave_shared_namespace "$MAIL_UID" "$MAIL_GID" "$MAIL_HOME" "$MAIL_PATH" "$MAIL_INBOX_DIR" "$MAIL_LAYOUT"
 } > /etc/dovecot/stack.conf
 
 # --- MAIL_PROXY_*: one login handed on to another IMAP server -----------------
@@ -180,6 +276,37 @@ chmod 0600 "$KEY_FILE"
 KEY=$(cat "$KEY_FILE")
 case $KEY in '' | *[!0-9a-f]*) fail "$KEY_FILE must hold the key as hex (delete it to make a new one)" ;; esac
 echo "doveadm_api_key = $KEY" >> /etc/dovecot/stack.conf
+# The shared secret Dovecot sends to Rave's internal SSO mailbox-token
+# introspection listener (HTTP Basic auth as dovecot:<secret>). Rave reads the
+# same file from the dovecot-auth volume.
+SSO_KEY_FILE=/etc/dovecot/auth/sso-introspect.key
+if [ ! -s "$SSO_KEY_FILE" ]; then
+  od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$SSO_KEY_FILE.new"
+  mv "$SSO_KEY_FILE.new" "$SSO_KEY_FILE"
+fi
+chmod 0600 "$SSO_KEY_FILE"
+SSO_KEY=$(cat "$SSO_KEY_FILE")
+case $SSO_KEY in '' | *[!0-9a-f]*) fail "$SSO_KEY_FILE must hold the key as hex (delete it to make a new one)" ;; esac
+SSO_HOST=${SSO_INTROSPECT_HOST:-rave}
+case $SSO_HOST in '' | *[!A-Za-z0-9.:-]*) fail "SSO_INTROSPECT_HOST is a host name or address, not '$SSO_HOST'" ;; esac
+SSO_PORT=${SSO_INTROSPECT_PORT:-3002}
+case $SSO_PORT in '' | *[!0-9]*) fail "SSO_INTROSPECT_PORT must be a number, not '$SSO_PORT'" ;; esac
+cat >> /etc/dovecot/stack.conf <<EOF
+# OIDC SSO mailbox sign-in: Rave issues short-lived signed mailbox tokens and
+# validates them at its internal listener; ordinary passwords keep using
+# passwd-file. XOAUTH2/OAUTHBEARER are offered only while at least one OIDC
+# provider is enabled (Rave writes /etc/dovecot/auth/sso-enabled; the watcher
+# below updates sso-mechanisms.conf and reloads Dovecot).
+!include /etc/dovecot/sso-mechanisms.conf
+oauth2 {
+  introspection_mode = post
+  introspection_url = http://dovecot:${SSO_KEY}@${SSO_HOST}:${SSO_PORT}/internal/sso/introspect
+  force_introspection = yes
+  username_attribute = username
+  active_attribute = active
+  active_value = true
+}
+EOF
 chmod 0600 /etc/dovecot/stack.conf
 umask 022
 
@@ -191,6 +318,20 @@ if [ "$(stat -c %u /srv/vmail)" = 0 ]; then
   chown "$MAIL_UID:$MAIL_GID" /srv/vmail
   chmod 0750 /srv/vmail
 fi
+
+# Only advertise XOAUTH2/OAUTHBEARER while an OIDC provider is enabled. Rave
+# maintains the marker on the shared auth volume; this watcher applies changes
+# without restarting Dovecot.
+write_sso_mechanisms() {
+  mech="plain"
+  if [ -s /etc/dovecot/auth/sso-enabled ] && grep -qx 'enabled' /etc/dovecot/auth/sso-enabled; then
+    mech="plain xoauth2 oauthbearer"
+  fi
+  printf 'auth_mechanisms = %s\n' "$mech" > /etc/dovecot/sso-mechanisms.conf.new
+  mv /etc/dovecot/sso-mechanisms.conf.new /etc/dovecot/sso-mechanisms.conf
+  printf '%s' "$mech"
+}
+write_sso_mechanisms > /etc/dovecot/sso-mechanisms.current
 
 # The sieve_before script that keeps fetched mail's read, starred and
 # answered state (dovecot.conf, "Sieve and ManageSieve"; the same script as
@@ -206,5 +347,15 @@ if header :contains "X-Rave-Flags" "flagged" { addflag "\\Flagged"; }
 if header :contains "X-Rave-Flags" "answered" { addflag "\\Answered"; }
 SIEVE
 /dovecot/bin/sievec /etc/dovecot/sieve/rave-flags.sieve || fail "the flags script (rave-flags.sieve) does not compile"
+
+(
+  while sleep 5; do
+    cur=$(write_sso_mechanisms)
+    if [ "$cur" != "$(cat /etc/dovecot/sso-mechanisms.current 2>/dev/null || true)" ]; then
+      printf '%s' "$cur" > /etc/dovecot/sso-mechanisms.current
+      doveadm reload >/dev/null 2>&1 || true
+    fi
+  done
+) &
 
 exec /dovecot/sbin/dovecot -F

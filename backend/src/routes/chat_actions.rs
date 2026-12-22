@@ -392,6 +392,7 @@ pub async fn forward(
     Json(b): Json<ForwardBody>,
 ) -> Result<Response, AppError> {
     let (c, room) = joined(&session.user_hash, &id).await?;
+    check_visible(&session.user_hash, &c, &id, &event).await?;
     let (to_client, to) = joined(&session.user_hash, &b.room).await?;
     let (_, ev) = item(&c, &room, &event).await?;
     let raw: Value = ev.latest_json().and_then(|r| r.deserialize_as().ok()).unwrap_or_default();
@@ -547,8 +548,10 @@ pub async fn save(
     Json(b): Json<SavedBody>,
 ) -> Result<Response, AppError> {
     check_ids(&b.room, &b.event_id)?;
-    // Only messages of the user's chats.
-    joined(&session.user_hash, &b.room).await?;
+    // Serialize with removals so this cannot restore an old saved entry.
+    let (c, _) = joined(&session.user_hash, &b.room).await?;
+    let _guard = crate::matrix::index::history_lock(&session.user_hash, c.account.as_str()).await;
+    check_visible(&session.user_hash, &c, &b.room, &b.event_id).await?;
     let s = Saved { room: b.room, event_id: b.event_id, saved_at: crate::matrix::now_ms() };
     db::pool::with_user_db(&pool, &session.user_hash, move |conn| write_saved(conn, &add_saved(read_saved(conn)?, s)))
         .await
@@ -572,6 +575,192 @@ pub async fn unsave(
         .await
         .map_err(AppError::InternalError)?;
     Ok(Json(json!({ "status": "ok" })).into_response())
+}
+
+pub(super) async fn check_visible(user: &str, c: &UserClient, room: &str, event: &str) -> Result<(), AppError> {
+    let histories = crate::matrix::history::for_events(user, &c.client, vec![event.into()]).await.map_err(AppError::InternalError)?;
+    if let Some(history) = histories.get(room) {
+        let not_found = || AppError::NotFound("No such message".into());
+        if !history.events.contains(event) { return Err(not_found()) }
+        let joined = super::chat::joined_room(&c.client, room)?;
+        let ev = tokio::time::timeout(SAVED_FETCH, joined.load_or_fetch_event(&event_id(event)?, None)).await
+            .map_err(|_| not_found())?.map_err(|_| not_found())?;
+        let raw: Value = ev.raw().deserialize_as().unwrap_or_default();
+        let relation = &raw["content"]["m.relates_to"];
+        if relation["rel_type"] == "m.replace" {
+            let target = relation["event_id"].as_str().ok_or_else(not_found)?;
+            if !crate::matrix::history::known(user, &joined, target).await.map_err(AppError::InternalError)? {
+                return Err(not_found());
+            }
+        }
+    }
+    if crate::matrix::index::removed(user, &c.client).await.map_err(AppError::InternalError)?.contains(&(room.into(), event.into())) {
+        return Err(AppError::NotFound("No such message".into()));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct RemoveMessages {
+    room: String,
+    event_ids: Vec<String>,
+    #[serde(default)]
+    preview: bool,
+    #[serde(default)]
+    tasks: Vec<String>,
+}
+
+fn linked_tasks(conn: &rusqlite::Connection, b: &RemoveMessages) -> rusqlite::Result<Vec<Value>> {
+    room_tasks(conn, &b.room, Some(&b.event_ids))
+}
+
+pub(super) fn clear_room_history(conn: &rusqlite::Connection, room: &str) -> Result<(), String> {
+    for task in room_tasks(conn, room, None).map_err(|e| e.to_string())? {
+        if task["reminder"] == true && let Some(id) = task["id"].as_str() {
+            crate::tasks::store::remove_task(conn, id)?;
+        }
+    }
+    let mut saved = read_saved(conn)?;
+    saved.retain(|s| s.room != room);
+    write_saved(conn, &saved)
+}
+
+fn room_tasks(conn: &rusqlite::Connection, target: &str, ids: Option<&[String]>) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare("SELECT t.id,t.title,t.notes,r.task IS NOT NULL AND NOT EXISTS (SELECT 1 FROM task_comments WHERE task_id=t.id) FROM tasks t
+        JOIN task_lists l ON l.id=t.list_id LEFT JOIN chat_reminders r ON r.task=t.id
+        WHERE l.kind='local' AND l.detached=0 AND instr(t.notes,'/mail#/chat/')>0
+        AND NOT EXISTS (SELECT 1 FROM tasks child WHERE child.parent_uid=t.uid AND child.list_id=t.list_id)")?;
+    let mut tasks = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let notes: String = row.get(2)?;
+        let Some((_, path)) = notes.trim_end().rsplit_once("/mail#/chat/") else { continue };
+        let Some((room, event)) = path.split_once('/') else { continue };
+        let decode = |s: &str| url::form_urlencoded::parse(s.as_bytes()).next().map(|p| p.0.into_owned()).unwrap_or_default();
+        if decode(room) == target && ids.is_none_or(|list| list.contains(&decode(event))) {
+            tasks.push(json!({"id": row.get::<_, String>(0)?, "title": row.get::<_, String>(1)?, "reminder": row.get::<_, bool>(3)?}));
+        }
+    }
+    Ok(tasks)
+}
+
+fn remove_local(tx: &rusqlite::Connection, identity: &str, account: &str, b: &RemoveMessages) -> Result<(), String> {
+    for id in &b.event_ids {
+        tx.execute("INSERT OR IGNORE INTO chat_removed(identity,room,event) VALUES (?,?,?)", [identity, &b.room, id]).map_err(|e| e.to_string())?;
+        db::chat_index::utd_resolved(tx, account, id)?;
+        db::chat_index::file_done(tx, account, id)?;
+        tx.execute("DELETE FROM chat_kept WHERE account=? AND room_id=? AND event_id=?", [account, &b.room, id])
+            .map_err(|e| e.to_string())?;
+    }
+    let mut saved = read_saved(tx)?;
+    saved.retain(|s| s.room != b.room || !b.event_ids.contains(&s.event_id));
+    write_saved(tx, &saved)?;
+    Ok(())
+}
+
+/// The most messages one request removes (the app sends larger selections
+/// in parts).
+pub const MAX_REMOVE: usize = 500;
+
+fn check_remove_count(n: usize) -> Result<(), AppError> {
+    if n == 0 {
+        return Err(AppError::BadRequest("No messages selected".into()));
+    }
+    if n > MAX_REMOVE {
+        return Err(AppError::BadRequest(format!("At most {MAX_REMOVE} messages can be removed at a time"))
+            .with_code(crate::error::codes::CHAT_REMOVE_TOO_MANY)
+            .with_detail(MAX_REMOVE.to_string()));
+    }
+    Ok(())
+}
+
+/// Remove the messages, and the linked private tasks that are reminders or
+/// that the user chose, in the caller's transaction. Tasks go through the
+/// task store, so task webhooks and agents hear of them.
+fn remove_with_tasks(tx: &rusqlite::Connection, identity: &str, account: &str, b: &RemoveMessages, tasks: &[Value]) -> Result<(), String> {
+    for task in tasks {
+        if let Some(id) = task["id"].as_str()
+            && (task["reminder"] == true || b.tasks.iter().any(|t| t == id))
+        {
+            crate::tasks::store::remove_task(tx, id)?;
+        }
+    }
+    remove_local(tx, identity, account, b)
+}
+
+pub async fn remove_messages(
+    Extension(session): Extension<SessionState>,
+    Extension(pool): Extension<Arc<db::pool::DbPoolManager>>,
+    Json(mut b): Json<RemoveMessages>,
+) -> Result<Response, AppError> {
+    use crate::matrix::index;
+    let user = session.user_hash.clone();
+    check_remove_count(b.event_ids.len())?;
+    b.event_ids.sort();
+    b.event_ids.dedup();
+    for id in &b.event_ids {
+        check_ids(&b.room, id)?;
+    }
+    let (c, room) = joined(&user, &b.room).await?;
+    let timeline = c.timeline(room.room_id()).await.map_err(AppError::InternalError)?;
+    let visible: std::collections::HashSet<_> = timeline.items().await.iter()
+        .filter_map(|item| item.as_event()?.event_id().map(|id| id.to_string())).collect();
+    let hidden = index::removed(&user, &c.client).await.map_err(AppError::InternalError)?;
+    let mut failed = Vec::new();
+    b.event_ids.retain(|id| {
+        let known = visible.contains(id) || hidden.contains(&(b.room.clone(), id.clone()));
+        if !known {
+            failed.push(id.clone());
+        }
+        known
+    });
+    let identity = c.client.user_id().ok_or_else(|| AppError::NotFound("No account".into()))?.to_string();
+    let account = c.account.as_str();
+    let guard = index::history_lock(&user, account).await;
+    let result = db::pool::with_user_db(&pool, &session.user_hash, move |conn| {
+        let _guard = guard;
+        let tx = db::write_tx(conn).map_err(|e| e.to_string())?;
+        let tasks = linked_tasks(&tx, &b).map_err(|e| e.to_string())?;
+        if b.preview {
+            return Ok(json!({"tasks": tasks}));
+        }
+        remove_with_tasks(&tx, &identity, account, &b, &tasks)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        // Only once the removal is stored (still under the lock): a retry
+        // finds the messages hidden and removes them from search again.
+        index::remove_indexed(&user, account, &b.room, &b.event_ids)?;
+        Ok(json!({"removed": b.event_ids, "failed": failed}))
+    }).await.map_err(AppError::InternalError)?;
+    Ok(Json(result).into_response())
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones logged (`matrix::timing`).
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, put};
+
+    Routes::new()
+        .route("/chat/rooms/{id}/events/{event_id}", put(edit).delete(redact))
+        .demo(Method::PUT, Demo::Chat)
+        .demo(Method::DELETE, Demo::Write)
+        .route("/chat/rooms/{id}/events/{event_id}/reactions", post(react).delete(unreact))
+        .demo(Method::POST, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        .route("/chat/rooms/{id}/events/{event_id}/forward", post(forward))
+        .demo(Method::POST, Demo::Chat)
+        .route("/chat/rooms/{id}/events/{event_id}/follow", post(follow))
+        .demo(Method::POST, Demo::Write)
+        .route("/chat/rooms/{id}/unread", post(unread))
+        .demo(Method::POST, Demo::Write)
+        .route("/chat/messages/remove", post(remove_messages))
+        .route("/chat/saved", get(saved).put(save).delete(unsave))
+        .demo(Method::PUT, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
 }
 
 #[cfg(test)]
@@ -627,6 +816,97 @@ mod tests {
         let profiled = json!({"type": "m.room.message", "content": {"msgtype": "m.text", "body": "hi", "com.beeper.per_message_profile": {"id": "p", "displayname": "Bank"}, "fi.mau.whatsapp.undecryptable": true}});
         assert_eq!(forward_content(&profiled).map(|f| f.1), Some(json!({"msgtype": "m.text", "body": "hi"})), "bridge markers stay behind");
         assert_eq!(forward_content(&json!({"type": "m.reaction", "content": {}})), None);
+    }
+
+    #[test]
+    fn removal_is_idempotent_and_scoped_to_the_users_room() {
+        let conn = crate::db::pool::open_test_db();
+        let b = RemoveMessages { room: "!r:example.com".into(), event_ids: vec!["$a".into(), "$b".into()], preview: false, tasks: vec![] };
+        let saved = |id: &str| Saved { room: b.room.clone(), event_id: id.into(), saved_at: 1 };
+        write_saved(&conn, &[saved("$a"), saved("$c")]).unwrap();
+        db::chat_kept::note_media(&conn, "main", &b.room, "$b", 1, "{}", 1).unwrap();
+        for _ in 0..2 {
+            remove_local(&conn, "@alice:example.com", "main", &b).unwrap();
+        }
+        let count = |identity: &str| conn.query_row("SELECT COUNT(*) FROM chat_removed WHERE identity=?", [identity], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("@alice:example.com"), 2);
+        assert_eq!(count("@bob:example.com"), 0);
+        assert!(db::chat_kept::media(&conn, "main", "$b").unwrap().is_none());
+        let saved = read_saved(&conn).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].event_id, "$c");
+    }
+
+    #[test]
+    fn removal_takes_at_most_max_remove_messages() {
+        assert!(check_remove_count(0).is_err());
+        assert!(check_remove_count(1).is_ok());
+        assert!(check_remove_count(MAX_REMOVE).is_ok());
+        let err = check_remove_count(MAX_REMOVE + 1).unwrap_err();
+        assert!(matches!(&err, AppError::Coded { code, .. } if *code == crate::error::codes::CHAT_REMOVE_TOO_MANY), "{err:?}");
+    }
+
+    #[test]
+    fn removing_linked_tasks_notes_them_for_task_webhooks() {
+        let conn = crate::db::pool::open_test_db();
+        conn.execute_batch("INSERT INTO task_lists(id,kind,name) VALUES(100,'local','Tasks');
+            INSERT INTO tasks(id,list_id,uid,raw,title,notes) VALUES
+            ('rem',100,'rem','','Reminder','https://mail.example.com/mail#/chat/!r%3Aexample.com/%24e'),
+            ('pick',100,'pick','','Chosen','https://mail.example.com/mail#/chat/!r%3Aexample.com/%24e'),
+            ('keep',100,'keep','','Kept','https://mail.example.com/mail#/chat/!r%3Aexample.com/%24e');
+            INSERT INTO chat_reminders VALUES('rem');
+            INSERT INTO webhooks(id,name,url_sealed,url_display,secret_sealed,scopes,events,created_at,updated_at)
+            VALUES('wh_1','w',x'01','https://hooks.example.com',x'02','tasks.read','task.deleted',1,1);").unwrap();
+        let b = RemoveMessages { room: "!r:example.com".into(), event_ids: vec!["$e".into()], preview: false, tasks: vec!["pick".into()] };
+        let tasks = linked_tasks(&conn, &b).unwrap();
+        remove_with_tasks(&conn, "@alice:example.com", "main", &b, &tasks).unwrap();
+        let left: Vec<String> = conn.prepare("SELECT id FROM tasks ORDER BY id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(left, ["keep"]);
+        let noted: Vec<String> = conn.prepare("SELECT task_id FROM task_hook_changes ORDER BY task_id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(noted, ["pick", "rem"]);
+    }
+
+    #[test]
+    fn private_reminders_require_review_after_editing() {
+        let conn = crate::db::pool::open_test_db();
+        conn.execute_batch("INSERT INTO task_lists(id,kind,name) VALUES(100,'local','Tasks'),(101,'matrix','Shared');
+            INSERT INTO tasks(id,list_id,uid,raw,title,notes) VALUES
+            ('a',100,'a','','Reminder','https://mail.example.com/mail#/chat/!r%3Aexample.com/%24e'),
+            ('b',101,'b','','Shared','https://mail.example.com/mail#/chat/!r%3Aexample.com/%24e');
+            INSERT INTO chat_reminders VALUES('a');").unwrap();
+        let mut b = RemoveMessages { room: "!r:example.com".into(), event_ids: vec!["$e".into()], preview: true, tasks: vec![] };
+        let tasks = linked_tasks(&conn, &b).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["reminder"], true);
+        conn.execute("UPDATE tasks SET title='Edited' WHERE id='a'", []).unwrap();
+        assert_eq!(linked_tasks(&conn, &b).unwrap()[0]["reminder"], false);
+        b.event_ids.clear();
+        assert!(linked_tasks(&conn, &b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_room_history_removes_only_saved_messages_and_private_reminders_in_that_room() {
+        let conn = db::pool::open_test_db();
+        conn.execute_batch("INSERT INTO task_lists(id,kind,name) VALUES(100,'local','Tasks'),(101,'matrix','Shared');
+            INSERT INTO tasks(id,list_id,uid,raw,title,notes) VALUES
+            ('private',100,'private','','Reminder','https://mail.example.com/mail#/chat/!r%3Aexample.com/%24a'),
+            ('other',100,'other','','Reminder','https://mail.example.com/mail#/chat/!s%3Aexample.com/%24b'),
+            ('shared',101,'shared','','Shared','https://mail.example.com/mail#/chat/!r%3Aexample.com/%24a');
+            INSERT INTO chat_reminders VALUES('private'),('other');").unwrap();
+        write_saved(&conn, &[
+            Saved { room: "!r:example.com".into(), event_id: "$a".into(), saved_at: 1 },
+            Saved { room: "!s:example.com".into(), event_id: "$b".into(), saved_at: 2 },
+        ]).unwrap();
+
+        clear_room_history(&conn, "!r:example.com").unwrap();
+
+        let tasks: Vec<String> = conn.prepare("SELECT id FROM tasks ORDER BY id").unwrap()
+            .query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(tasks, ["other", "shared"]);
+        assert_eq!(read_saved(&conn).unwrap()[0].event_id, "$b");
+        assert_eq!(read_saved(&conn).unwrap().len(), 1);
     }
 
     #[test]

@@ -5,18 +5,16 @@ use axum::{Extension, Json};
 
 use crate::auth::session::SessionState;
 use crate::db;
-use crate::db::display_preferences::UpdateDisplayPreferences;
+use crate::db::display_preferences::{PrefsError, UpdateDisplayPreferences};
 use crate::error::AppError;
 
-fn map_update_error(message: String) -> AppError {
-    // Every validation error of update_preferences starts with "Invalid <field>:";
-    // database failures start with "Failed".
-    if let Some(rest) = message.strip_prefix("Invalid ") {
-        // "Invalid <field>: <value>": the field goes along for the translated text.
-        let field = rest.split(':').next().unwrap_or_default().trim().to_string();
-        AppError::BadRequest(message).with_code(crate::error::codes::INVALID_SETTING).with_detail(field)
-    } else {
-        AppError::InternalError(message)
+fn map_update_error(err: PrefsError) -> AppError {
+    match err {
+        // The field goes along for the translated text.
+        PrefsError::Invalid { field, message } => {
+            AppError::BadRequest(message).with_code(crate::error::codes::INVALID_SETTING).with_detail(field.to_string())
+        }
+        PrefsError::Db(message) => AppError::InternalError(message),
     }
 }
 
@@ -24,12 +22,22 @@ fn map_update_error(message: String) -> AppError {
 pub async fn get_display_preferences(
     Extension(session): Extension<SessionState>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
+    Extension(server_db): Extension<Arc<db::server::ServerDb>>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
     let prefs = db::pool::with_user_db(&db_pool_manager, &session.user_hash, |conn| {
         db::display_preferences::get_preferences(conn)
     })
     .await
     .map_err(AppError::InternalError)?;
+
+    // On "auto" the interface follows the browser: its language counts for
+    // the built-in OCR's languages (ocr::langs).
+    if prefs.language == "auto"
+        && let Some(ui) = headers.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).and_then(crate::ocr::langs::from_accept_language)
+    {
+        crate::ocr::langs::note_browser_language(&server_db, &session.user_hash, ui).await;
+    }
 
     Ok(Json(prefs).into_response())
 }
@@ -43,9 +51,10 @@ pub async fn update_display_preferences(
     #[cfg(feature = "matrix")]
     let media_retention = data.chat_media_retention.is_some();
     let prefs = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        db::display_preferences::update_preferences(conn, &data)
+        Ok(db::write_atomic_typed(conn, |conn| db::display_preferences::update_preferences(conn, &data)))
     })
     .await
+    .map_err(AppError::InternalError)?
     .map_err(map_update_error)?;
 
     // Chat's media cache follows "Keep media" at once.
@@ -56,6 +65,23 @@ pub async fn update_display_preferences(
     }
 
     Ok(Json(prefs).into_response())
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::get;
+
+    Routes::new()
+        .route(
+            "/settings/display",
+            get(get_display_preferences)
+                .put(update_display_preferences),
+        )
+        .demo(Method::PUT, Demo::Write)
+        .authed()
 }
 
 #[cfg(test)]
@@ -90,11 +116,13 @@ mod tests {
             smtp_host: "smtp.example.com".to_string(),
             smtp_port: 587,
             smtp_tls: true,
+            created_at: chrono::Utc::now().timestamp_millis(),
             last_accessed: Instant::now(),
             timeout_override: None,
             folder_key: [0u8; 32],
             auth_method: Default::default(),
             sid: None,
+            local_step_up: None,
         }
     }
 
@@ -143,7 +171,7 @@ mod tests {
 
     #[test]
     fn test_map_update_error_invalid_animation_mode_returns_bad_request() {
-        let err = map_update_error("Invalid animation_mode: ultra".to_string());
+        let err = map_update_error(PrefsError::Invalid { field: "animation_mode", message: "Invalid animation_mode: ultra".to_string() });
 
         assert_eq!(err.error_code(), "INVALID_SETTING");
         assert!(matches!(err, AppError::Coded { detail: Some(ref d), .. } if d == "animation_mode"));
@@ -234,5 +262,32 @@ mod tests {
             parsed.animation_mode,
             Some(Some("medium".to_string()))
         );
+    }
+
+    #[test]
+    fn test_calendar_task_list_deserializes_and_rejects_a_string_id() {
+        let parsed: UpdateDisplayPreferences =
+            serde_json::from_value(json!({ "calendar_task_list": { "id": 4, "shown": false } }))
+                .expect("payload should deserialize");
+        let choice = parsed.calendar_task_list.expect("calendar_task_list");
+        assert_eq!((choice.id, choice.shown), (4, false));
+
+        let bad = serde_json::from_value::<UpdateDisplayPreferences>(
+            json!({ "calendar_task_list": { "id": "4,5", "shown": false } }),
+        );
+        assert!(bad.is_err(), "ids only");
+    }
+
+    #[test]
+    fn test_calendar_quick_choices_deserialize() {
+        let parsed: UpdateDisplayPreferences = serde_json::from_value(json!({
+            "calendar_quick": { "key": "cal:4", "shown": false },
+            "calendar_quick_hidden": ["rave:1", "tasks:2"]
+        }))
+        .expect("payload should deserialize");
+        let choice = parsed.calendar_quick.expect("calendar_quick");
+        assert_eq!((choice.key.as_str(), choice.shown), ("cal:4", false));
+        assert_eq!(parsed.calendar_quick_hidden.expect("calendar_quick_hidden"), ["rave:1", "tasks:2"]);
+        assert!(serde_json::from_value::<UpdateDisplayPreferences>(json!({ "calendar_quick_hidden": "rave:1" })).is_err(), "a list only");
     }
 }

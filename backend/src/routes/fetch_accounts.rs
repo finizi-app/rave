@@ -1,6 +1,7 @@
 //! Settings → Accounts → Connected accounts, the Mail service (see `crate::fetch`).
 //!
-//! - `GET /api/fetch-accounts`: the accounts (never their passwords) with status
+//! - `GET /api/fetch-accounts`: the accounts (never their passwords) with status;
+//!   `?time_zone=` (the browser's IANA zone) sets the day "fetched today" counts
 //! - `GET /api/fetch-accounts/autoconfig?email=`: find the IMAP server of an address
 //! - `POST /api/fetch-accounts/test`: log in and list folders, without saving
 //! - `POST /api/fetch-accounts`, `PUT /api/fetch-accounts/{id}`: a new account
@@ -10,10 +11,20 @@
 //! - `PUT /api/fetch-accounts/{id}/send`: send as the account's address through
 //!   its own SMTP server (the server is derived here, see `smtp::identity::account_smtp`)
 //! - `POST /api/fetch-accounts/{id}/fetch`: fetch now
-//! - `POST /api/fetch-accounts/{id}/cleanup`: preview (`execute: false`) or run a cleanup
+//! - `POST /api/fetch-accounts/{id}/cleanup`: preview (`execute: false`) or run a cleanup;
+//!   also the deletions mirrored to the source when the account has that on
+//!   (`mirror_only`: just those)
+//! - `GET /api/fetch-accounts/{id}/trash-folders`: the folders at the source
+//!   that may be picked as its trash (likely ones first), and the one it
+//!   marks `\Trash`; `PUT /api/fetch-accounts/{id}/trash-folder` (`folder`,
+//!   null to forget): pick one, for a server that marks none
 //! - `POST /api/fetch-accounts/{id}/import/estimate`: what importing the
 //!   whole account would take (Gmail only); `GET /api/fetch-accounts/{id}/import`:
 //!   its progress; `POST .../import/start`, `POST .../import/stop`
+//! - `GET /api/fetch-accounts/{id}/import/source-cleanup`: which imported
+//!   messages can be removed at the source, by folder here, and the batch
+//!   doing it; `POST .../import/source-cleanup/start` (`folders`, `token`:
+//!   the preview's, standing for the messages it showed), `POST .../import/source-cleanup/stop`
 //!
 //! - `POST /api/fetch-accounts/oauth/{provider}/start`: the provider's sign-in page
 //! - `GET /api/fetch-accounts/oauth/microsoft/callback` (and Google's through
@@ -81,22 +92,74 @@ pub struct AccountView {
     pub fetched_today: u32,
     /// Local folder fetched mail goes into (None: INBOX).
     pub deliver_folder: Option<String>,
+    /// Delete at the source too: "off", "deleted" or "trash" (see `fetch::mirror`).
+    pub mirror_deletes: String,
+    /// Why deletions are not mirrored: "no_trash" (no trash folder at the
+    /// source), "trash_missing" (the picked one is gone) or "no_move"
+    /// (neither MOVE nor UIDPLUS); `None`: nothing in the way.
+    pub mirror_blocked: Option<String>,
+    /// The folder at the source picked as its trash (the server marks none).
+    pub trash_folder: Option<String>,
+    /// The colour of the account's dot on message rows where the inbox mixes
+    /// accounts: "auto" (the browser picks one no other account has),
+    /// "none" (no dot) or a name in `db::fetch_accounts::colour::NAMED`.
+    pub colour: String,
     /// Messages left at the source because they were not delivered here
     /// (refused by the server here, or too large), and the latest reason.
     pub not_delivered: u32,
     pub last_not_delivered: Option<String>,
+    /// When the last of those was fetched (Unix seconds): the mail view warns about new ones.
+    pub last_not_delivered_at: Option<i64>,
     /// "Import the whole account": its progress (`None`: never asked for).
     pub import: Option<crate::fetch::import::ImportView>,
+    /// Imported mail being (or last) removed at the source: the batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_cleanup: Option<db::import_cleanup::Batch>,
     /// The signed-in login's own mailbox (MAIL_PROXY_LOGIN handed on to this
     /// account's login): receiving stays off, only sending.
     pub own_mailbox: bool,
 }
 
-/// Start of today, server time (Unix seconds).
-pub fn start_of_today() -> i64 {
-    use chrono::{Local, TimeZone};
-    let midnight = Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap();
-    Local.from_local_datetime(&midnight).earliest().map(|d| d.timestamp()).unwrap_or(0)
+/// The `time_zone` query of the requests that answer with "fetched today":
+/// the browser's IANA zone (e.g. `America/New_York`).
+#[derive(Debug, Default, Deserialize)]
+pub struct ZoneQuery {
+    #[serde(default)]
+    pub time_zone: Option<String>,
+}
+
+/// Start of today (Unix seconds) at `now`, in the first zone that parses:
+/// the browser's `zone`, then the user's `saved` calendar zone, then server
+/// time. The earliest instant of the local date, so a midnight a clock
+/// change skips or repeats still starts the day once.
+pub fn start_of_day(zone: Option<&str>, saved: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> i64 {
+    use chrono::Local;
+    let parse = |z: Option<&str>| z.map(str::trim).filter(|z| !z.is_empty()).and_then(|z| z.parse::<chrono_tz::Tz>().ok());
+    match parse(zone).or_else(|| parse(saved)) {
+        Some(tz) => first_instant(&tz, now.with_timezone(&tz).date_naive()),
+        None => first_instant(&Local, now.with_timezone(&Local).date_naive()),
+    }
+    .unwrap_or_else(|| now.timestamp() - 86_400)
+}
+
+/// The earliest instant of `date` in `tz`. A midnight that does not exist
+/// (a clock change at 00:00) moves to the first local time that does.
+fn first_instant<Tz: chrono::TimeZone>(tz: &Tz, date: chrono::NaiveDate) -> Option<i64> {
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    (0..=4 * 60)
+        .step_by(15)
+        .find_map(|m| tz.from_local_datetime(&(midnight + chrono::Duration::minutes(m))).earliest())
+        .map(|d| d.timestamp())
+}
+
+/// Start of the day at `now` for the user's browser `zone`, else the zone
+/// their calendar saved (see [`start_of_day`]).
+fn start_of_today(c: &rusqlite::Connection, zone: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> i64 {
+    let saved = match zone.and_then(|z| z.trim().parse::<chrono_tz::Tz>().ok()) {
+        Some(_) => None,
+        None => db::calendar::saved_time_zone(c),
+    };
+    start_of_day(zone, saved.as_deref(), now)
 }
 
 pub fn view(a: FetchAccount, fetched_today: u32, not_delivered: (u32, Option<String>)) -> AccountView {
@@ -123,9 +186,15 @@ pub fn view(a: FetchAccount, fetched_today: u32, not_delivered: (u32, Option<Str
         last_cleanup_moved: a.last_cleanup_moved,
         fetched_today,
         deliver_folder: a.deliver_folder,
+        mirror_deletes: a.mirror_deletes,
+        mirror_blocked: a.mirror_blocked,
+        trash_folder: a.trash_folder,
+        colour: a.colour.unwrap_or_else(|| db::fetch_accounts::colour::AUTO.to_string()),
         not_delivered: not_delivered.0,
         last_not_delivered: not_delivered.1,
+        last_not_delivered_at: None,
         import: None,
+        source_cleanup: None,
     }
 }
 
@@ -134,18 +203,21 @@ fn daily_bytes() -> u64 {
     crate::fetch::global().map(|s| s.import_daily_bytes).unwrap_or(crate::fetch::import::DEFAULT_DAILY_BYTES)
 }
 
-/// The user's accounts with today's counts.
-pub async fn list_views(dbm: &db::pool::DbPoolManager, user_hash: &str) -> Result<Vec<AccountView>, String> {
-    let since = start_of_today();
+/// The user's accounts with today's counts; `zone`: the browser's time
+/// zone, whose midnight starts "today" (see [`start_of_day`]).
+pub async fn list_views(dbm: &db::pool::DbPoolManager, user_hash: &str, zone: Option<String>) -> Result<Vec<AccountView>, String> {
     let (daily, now) = (daily_bytes(), crate::fetch::now());
     db::pool::with_user_db(dbm, user_hash, move |c| {
+        let since = start_of_today(c, zone.as_deref(), chrono::Utc::now());
         Ok(db::fetch_accounts::list_accounts(c)?
             .into_iter()
             .map(|a| {
                 let n = db::fetch_accounts::fetched_since(c, a.id, since);
                 let nd = db::fetch_accounts::not_delivered(c, a.id);
                 let import = crate::fetch::import::view(c, a.id, daily, now).unwrap_or(None);
-                AccountView { import, ..view(a, n, nd) }
+                let source_cleanup = db::import_cleanup::get(c, a.id).unwrap_or(None);
+                let last_not_delivered_at = if nd.0 > 0 { db::fetch_accounts::last_not_delivered_at(c, a.id) } else { None };
+                AccountView { import, source_cleanup, last_not_delivered_at, ..view(a, n, nd) }
             })
             .collect())
     })
@@ -169,20 +241,21 @@ pub async fn list(
     Extension(session): Extension<SessionState>,
     Extension(fetch): Fetch,
     services: super::AppServices,
+    axum::extract::Query(zone): axum::extract::Query<ZoneQuery>,
 ) -> Result<Response, AppError> {
     if fetch.is_none() && services.config.demo.mode {
-        let accounts = list_views(&services.db_pool_manager, &session.user_hash).await.map_err(AppError::InternalError)?;
+        let accounts = list_views(&services.db_pool_manager, &session.user_hash, zone.time_zone).await.map_err(AppError::InternalError)?;
         return Ok(Json(ListResponse { accounts, lmtp: false, allow_plain: false, oauth: Vec::new() }).into_response());
     }
     let svc = service(fetch)?;
     note(&svc, &session);
-    let accounts = list_views(&svc.db, &session.user_hash).await.map_err(AppError::InternalError)?;
+    let accounts = list_views(&svc.db, &session.user_hash, zone.time_zone).await.map_err(AppError::InternalError)?;
     let oauth = svc.oauth.iter().map(|p| p.id).collect();
     Ok(Json(ListResponse { accounts, lmtp: svc.lmtp.is_some(), allow_plain: svc.allow_plain, oauth }).into_response())
 }
 
 /// What the settings form sends.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AccountInput {
     #[serde(default)]
     pub name: String,
@@ -208,6 +281,10 @@ pub struct AccountInput {
     /// Local folder fetched mail goes into (empty / None: INBOX).
     #[serde(default)]
     pub deliver_folder: Option<String>,
+    /// Delete at the source too: "off", "deleted" or "trash"; omitted keeps
+    /// the saved level (off for a new account).
+    #[serde(default)]
+    pub mirror_deletes: Option<String>,
     /// New accounts: also send through the account as its address.
     #[serde(default)]
     pub send: bool,
@@ -260,6 +337,9 @@ fn fields(svc: &FetchService, input: &AccountInput, local_login: &str) -> Result
         return Err(invalid("backfill_days"));
     }
     let deliver_folder = deliver_folder(input.deliver_folder.as_deref()).ok_or_else(|| invalid("deliver_folder"))?;
+    if input.mirror_deletes.as_deref().is_some_and(|l| !db::fetch_accounts::mirror::valid(l)) {
+        return Err(invalid("mirror_deletes"));
+    }
     let own_mailbox = svc.is_own_mailbox(local_login, &username);
     Ok(AccountFields {
         name,
@@ -276,6 +356,7 @@ fn fields(svc: &FetchService, input: &AccountInput, local_login: &str) -> Result
         backfill_days: input.backfill_days,
         local_login: local_login.to_string(),
         deliver_folder,
+        mirror_deletes: input.mirror_deletes.clone(),
     })
 }
 
@@ -286,7 +367,11 @@ pub fn deliver_folder(given: Option<&str>) -> Option<Option<String>> {
     if f.is_empty() || f.eq_ignore_ascii_case("INBOX") {
         return Some(None);
     }
-    let ok = f.chars().count() <= 200 && !f.chars().any(|c| c.is_control() || c == '*' || c == '%') && !f.starts_with(['/', '.']);
+    // Never a shared mailbox's folder: an account's mail is the user's own.
+    let ok = f.chars().count() <= 200
+        && !f.chars().any(|c| c.is_control() || c == '*' || c == '%')
+        && !f.starts_with(['/', '.'])
+        && !crate::shared_mailbox::is_shared(f);
     ok.then(|| Some(f.to_string()))
 }
 
@@ -328,6 +413,19 @@ async fn try_login(svc: &FetchService, login: &RemoteLogin) -> Result<TestResult
         trash_folder: trash,
         all_mail: folders.iter().any(|f| f.has("\\All") && sources.contains(&f.name)),
     })
+}
+
+impl std::fmt::Debug for AccountInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountInput")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -598,9 +696,9 @@ async fn set_send(
     };
     let settings = account_send_settings(account, first, asked).await?;
     // Log in once before it is saved.
-    let ip = crate::smtp::identity::check_server(&settings.host, settings.port, config.fetch_allow_private_hosts).await?;
+    let addrs = crate::smtp::identity::check_server(&settings.host, settings.port, config.fetch_allow_private_hosts).await?;
     let mut creds = crate::smtp::identity::credentials_from(&settings, &user, Some(svc.as_ref())).await?;
-    crate::smtp::identity::pin(&mut creds, ip)?;
+    crate::smtp::identity::pin(&mut creds, addrs.as_deref())?;
     smtp.test_login(&creds).await.map_err(super::send::send_error)?;
     db::pool::with_user_db(&svc.db, &user, move |c| {
         for identity_id in identities {
@@ -654,10 +752,12 @@ pub async fn send(
 }
 
 /// `PUT /api/fetch-accounts/{id}`: a new password or server is tried first.
+/// `?time_zone=` as for the list, so the answer counts today the same way.
 pub async fn update(
     Extension(session): Extension<SessionState>,
     Extension(fetch): Fetch,
     Path(id): Path<i64>,
+    axum::extract::Query(zone): axum::extract::Query<ZoneQuery>,
     Json(input): Json<AccountInput>,
 ) -> Result<Response, AppError> {
     let svc = service(fetch)?;
@@ -687,13 +787,16 @@ pub async fn update(
     // classified again (after the rename, under the new name).
     let readdressed = !f.username.eq_ignore_ascii_case(&old.username)
         || f.deliver_folder.as_deref().filter(|d| !d.is_empty()) != old.deliver_folder.as_deref().filter(|d| !d.is_empty());
+    // One write: the settings and the cached mail that follows them.
     db::pool::with_user_db(&svc.db, &session.user_hash, move |c| {
-        db::fetch_accounts::update_account(c, id, &f, sealed.as_deref(), now)?;
-        db::messages::rename_fetched_from(c, &renamed.0, &renamed.1)?;
-        if readdressed {
-            crate::fetch::source::reclassify(c, &[&renamed.1])?;
-        }
-        Ok(())
+        db::write_atomic(c, |c| {
+            db::fetch_accounts::update_account(c, id, &f, sealed.as_deref(), now)?;
+            db::messages::rename_fetched_from(c, &renamed.0, &renamed.1)?;
+            if readdressed {
+                crate::fetch::source::reclassify(c, &[&renamed.1])?;
+            }
+            Ok(())
+        })
     })
         .await
         .map_err(AppError::InternalError)?;
@@ -702,22 +805,24 @@ pub async fn update(
     }
     svc.accounts_changed(&session.user_hash).await;
     let account = svc.load(&session.user_hash, id).await?;
-    let since = start_of_today();
     let daily = daily_bytes();
-    let (today, nd, import) = db::pool::with_user_db(&svc.db, &session.user_hash, move |c| {
+    let (today, nd, import, source_cleanup) = db::pool::with_user_db(&svc.db, &session.user_hash, move |c| {
         Ok((
-            db::fetch_accounts::fetched_since(c, id, since),
+            db::fetch_accounts::fetched_since(c, id, start_of_today(c, zone.time_zone.as_deref(), chrono::Utc::now())),
             db::fetch_accounts::not_delivered(c, id),
             crate::fetch::import::view(c, id, daily, now).unwrap_or(None),
+            db::import_cleanup::get(c, id).unwrap_or(None),
         ))
     })
     .await
-    .unwrap_or((0, (0, None), None));
-    Ok(Json(AccountView { import, ..view(account, today, nd) }).into_response())
+    .unwrap_or((0, (0, None), None, None));
+    Ok(Json(AccountView { import, source_cleanup, ..view(account, today, nd) }).into_response())
 }
 
-/// `POST /api/fetch-accounts/{id}/import/estimate`: messages, size and days
-/// (Gmail only; `FETCH_IMPORT_NOT_GMAIL`, `FETCH_IMPORT_NO_ALL_MAIL`).
+/// `POST /api/fetch-accounts/{id}/import/estimate`: messages, size and days.
+/// Gmail: All Mail (`kind` gmail; `FETCH_IMPORT_NO_ALL_MAIL` when it is
+/// hidden); any other IMAP server: its folders, each with where it goes
+/// here, its messages and whether it is chosen (`kind` folders).
 pub async fn import_estimate(
     Extension(session): Extension<SessionState>,
     Extension(fetch): Fetch,
@@ -743,15 +848,61 @@ pub async fn import_status(
     Ok(Json(v).into_response())
 }
 
-/// `POST /api/fetch-accounts/{id}/import/start`: start, or resume after Stop.
+/// What `import/start` may say (an empty body: resume as it was).
+#[derive(Debug, Deserialize, Default)]
+pub struct ImportStartBody {
+    /// Any IMAP server but Gmail: the source folders (as the estimate
+    /// listed them) and whether each is to be imported; makes the job a
+    /// folders import.
+    #[serde(default)]
+    pub folders: Option<Vec<ImportFolderChoice>>,
+    /// Where the source's own folders go here (a folder name; none: at the top).
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportFolderChoice {
+    pub name: String,
+    pub chosen: bool,
+}
+
+/// Most folders one start may list, and the longest prefix.
+const MAX_IMPORT_FOLDERS: usize = 10_000;
+const MAX_IMPORT_PREFIX: usize = 200;
+
+/// `POST /api/fetch-accounts/{id}/import/start`: start, or resume after Stop;
+/// with `folders`, the import of those folders (any IMAP server).
 pub async fn import_start(
     Extension(session): Extension<SessionState>,
     Extension(fetch): Fetch,
     Path(id): Path<i64>,
+    body: axum::body::Bytes,
 ) -> Result<Response, AppError> {
     let svc = service(fetch)?;
     note(&svc, &session);
-    svc.import_start(&session.user_hash, id).await?;
+    let body: ImportStartBody = if body.iter().all(u8::is_ascii_whitespace) {
+        ImportStartBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| AppError::BadRequest("Invalid request body".into()))?
+    };
+    let folders = match body.folders {
+        Some(list) => {
+            let prefix = body.prefix.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+            if list.len() > MAX_IMPORT_FOLDERS
+                || list.iter().any(|f| f.name.is_empty() || f.name.len() > 1000 || f.name.chars().any(char::is_control))
+                || prefix.as_ref().is_some_and(|p| p.len() > MAX_IMPORT_PREFIX || p.chars().any(char::is_control))
+            {
+                return Err(invalid("folders"));
+            }
+            Some(db::fetch_import::FolderChoices { folders: list.into_iter().map(|f| (f.name, f.chosen)).collect(), prefix })
+        }
+        None => None,
+    };
+    match folders {
+        Some(f) => svc.import_start_with(&session.user_hash, id, Some(f)).await?,
+        None => svc.import_start(&session.user_hash, id).await?,
+    }
     import_status(Extension(session), Extension(Some(svc)), Path(id)).await
 }
 
@@ -882,6 +1033,9 @@ pub struct CleanupInput {
     /// Move the messages; false only previews.
     #[serde(default)]
     pub execute: bool,
+    /// Only the deletions mirrored to the source, not the cleanup by age.
+    #[serde(default)]
+    pub mirror_only: bool,
 }
 
 /// `POST /api/fetch-accounts/{id}/cleanup`
@@ -892,7 +1046,7 @@ pub async fn cleanup(
     Path(id): Path<i64>,
     Json(input): Json<CleanupInput>,
 ) -> Result<Response, AppError> {
-    let _ = (fetch, id, input.days, input.execute);
+    let _ = (fetch, id, input.days, input.execute, input.mirror_only);
     Ok((
         axum::http::StatusCode::CONFLICT,
         Json(serde_json::json!({
@@ -901,6 +1055,121 @@ pub async fn cleanup(
         })),
     )
         .into_response())
+}
+
+/// `GET /api/fetch-accounts/{id}/trash-folders`: lists the folders at the source.
+pub async fn trash_folders(
+    Extension(session): Extension<SessionState>,
+    Extension(fetch): Fetch,
+    Path(id): Path<i64>,
+) -> Result<Response, AppError> {
+    let svc = service(fetch)?;
+    note(&svc, &session);
+    Ok(Json(svc.trash_choices(&session.user_hash, id).await?).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrashFolderInput {
+    /// The folder's IMAP name at the source; null forgets the pick.
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+/// `PUT /api/fetch-accounts/{id}/trash-folder`
+pub async fn set_trash_folder(
+    Extension(session): Extension<SessionState>,
+    Extension(fetch): Fetch,
+    Path(id): Path<i64>,
+    Json(input): Json<TrashFolderInput>,
+) -> Result<Response, AppError> {
+    let svc = service(fetch)?;
+    note(&svc, &session);
+    let folder = input.folder.filter(|f| !f.is_empty());
+    if folder.as_ref().is_some_and(|f| f.len() > 1000 || f.chars().any(char::is_control)) {
+        return Err(invalid("folder"));
+    }
+    let picked = svc.pick_trash(&session.user_hash, id, folder).await?;
+    Ok(Json(serde_json::json!({ "trash_folder": picked })).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ColourInput {
+    /// "auto", "none" or a colour name (see `AccountView::colour`).
+    pub colour: String,
+}
+
+/// `PUT /api/fetch-accounts/{id}/colour`: the colour of the account's dot in the inbox.
+pub async fn set_colour(
+    Extension(session): Extension<SessionState>,
+    Extension(fetch): Fetch,
+    services: super::AppServices,
+    Path(id): Path<i64>,
+    Json(input): Json<ColourInput>,
+) -> Result<Response, AppError> {
+    // Only the database: also the public demo's example accounts (fetching off there).
+    if !services.config.demo.mode {
+        service(fetch)?;
+    }
+    if !db::fetch_accounts::colour::valid(&input.colour) {
+        return Err(invalid("colour"));
+    }
+    let value = input.colour.clone();
+    let found = db::pool::with_user_db(&services.db_pool_manager, &session.user_hash, move |c| db::fetch_accounts::set_colour(c, id, &value))
+        .await
+        .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
+    if !found {
+        return Err(FetchError::new(codes::INVALID, "No such account").into());
+    }
+    Ok(Json(serde_json::json!({ "colour": input.colour })).into_response())
+}
+
+/// `GET /api/fetch-accounts/{id}/import/source-cleanup`: the preview (changes nothing).
+pub async fn source_cleanup_view(
+    Extension(session): Extension<SessionState>,
+    Extension(fetch): Fetch,
+    Path(id): Path<i64>,
+) -> Result<Response, AppError> {
+    let svc = service(fetch)?;
+    Ok(Json(crate::fetch::source_cleanup::view(&svc, &session.user_hash, id).await?).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SourceCleanupInput {
+    /// Folders here whose verified imported messages go at the source.
+    pub folders: Vec<String>,
+    /// The preview's `token`: the verified messages the user saw.
+    pub token: String,
+}
+
+/// `POST /api/fetch-accounts/{id}/import/source-cleanup/start`: the confirmed batch.
+pub async fn source_cleanup_start(
+    Extension(session): Extension<SessionState>,
+    Extension(fetch): Fetch,
+    Path(id): Path<i64>,
+    Json(input): Json<SourceCleanupInput>,
+) -> Result<Response, AppError> {
+    let svc = service(fetch)?;
+    note(&svc, &session);
+    if input.folders.is_empty() || input.folders.len() > 1000 {
+        return Err(invalid("folders"));
+    }
+    if input.token.is_empty() || input.token.len() > 64 {
+        return Err(invalid("token"));
+    }
+    svc.source_cleanup_start(&session.user_hash, id, input.folders, input.token).await?;
+    source_cleanup_view(Extension(session), Extension(Some(svc)), Path(id)).await
+}
+
+/// `POST /api/fetch-accounts/{id}/import/source-cleanup/stop`: the rest stays at the source.
+pub async fn source_cleanup_stop(
+    Extension(session): Extension<SessionState>,
+    Extension(fetch): Fetch,
+    Path(id): Path<i64>,
+) -> Result<Response, AppError> {
+    let svc = service(fetch)?;
+    svc.load(&session.user_hash, id).await?;
+    svc.source_cleanup_stop(&session.user_hash, id).await?;
+    source_cleanup_view(Extension(session), Extension(Some(svc)), Path(id)).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1016,7 +1285,12 @@ pub async fn oauth_finish(
     let (Some(code), Some(state)) = (q.code, q.state) else { return back("failed") };
     let Some((st, verifier)) = svc.oauth_verify_state(&state, cookie.as_deref()) else { return back("expired") };
     match connect_oauth(&svc, &st, &code, &verifier).await {
-        Ok(()) => back("connected"),
+        Ok(()) => {
+            // A shared mailbox's account (an administrator acting as it):
+            // its members may send as the address now.
+            crate::shared_mailbox::account_connected(&st.login).await;
+            back("connected")
+        }
         Err(e) => {
             tracing::warn!(provider = %st.provider, error = %e, "Other accounts: OAuth sign-in failed");
             back(match e.code {
@@ -1065,6 +1339,8 @@ async fn connect_oauth(svc: &Arc<FetchService>, st: &crate::fetch::oauth::State,
         backfill_days: o.backfill_days,
         local_login: st.login.clone(),
         deliver_folder: deliver_folder(o.deliver_folder.as_deref()).flatten(),
+        // Off for a new sign-in; one signing in again keeps its settings.
+        mirror_deletes: None,
     };
     let seal = svc.sealer(&st.user);
     let now = crate::fetch::now();
@@ -1155,4 +1431,211 @@ pub async fn oauth_callback(
     headers: axum::http::HeaderMap,
 ) -> Response {
     oauth_finish(fetch, &config, q, &headers, secure).await
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF;
+/// Microsoft's redirect back without either.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::get;
+
+    // Microsoft returns the browser here after "Sign in with Microsoft".
+    let microsoft = Routes::new().route("/fetch-accounts/oauth/microsoft/callback", get(oauth_callback)).demo_hidden();
+
+    account_routes().authed().merge(microsoft)
+}
+
+/// The connected-account routes without their layers: the user's own
+/// (`routes`), and a shared mailbox's for administrators
+/// (`routes::shared_mailboxes`, acting as the mailbox).
+pub(crate) fn account_routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, put};
+
+    Routes::new()
+        .route("/fetch-accounts", get(list).post(create))
+        .route("/fetch-accounts/test", post(test_connection))
+        .demo_hidden()
+        .route("/fetch-accounts/autoconfig", get(autoconfig))
+        .demo_hidden()
+        .route("/fetch-accounts/oauth/{provider}/start", post(oauth_start))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}", put(update).delete(remove))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/send", put(send))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/fetch", post(fetch_now))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/cleanup", post(cleanup))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/trash-folders", get(trash_folders))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/trash-folder", put(set_trash_folder))
+        .demo_hidden()
+        // The demo may pick an example account's dot colour (nothing reaches
+        // its server).
+        .route("/fetch-accounts/{id}/colour", put(set_colour))
+        .demo(Method::PUT, Demo::Write)
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/import", get(import_status))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/import/estimate", post(import_estimate))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/import/start", post(import_start))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/import/stop", post(import_stop))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/import/source-cleanup", get(source_cleanup_view))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/import/source-cleanup/start", post(source_cleanup_start))
+        .demo_hidden()
+        .route("/fetch-accounts/{id}/import/source-cleanup/stop", post(source_cleanup_stop))
+        .demo_hidden()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Utc};
+    use db::fetch_accounts::{insert_account, ledger_insert, AccountFields, LedgerEntry};
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    fn ts(s: &str) -> i64 {
+        at(s).timestamp()
+    }
+
+    /// Start of the day at `now` (an RFC 3339 UTC time) in `zone`, nothing saved.
+    fn day(zone: &str, now: &str) -> i64 {
+        start_of_day(Some(zone), None, at(now))
+    }
+
+    /// Server time: what the cutoff falls back to without any zone.
+    fn server_day(now: DateTime<Utc>) -> i64 {
+        first_instant(&chrono::Local, now.with_timezone(&chrono::Local).date_naive()).unwrap()
+    }
+
+    #[test]
+    fn east_of_utc_the_day_starts_the_evening_before_in_utc() {
+        // Stockholm in January is UTC+1: its midnight is 23:00 UTC.
+        assert_eq!(day("Europe/Stockholm", "2026-01-14T23:00:00Z"), ts("2026-01-14T23:00:00Z"));
+        assert_eq!(day("Europe/Stockholm", "2026-01-15T22:59:59Z"), ts("2026-01-14T23:00:00Z"));
+        // A second before local midnight: still the day before.
+        assert_eq!(day("Europe/Stockholm", "2026-01-14T22:59:59Z"), ts("2026-01-13T23:00:00Z"));
+        assert_eq!(day("Asia/Tokyo", "2026-01-15T10:00:00Z"), ts("2026-01-14T15:00:00Z"));
+    }
+
+    #[test]
+    fn west_of_utc_the_day_starts_after_midnight_utc() {
+        // New York in January is UTC-5: 7 PM local is already tomorrow in UTC.
+        assert_eq!(day("America/New_York", "2026-01-16T00:05:00Z"), ts("2026-01-15T05:00:00Z"));
+        assert_eq!(day("America/New_York", "2026-01-16T04:59:59Z"), ts("2026-01-15T05:00:00Z"));
+        assert_eq!(day("America/New_York", "2026-01-16T05:00:00Z"), ts("2026-01-16T05:00:00Z"));
+    }
+
+    #[test]
+    fn a_23_hour_day_when_clocks_go_forward() {
+        // New York, 8 March 2026: 02:00 EST becomes 03:00 EDT.
+        let start = day("America/New_York", "2026-03-08T12:00:00Z");
+        let next = day("America/New_York", "2026-03-09T12:00:00Z");
+        assert_eq!(start, ts("2026-03-08T05:00:00Z"));
+        assert_eq!(next, ts("2026-03-09T04:00:00Z"));
+        assert_eq!(next - start, 23 * 3600);
+        // The last second of the short day still belongs to it.
+        assert_eq!(day("America/New_York", "2026-03-09T03:59:59Z"), start);
+    }
+
+    #[test]
+    fn a_25_hour_day_when_clocks_go_back() {
+        // New York, 1 November 2026: 02:00 EDT becomes 01:00 EST.
+        let start = day("America/New_York", "2026-11-01T12:00:00Z");
+        let next = day("America/New_York", "2026-11-02T12:00:00Z");
+        assert_eq!(start, ts("2026-11-01T04:00:00Z"));
+        assert_eq!(next, ts("2026-11-02T05:00:00Z"));
+        assert_eq!(next - start, 25 * 3600);
+        assert_eq!(day("America/New_York", "2026-11-02T04:59:59Z"), start);
+    }
+
+    #[test]
+    fn a_skipped_midnight_starts_the_day_at_the_first_local_time_there_is() {
+        // Santiago, 6 September 2026: 00:00 -04 becomes 01:00 -03, so the
+        // day starts at 01:00 local.
+        assert_eq!(day("America/Santiago", "2026-09-06T12:00:00Z"), ts("2026-09-06T04:00:00Z"));
+        assert_eq!(day("America/Santiago", "2026-09-05T12:00:00Z"), ts("2026-09-05T04:00:00Z"));
+    }
+
+    #[test]
+    fn without_a_usable_zone_the_saved_one_then_server_time() {
+        let now = at("2026-01-15T20:00:00Z");
+        let tokyo = ts("2026-01-15T15:00:00Z");
+        // The browser's zone wins over the saved one.
+        assert_eq!(start_of_day(Some("America/New_York"), Some("Asia/Tokyo"), now), ts("2026-01-15T05:00:00Z"));
+        // Missing, empty or unknown: the saved zone.
+        assert_eq!(start_of_day(None, Some("Asia/Tokyo"), now), tokyo);
+        assert_eq!(start_of_day(Some(""), Some("Asia/Tokyo"), now), tokyo);
+        assert_eq!(start_of_day(Some("Mars/Olympus"), Some("Asia/Tokyo"), now), tokyo);
+        // Nothing usable at all: server time, as before.
+        assert_eq!(start_of_day(None, None, now), server_day(now));
+        assert_eq!(start_of_day(Some("Mars/Olympus"), None, now), server_day(now));
+        assert_eq!(start_of_day(Some("Mars/Olympus"), Some("Not/AZone"), now), server_day(now));
+    }
+
+    fn account(c: &rusqlite::Connection) -> i64 {
+        let f = AccountFields {
+            name: "Work".into(),
+            host: "imap.example.com".into(),
+            port: 993,
+            security: "tls".into(),
+            username: "me@example.com".into(),
+            auth: "password".into(),
+            fetch_spam: false,
+            enabled: true,
+            apply_filters: true,
+            cleanup_days: None,
+            backfill_days: None,
+            local_login: "me@example.com".into(),
+            deliver_folder: None,
+            mirror_deletes: None,
+        };
+        insert_account(c, &f, b"x", 1).unwrap()
+    }
+
+    fn fetched(c: &rusqlite::Connection, id: i64, key: &str, at: &str) {
+        let e = LedgerEntry {
+            account_id: id,
+            remote_folder: "INBOX".into(),
+            remote_uid: 1,
+            uid_validity: 1,
+            message_key: key.into(),
+            size: 100,
+            fetched_at: ts(at),
+            result: "append".into(),
+        };
+        assert!(ledger_insert(c, &e).unwrap());
+    }
+
+    #[test]
+    fn counts_mail_fetched_since_the_users_midnight() {
+        let c = db::pool::open_test_db();
+        let id = account(&c);
+        // New York in January: local midnight is 05:00 UTC.
+        fetched(&c, id, "<before@x>", "2026-01-15T04:59:59Z");
+        fetched(&c, id, "<midnight@x>", "2026-01-15T05:00:00Z");
+        fetched(&c, id, "<evening@x>", "2026-01-16T00:05:00Z");
+        let count = |zone: Option<&str>, now: &str| db::fetch_accounts::fetched_since(&c, id, start_of_today(&c, zone, at(now)));
+        // 7:05 PM local, after midnight UTC: the day has not turned yet.
+        assert_eq!(count(Some("America/New_York"), "2026-01-16T00:10:00Z"), 2);
+        // Just after local midnight: a new day.
+        assert_eq!(count(Some("America/New_York"), "2026-01-16T05:00:01Z"), 0);
+        // No zone from the browser: the one the calendar saved.
+        db::calendar::remember_time_zone(&c, Some("America/New_York")).unwrap();
+        assert_eq!(count(None, "2026-01-16T00:10:00Z"), 2);
+        assert_eq!(count(Some("Mars/Olympus"), "2026-01-16T00:10:00Z"), 2);
+        // A browser zone beats the saved one: Tokyo's day began at 15:00 UTC.
+        assert_eq!(count(Some("Asia/Tokyo"), "2026-01-16T00:10:00Z"), 1);
+    }
 }

@@ -2,16 +2,21 @@
 
 import { useUiStore } from "@/stores/useUiStore";
 import { useEffect } from "react";
-import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { keepPreviousData, replaceEqualDeep, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPost, apiPostFormData } from "@/lib/api";
 import { chatFileForm, fileExtras } from "@/lib/chatMedia";
 import { ApiRequestError } from "@/lib/apiErrors";
-import { sortRooms } from "@/lib/chat";
+import { foldName, sortRooms } from "@/lib/chat";
+import { autoMention, mentionTokens } from "@/lib/autoMention";
+import type { Mention } from "@/lib/chatFormat";
 import { applyTyping, useChatTypingStore } from "@/lib/chatTyping";
 import type {
+  ChatProfile,
+  BridgeLogin,
   BridgeLoginStatus,
   BridgeStep,
   ChatAccount,
+  ChatBridge,
   ChatBridgesResponse,
   ChatCryptoState,
   ChatDeviceLogin,
@@ -21,6 +26,7 @@ import type {
   ChatRoom,
   ChatRoomsResponse,
   ChatState,
+  ChatMessage,
   ChatTimeline,
   ChatWsEvent,
 } from "@/types/chat";
@@ -63,6 +69,12 @@ export function useChatState() {
 export function useChatAvailable(): boolean {
   const { data } = useChatState();
   return !!data?.mode;
+}
+
+/** Settings → Chat is shown: chat is set up, or the server's own chat was turned off while the user had it on. */
+export function useChatSettingsShown(): boolean {
+  const { data } = useChatState();
+  return !!data?.mode || !!data?.server_chat_off;
 }
 
 /** Chat is on for the user: the internal account, their own Matrix account, or both. */
@@ -270,6 +282,25 @@ export function useOpenDirectChat() {
   });
 }
 
+/** While a room shows its cached page, ask again this often in case the fresh one's event is missed. */
+export const STALE_TIMELINE_RETRY_MS = 10_000;
+
+/**
+ * The fresh page in place of the cached one shown: the messages shown above
+ * the fresh page's first one stay while the two overlap (the window shows
+ * more of the room, and nothing above the reader moves); without overlap
+ * (many new messages) the fresh page replaces it.
+ */
+export function mergeFresh(shown: ChatTimeline | undefined, fresh: ChatTimeline): ChatTimeline {
+  if (!shown?.stale || fresh.stale || !fresh.messages.length) return fresh;
+  const first = fresh.messages[0].event_id;
+  const at = first ? shown.messages.findIndex((m) => m.event_id === first) : -1;
+  if (at <= 0) return fresh;
+  const freshIds = new Set(fresh.messages.map((m) => m.event_id).filter(Boolean));
+  const older = shown.messages.slice(0, at).filter((m) => !m.event_id || !freshIds.has(m.event_id));
+  return { ...fresh, messages: [...older, ...fresh.messages], prev_available: shown.prev_available };
+}
+
 /** The room's last `back` messages (more of them = further back). */
 export function useChatTimeline(room: string | null, back: number) {
   return useQuery({
@@ -277,7 +308,41 @@ export function useChatTimeline(room: string | null, back: number) {
     queryFn: () => apiGet<ChatTimeline>(`/chat/rooms/${encodeURIComponent(room ?? "")}/timeline?back=${back}`),
     enabled: !!room,
     placeholderData: keepPreviousData,
+    // A cached page is followed by the fresh one, merged in without moving what is read.
+    structuralSharing: (old, next) => {
+      const merged = mergeFresh(old as ChatTimeline | undefined, next as ChatTimeline);
+      return replaceEqualDeep(old, merged);
+    },
+    refetchInterval: (q) => (q.state.data?.stale ? STALE_TIMELINE_RETRY_MS : false),
   });
+}
+
+/**
+ * A room's fresh page after its cached one was shown (ChatTimelineFresh): the
+ * messages it gives by ID come from the copy shown. A window that shows
+ * another copy (or none of the IDs) loads the timeline again instead.
+ */
+export function applyFreshTimeline(qc: QueryClient, d: Extract<ChatWsEvent, { type: "ChatTimelineFresh" }>["data"]): void {
+  const key = [...chatTimelineKey(d.room), d.back];
+  const shown = qc.getQueryData<ChatTimeline>(key);
+  if (shown && !shown.stale) return;
+  if (!shown || shown.as_of !== d.base) {
+    qc.invalidateQueries({ queryKey: chatTimelineKey(d.room) });
+    return;
+  }
+  const byId = new Map(shown.messages.filter((m) => m.event_id).map((m) => [m.event_id as string, m]));
+  const messages: ChatMessage[] = [];
+  for (const m of d.messages) {
+    const full = typeof m === "string" ? byId.get(m) : m;
+    if (!full) {
+      qc.invalidateQueries({ queryKey: chatTimelineKey(d.room) });
+      return;
+    }
+    messages.push(full);
+  }
+  qc.setQueryData<ChatTimeline>(key, (old) =>
+    mergeFresh(old, { messages, utd: d.utd, prev_available: d.prev_available, stale: false, as_of: null }),
+  );
 }
 
 /** A text message as the composer sends it (a bare string: Markdown, as older callers did). */
@@ -323,15 +388,22 @@ export function useSendChatFile(room: string) {
   });
 }
 
-/** The room's members who can be mentioned (loaded when the picker first opens). */
+const chatMembersKey = (room: string) => ["chat", "members", room] as const;
+
+const fetchChatMembers = (room: string) =>
+  apiGet<{ members: ChatMember[]; truncated?: boolean }>(`/chat/rooms/${encodeURIComponent(room)}/members`).then((r) => ({
+    members: r.members,
+    truncated: r.truncated === true,
+  }));
+
+const fetchChatMemberSearch = (room: string, q: string) =>
+  apiGet<{ members: ChatMember[] }>(`/chat/rooms/${encodeURIComponent(room)}/members?q=${encodeURIComponent(q)}`).then((r) => r.members);
+
+/** The room's members who can be mentioned (loaded when the picker first opens, or an @ is typed). */
 export function useChatMembers(room: string, enabled: boolean) {
   return useQuery({
-    queryKey: ["chat", "members", room],
-    queryFn: () =>
-      apiGet<{ members: ChatMember[]; truncated?: boolean }>(`/chat/rooms/${encodeURIComponent(room)}/members`).then((r) => ({
-        members: r.members,
-        truncated: r.truncated === true,
-      })),
+    queryKey: chatMembersKey(room),
+    queryFn: () => fetchChatMembers(room),
     enabled,
     staleTime: 5 * 60_000,
   });
@@ -340,12 +412,62 @@ export function useChatMembers(room: string, enabled: boolean) {
 /** Members matching `q`, asked of the server: for rooms with more members than it lists at once. */
 export function useChatMemberSearch(room: string, q: string, enabled: boolean) {
   return useQuery({
-    queryKey: ["chat", "members", room, q],
-    queryFn: () =>
-      apiGet<{ members: ChatMember[] }>(`/chat/rooms/${encodeURIComponent(room)}/members?q=${encodeURIComponent(q)}`).then((r) => r.members),
+    queryKey: [...chatMembersKey(room), q],
+    queryFn: () => fetchChatMemberSearch(room, q),
     enabled: enabled && q !== "",
     staleTime: 60_000,
     placeholderData: keepPreviousData,
+  });
+}
+
+/**
+ * Typed `@Name`s as real mentions (lib/autoMention), for the composer's send:
+ * the room's members (and, in rooms with more than the server lists at once,
+ * its search for each typed word) and the user's own IDs and names (the chat
+ * account and their messages in the loaded timeline). The members come from
+ * the cache when they are there; a failed lookup sends the text as typed.
+ */
+export function useResolveMentions(room: string) {
+  const qc = useQueryClient();
+  return async (text: string, picked: Mention[]): Promise<{ text: string; mentions: Mention[] }> => {
+    const tokens = mentionTokens(text, picked);
+    if (tokens.length === 0) return { text, mentions: picked };
+    try {
+      const list = await qc.ensureQueryData({ queryKey: chatMembersKey(room), queryFn: () => fetchChatMembers(room), staleTime: 5 * 60_000 });
+      let members = list.members;
+      if (list.truncated) {
+        const words = [...new Set(tokens.map((tk) => foldName(tk.word.split(":")[0])))];
+        const found = await Promise.all(
+          words.map((q) => qc.ensureQueryData({ queryKey: [...chatMembersKey(room), q], queryFn: () => fetchChatMemberSearch(room, q), staleTime: 60_000 })),
+        );
+        members = [...found.flat(), ...members];
+      }
+      const ids = new Set<string>();
+      const names = new Set<string>();
+      const me = qc.getQueryData<ChatState | null>(CHAT_STATE_KEY)?.user_id;
+      if (me) ids.add(me);
+      for (const [, data] of qc.getQueriesData<ChatTimeline>({ queryKey: chatTimelineKey(room) })) {
+        for (const m of data?.messages ?? []) {
+          if (!m.own) continue;
+          ids.add(m.sender);
+          if (m.sender_name) names.add(m.sender_name);
+        }
+      }
+      return autoMention(text, picked, members, { ids: [...ids], names: [...names] }, { truncated: list.truncated });
+    } catch {
+      return { text, mentions: picked };
+    }
+  };
+}
+
+/** One person in a room, for the profile panel (GET /chat/rooms/{room}/members/{user}). */
+export function useChatProfile(room: string, userId: string | null) {
+  return useQuery({
+    queryKey: ["chat", "profile", room, userId ?? ""],
+    queryFn: () => apiGet<ChatProfile>(`/chat/rooms/${encodeURIComponent(room)}/members/${encodeURIComponent(userId ?? "")}`),
+    enabled: !!userId,
+    staleTime: 5 * 60_000,
+    retry: false,
   });
 }
 
@@ -405,8 +527,7 @@ const BRIDGES_SETTLE_POLL_MS = 3000;
 export function bridgesSettling(data: ChatBridgesResponse | undefined): boolean {
   return (data?.bridges ?? []).some((b) =>
     (b.logins ?? []).some((l) => {
-      const raw = typeof l.state === "string" ? l.state : ((l.state as { state_event?: unknown } | null)?.state_event ?? "");
-      return ["CONNECTING", "BACKFILLING"].includes(String(raw).toUpperCase());
+      return ["CONNECTING", "BACKFILLING"].includes(loginState(l.state));
     }),
   );
 }
@@ -486,17 +607,57 @@ export function useBridgeLoginStatus(bridge: string, active: boolean) {
   });
 }
 
+/**
+ * Whether a room is left out of the list: a network's status updates
+ * (WhatsApp's status broadcast, #152) unless the user shows them. The
+ * server leaves them out of `/chat/rooms` the same way.
+ */
+export function statusRoomHidden(qc: QueryClient, room: Pick<ChatRoom, "status_broadcast">): boolean {
+  return !!room.status_broadcast && qc.getQueryData<{ chat_status_updates?: boolean }>(["display-preferences"])?.chat_status_updates !== true;
+}
+
 function upsertRoom(qc: QueryClient, room: ChatRoom) {
   qc.setQueryData<ChatRoomsResponse>(CHAT_ROOMS_KEY, (old) => {
     if (!old) return old;
     const rest = old.rooms.filter((r) => r.id !== room.id);
-    return { ...old, rooms: sortRooms([room, ...rest]) };
+    if (statusRoomHidden(qc, room)) return { ...old, rooms: rest };
+    const bridgeRest = (old.bridge_rooms ?? []).filter((r) => r.id !== room.id);
+    // A bridge's management room is kept apart from the chats.
+    if (room.bridge_room) return { ...old, rooms: rest, bridge_rooms: [room, ...bridgeRest] };
+    return { ...old, rooms: sortRooms([room, ...rest]), ...(old.bridge_rooms ? { bridge_rooms: bridgeRest } : {}) };
   });
+}
+
+/** A room of the chat list or a bridge's management room, by id. */
+export function findChatRoom(data: ChatRoomsResponse | undefined, id: string | null): ChatRoom | null {
+  if (!data || !id) return null;
+  return data.rooms.find((r) => r.id === id) ?? data.bridge_rooms?.find((r) => r.id === id) ?? null;
+}
+
+/** Bridge states that mean the account must be signed in again. */
+const SIGNED_OUT_STATES = ["BAD_CREDENTIALS", "LOGGED_OUT"];
+
+/** The bridge state of a login, upper case (the server's string, or the bridge's raw {state_event}). */
+export function loginState(state: unknown): string {
+  const raw = typeof state === "string" ? state : ((state as { state_event?: unknown } | null)?.state_event ?? "");
+  return String(raw).toUpperCase();
+}
+
+/** Whether a login must be signed in again (bad credentials, logged out). */
+export function loginSignedOut(state: unknown): boolean {
+  return SIGNED_OUT_STATES.includes(loginState(state));
+}
+
+/** The network accounts that must be signed in again: `{bridge, login}` for each. */
+export function signedOutLogins(data: ChatBridgesResponse | undefined): { bridge: ChatBridge; login: BridgeLogin }[] {
+  return (data?.bridges ?? []).flatMap((bridge) =>
+    (bridge.logins ?? []).filter((l) => loginSignedOut(l.state)).map((login) => ({ bridge, login })),
+  );
 }
 
 /** Whether a realtime event is a chat one (handled by applyChatEvent). */
 export function isChatEvent(e: { type: string }): e is ChatWsEvent {
-  return e.type === "ChatMessage" || e.type === "ChatRoomUpdate" || e.type === "ChatRoomGone" || e.type === "ChatBridgeLogin" || e.type === "ChatTimelineChange" || e.type === "ChatTyping";
+  return e.type === "ChatMessage" || e.type === "ChatRoomUpdate" || e.type === "ChatRoomGone" || e.type === "ChatBridgeLogin" || e.type === "ChatTimelineChange" || e.type === "ChatTimelineFresh" || e.type === "ChatTyping";
 }
 
 /** Apply a chat event from the WebSocket to the caches. */
@@ -524,6 +685,11 @@ export function applyChatEvent(qc: QueryClient, e: ChatWsEvent): void {
       qc.invalidateQueries({ queryKey: chatTimelineKey(d.room) });
       // Their message came: no longer typing.
       useChatTypingStore.getState().sent(d.room, d.sender);
+      // A bridge's notice ("State update …"): a login's state changed, the chat list did not.
+      if (d.bridge_room) {
+        qc.invalidateQueries({ queryKey: CHAT_BRIDGES_KEY });
+        break;
+      }
       // An edit changes an earlier message: the list's last message stays
       // (ChatRoomUpdate brings it if it was the last one).
       if (d.kind === "edit") break;
@@ -552,8 +718,11 @@ export function applyChatEvent(qc: QueryClient, e: ChatWsEvent): void {
       break;
     }
     case "ChatTimelineChange":
-      // A reaction or a deletion: the room's messages load again (the list's last message stays).
+      // A reaction, deletion or receipt: the room's messages load again (the list's last message stays).
       if (e.data?.room) qc.invalidateQueries({ queryKey: chatTimelineKey(e.data.room) });
+      break;
+    case "ChatTimelineFresh":
+      if (e.data?.room) applyFreshTimeline(qc, e.data);
       break;
     case "ChatBridgeLogin": {
       const d = e.data;

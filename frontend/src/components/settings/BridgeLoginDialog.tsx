@@ -1,11 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
-import { Dialog } from "radix-ui";
 import QRCode from "react-qr-code";
-import { AlertTriangle, Check, CheckCircle2, Circle, ExternalLink, Loader2, Smartphone, X } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, Circle, ExternalLink, Loader2, Smartphone } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/Dialog";
 import { Input } from "@/components/ui/input";
 import {
   bridgeLoginKey,
@@ -21,9 +21,27 @@ import { appCapabilities, isNativeApp, startBridgeLogin, subscribeAppCapabilitie
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { networkName } from "@/lib/chat";
 import { useTranslations } from "@/lib/i18n";
+import { ApiRequestError } from "@/lib/apiErrors";
 import type { BridgeCookiesParams, BridgeInputAttachment, BridgeInputField, BridgeStep, ChatBridge } from "@/types/chat";
 import { NetworkIcon } from "@/components/chat/NetworkIcon";
-import { COOKIE_HINTS, cookiesHost, cookiesUrl, fieldDefault, FLOW_NOTES, loginFlows, PHONE_NETWORKS, UNOFFICIAL_NETWORKS } from "./bridgeNetworks";
+import {
+  botGuardRefusal,
+  COOKIE_HINTS,
+  cookieStepNeedsWebview,
+  cookiesHost,
+  cookiesUrl,
+  fieldDefault,
+  FLOW_NOTES,
+  GMESSAGES_ATTESTATION_ERRCODE,
+  isBotGuardStep,
+  loginFlows,
+  NO_APP_SIGN_IN,
+  PHONE_NETWORKS,
+  SLACK_API_FILTER,
+  knownIssueUrl,
+  splitFlows,
+  UNOFFICIAL_NETWORKS,
+} from "./bridgeNetworks";
 import { fieldLabelClass, inputClass } from "./SettingsUi";
 
 export function WhatsAppWarning() {
@@ -47,6 +65,35 @@ export function NetworkWarning({ network }: { network: string }) {
       {t("unofficialWarning", { network: networkName(network) })}
     </p>
   );
+}
+
+/**
+ * "Beta" next to a network with a known problem (bridgeNetworks.ts,
+ * KNOWN_ISSUES), linking to its GitHub issue; nothing for the others.
+ */
+export function NetworkBetaBadge({ network }: { network: string }) {
+  const t = useTranslations("settings.chat");
+  const url = knownIssueUrl(network);
+  if (!url) return null;
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={t("knownIssue")}
+      aria-label={`${t("networkBeta")}. ${t("knownIssue")}`}
+      className="shrink-0 rounded-full bg-amber-500 px-1.5 py-px text-[10px] font-semibold uppercase leading-4 tracking-wide text-black hover:bg-amber-400"
+      data-testid="network-beta-badge"
+      data-network={network}
+    >
+      {t("networkBeta")}
+    </a>
+  );
+}
+
+/** Slack's email sign-in stops at a captcha (handled on its own below). */
+function isCaptchaStep(params: BridgeCookiesParams | undefined): boolean {
+  return (params?.fields ?? []).some((f) => f.id === "captcha_token");
 }
 
 function fieldMatches(field: { pattern?: string }, value: string): boolean {
@@ -199,7 +246,7 @@ function AppSignIn({
   const [state, setState] = useState<"idle" | "waiting" | "cancelled" | "busy" | "error" | "incomplete">("idle");
   const url = cookiesUrl(params);
   const fields = params?.fields ?? [];
-  if (!url || fields.length === 0) return null;
+  if (!url || fields.length === 0 || NO_APP_SIGN_IN.has(networkId)) return null;
 
   if (!isNativeApp()) {
     const android = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
@@ -264,6 +311,11 @@ function AppSignIn({
       </p>
     </div>
   );
+}
+
+/** What to type in the developer tools' filter box, set apart from the text. */
+function filterCode(chunks: React.ReactNode) {
+  return <code className="rounded bg-muted px-1 font-mono text-foreground">{chunks}</code>;
 }
 
 /**
@@ -355,12 +407,13 @@ function CookiesStep({
               <ExternalLink className="size-3" aria-hidden />
             </a>
           )}
+          {hint && <span className="mt-0.5 block">{t(hint)}</span>}
         </li>
         <li>{t("cookiesStepDevtools")}</li>
-        <li>{t("cookiesStepCopy", { host })}</li>
+        <li data-testid="bridge-cookies-filter">{t.rich("cookiesStepFilter", { host, code: filterCode })}</li>
+        <li>{t("cookiesStepCopy")}</li>
         <li>{t("cookiesStepPaste")}</li>
       </ol>
-      {hint && <p className="text-xs text-muted-foreground">{t(hint, { host })}</p>}
         </>
       )}
       <div>
@@ -450,7 +503,7 @@ function SlackCookieSteps() {
         </a>
       </p>
       <ol className="list-decimal space-y-1.5 pl-5 text-xs text-muted-foreground">
-        <li>{t("cookiesSlackDevtools")}</li>
+        <li data-testid="bridge-cookies-filter">{t.rich("cookiesSlackDevtools", { host: SLACK_API_FILTER, code: filterCode })}</li>
         <li>{t("cookiesSlackCopy")}</li>
       </ol>
       <details className="text-xs text-muted-foreground">
@@ -539,7 +592,7 @@ function StepView({
     case "cookies":
       // A captcha (Slack's email sign-in) has to be solved in the network's
       // own page, which Rave cannot embed: say so and offer another method.
-      if ((step.cookies?.fields ?? []).some((f) => f.id === "captcha_token")) {
+      if (isCaptchaStep(step.cookies)) {
         if (canApp) {
           // The app shows the network's own page, so its captcha can be solved there.
           const captchaFields = step.cookies?.fields ?? [];
@@ -625,6 +678,10 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
         : null;
   const errorStep = current?.finished?.step ?? current?.step;
   const errorText = errorStep && errorStep.type === "error" ? errorStep.error : undefined;
+  // Google Messages' "extra security check" in Rave's own words.
+  const attestation =
+    (errorStep?.type === "error" && errorStep.errcode === GMESSAGES_ATTESTATION_ERRCODE) ||
+    (input.error instanceof ApiRequestError && input.error.detail === GMESSAGES_ATTESTATION_ERRCODE);
 
   useEffect(() => {
     if (result === "complete") qc.invalidateQueries({ queryKey: CHAT_BRIDGES_KEY });
@@ -643,6 +700,42 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
     [bridge.id],
   );
 
+  // A cookie step only an embedded browser can do (Google Messages'
+  // BotGuard check, a script-only field): never shown as fields. BotGuard is
+  // answered with the bridge's "cannot run here", so the bridge ends the
+  // sign-in its own way; anything else is cancelled. Then `blocked` says why.
+  const [blocked, setBlocked] = useState<"botguard" | "webview" | null>(null);
+  const handledStep = useRef<string | null>(null);
+  const step = current?.step;
+  const webviewStep =
+    step?.type === "cookies" &&
+    !isCaptchaStep(step.cookies) &&
+    cookieStepNeedsWebview(step.cookies, appLogin && !NO_APP_SIGN_IN.has(networkId))
+      ? step
+      : null;
+  const webviewKey = webviewStep && current ? `${current.login_id}/${webviewStep.step_id ?? ""}` : null;
+  const botGuard = !!webviewStep && isBotGuardStep(webviewStep.step_id, webviewStep.cookies);
+  const loginId = current?.login_id;
+  const { mutate: sendInput } = input;
+  useEffect(() => {
+    if (!webviewKey || !loginId || handledStep.current === webviewKey) return;
+    handledStep.current = webviewKey;
+    const end = (why: "botguard" | "webview") => {
+      live.current = null;
+      void cancelBridgeLogin(bridge.id, loginId)
+        .catch(() => {})
+        .finally(() => {
+          // Not when the user has moved on (another method) meanwhile.
+          if (handledStep.current !== webviewKey) return;
+          setBlocked(why);
+          setActive(false);
+          qc.removeQueries({ queryKey: bridgeLoginKey(bridge.id) });
+        });
+    };
+    if (botGuard) sendInput({ loginId, values: botGuardRefusal() }, { onError: () => end("botguard") });
+    else end("webview");
+  }, [webviewKey, loginId, botGuard, sendInput, bridge.id, qc]);
+
   const choose = (flow: string) => {
     qc.removeQueries({ queryKey: bridgeLoginKey(bridge.id) });
     start.mutate(flow, { onSuccess: () => setActive(true) });
@@ -651,6 +744,8 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
   const restart = () => {
     if (live.current) void cancelBridgeLogin(bridge.id, live.current).catch(() => {});
     live.current = null;
+    handledStep.current = null;
+    setBlocked(null);
     qc.removeQueries({ queryKey: bridgeLoginKey(bridge.id) });
     start.reset();
     input.reset();
@@ -662,8 +757,49 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
     input.mutate({ loginId: current.login_id, values });
   };
 
+  const { main: mainFlows, other: otherFlows } = splitFlows(networkId, flows);
+  const flowButton = (f: (typeof flows)[number]) => (
+    <button
+      key={f.id}
+      type="button"
+      onClick={() => choose(f.id)}
+      className="w-full rounded-lg border border-border p-3 text-left transition-colors hover:bg-accent"
+    >
+      <div className="text-sm font-medium">{f.name}</div>
+      {f.description && <div className="mt-0.5 text-xs text-muted-foreground">{f.description}</div>}
+      {FLOW_NOTES[networkId]?.[f.id] && !(appLogin && FLOW_NOTES[networkId][f.id] === "flowNoteSlackEmail") && (
+        <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">{t(FLOW_NOTES[networkId][f.id])}</div>
+      )}
+    </button>
+  );
+
   let body: React.ReactNode;
-  if (result === "complete") {
+  if (blocked) {
+    const qr = blocked === "botguard" && flows.some((f) => f.id === "qr");
+    body = (
+      <div className="space-y-4" data-testid="bridge-login-blocked" data-reason={blocked}>
+        <p role="alert" className="rounded-md bg-amber-500/10 px-4 py-3 text-sm">
+          {blocked === "botguard" ? t("gmessagesSecurityCheck") : t("webviewOnlyStep", { network })}
+        </p>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button size="sm" variant="outline" onClick={restart}>
+            {t("otherMethod")}
+          </Button>
+          {qr && (
+            <Button
+              size="sm"
+              onClick={() => {
+                restart();
+                choose("qr");
+              }}
+            >
+              {t("gmessagesUseQr")}
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  } else if (result === "complete") {
     body = (
       <div className="space-y-4 text-center" data-testid="bridge-login-complete">
         <CheckCircle2 className="mx-auto size-10 text-green-600" aria-hidden />
@@ -677,7 +813,13 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
     body = (
       <div className="space-y-4" data-testid="bridge-login-failed">
         <p role="alert" className="rounded-md bg-destructive/10 px-4 py-3 text-sm text-destructive">
-          {result === "cancelled" ? t("cancelled") : errorText ? t("failed", { error: errorText }) : t("failedUnknown")}
+          {result === "cancelled"
+            ? t("cancelled")
+            : attestation
+              ? t("gmessagesSecurityCheck")
+              : errorText
+                ? t("failed", { error: errorText })
+                : t("failedUnknown")}
         </p>
         <div className="flex justify-end">
           <Button size="sm" variant="outline" onClick={restart}>
@@ -691,17 +833,23 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
       <>
         {input.error && (
           <p role="alert" className="mb-3 rounded-md bg-destructive/10 px-4 py-3 text-sm text-destructive">
-            {t("failed", { error: input.error.message })}
+            {attestation ? t("gmessagesSecurityCheck") : t("failed", { error: input.error.message })}
           </p>
         )}
-        <StepView
-          step={current.step}
-          network={network}
-          networkId={networkId}
-          busy={input.isPending}
-          onInput={submitInput}
-          onOtherMethod={restart}
-        />
+        {webviewStep ? (
+          <div className="flex justify-center p-6" data-testid="bridge-webview-step">
+            <Loader2 className="size-5 animate-spin text-muted-foreground" />
+          </div>
+        ) : (
+          <StepView
+            step={current.step}
+            network={network}
+            networkId={networkId}
+            busy={input.isPending}
+            onInput={submitInput}
+            onOtherMethod={restart}
+          />
+        )}
       </>
     );
   } else if (active || start.isPending) {
@@ -719,7 +867,7 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
           </p>
         )}
         <p className="text-sm">{t("chooseMethod")}</p>
-        {!isNativeApp() && (networkId === "slack" || networkId in COOKIE_HINTS) && (
+        {!isNativeApp() && (networkId === "slack" || networkId in COOKIE_HINTS) && !NO_APP_SIGN_IN.has(networkId) && (
           <p className="flex gap-2 text-xs text-muted-foreground" data-testid="bridge-app-tip">
             <Smartphone className="mt-px size-3.5 shrink-0" aria-hidden />
             {/Android/i.test(typeof navigator === "undefined" ? "" : navigator.userAgent)
@@ -728,58 +876,38 @@ export function BridgeLoginDialog({ bridge, onClose }: { bridge: ChatBridge; onC
           </p>
         )}
         <div className="space-y-2">
-          {flows.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => choose(f.id)}
-              className="w-full rounded-lg border border-border p-3 text-left transition-colors hover:bg-accent"
-            >
-              <div className="text-sm font-medium">{f.name}</div>
-              {f.description && <div className="mt-0.5 text-xs text-muted-foreground">{f.description}</div>}
-              {FLOW_NOTES[networkId]?.[f.id] && !(appLogin && FLOW_NOTES[networkId][f.id] === "flowNoteSlackEmail") && (
-                <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">{t(FLOW_NOTES[networkId][f.id])}</div>
-              )}
-            </button>
-          ))}
+          {mainFlows.map(flowButton)}
           {flows.length === 0 && <p className="text-sm text-muted-foreground">{t("noMethods")}</p>}
         </div>
+        {otherFlows.length > 0 && (
+          <details className="text-sm" data-testid="bridge-other-methods">
+            <summary className="cursor-pointer select-none text-xs text-muted-foreground">{t("otherWays")}</summary>
+            <div className="mt-2 space-y-2">{otherFlows.map(flowButton)}</div>
+          </details>
+        )}
       </div>
     );
   }
 
   return (
-    <Dialog.Root open onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm" />
-        <Dialog.Content
-          data-testid="bridge-login-dialog"
-          className="fixed left-1/2 top-1/2 z-50 max-h-[90vh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border border-border bg-background p-6 shadow-2xl"
-        >
-          <Dialog.Title className="mb-1 flex items-center gap-2 text-lg font-semibold">
-            <NetworkIcon network={networkId} className="size-5" />
-            {t("dialogTitle", { network })}
-          </Dialog.Title>
-          <Dialog.Description className="mb-4 text-sm text-muted-foreground">
-            {PHONE_NETWORKS.has(networkId) ? t("dialogDescription", { network }) : t("dialogDescriptionAccount", { network })}
-          </Dialog.Description>
-          <Dialog.Close asChild>
-            <button
-              type="button"
-              aria-label={tc("close")}
-              className="absolute right-4 top-4 rounded-md p-1 text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <X className="size-4" />
-            </button>
-          </Dialog.Close>
-          {!result && (networkId === "whatsapp" || UNOFFICIAL_NETWORKS.has(networkId)) && (
-            <div className="mb-4">
-              <NetworkWarning network={networkId} />
-            </div>
-          )}
-          {body}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <Dialog
+      title={
+        <span className="flex items-center gap-2">
+          <NetworkIcon network={networkId} className="size-5" />
+          {t("dialogTitle", { network })}
+          <NetworkBetaBadge network={networkId} />
+        </span>
+      }
+      description={PHONE_NETWORKS.has(networkId) ? t("dialogDescription", { network }) : t("dialogDescriptionAccount", { network })}
+      onClose={onClose}
+      testId="bridge-login-dialog"
+    >
+      {!result && (networkId === "whatsapp" || UNOFFICIAL_NETWORKS.has(networkId)) && (
+        <div className="mb-4">
+          <NetworkWarning network={networkId} />
+        </div>
+      )}
+      {body}
+    </Dialog>
   );
 }

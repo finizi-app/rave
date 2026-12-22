@@ -36,6 +36,7 @@ vi.mock("@/stores/useUiStore", () => ({
   useUiStore: (selector: (state: typeof mockUiState) => unknown) => selector(mockUiState),
 }));
 
+vi.mock("@/hooks/useOwnCalendars", () => ({ useOwnCalendarList: () => [], useSharedCalendarList: () => [] }));
 vi.mock("@/hooks/useGraphCalendars", () => ({ useGraphCalendars: () => ({ data: undefined }), graphOrigin: () => null }));
 vi.mock("@/hooks/useCalDavAccounts", () => ({ useCalDavAccounts: () => ({ data: undefined }) }));
 vi.mock("@/hooks/useCalendar", () => ({

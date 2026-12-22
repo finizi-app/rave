@@ -1,6 +1,7 @@
 "use client";
 
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCallback } from "react";
+import { useQuery, useQueries, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPost, apiPut, apiDelete } from "@/lib/api";
 import type { ContactGroup, Contact } from "@/types/contact";
 
@@ -57,6 +58,34 @@ export function useGroupMembers(groupId: string | null) {
     queryFn: () =>
       apiGet<GroupMembersResponse>(`/contact-groups/${groupId}/members`),
     enabled: !!groupId,
+  });
+}
+
+/**
+ * The members of several groups (the contacts list's chip and its `group:`
+ * filters), each as a set of contact ids; a group still loading is absent.
+ * Shares its cache with useGroupMembers.
+ */
+export function useGroupsMembers(groupIds: string[]): Map<string, Set<string>> {
+  const ids = groupIds.join("\n");
+  // Stable while the ids are, so the map is only made again when an answer changes.
+  const combine = useCallback(
+    (results: { data?: GroupMembersResponse }[]) => {
+      const keys = ids ? ids.split("\n") : [];
+      const m = new Map<string, Set<string>>();
+      results.forEach((r, i) => {
+        if (r.data) m.set(keys[i], new Set(r.data.members.map((c) => c.id)));
+      });
+      return m;
+    },
+    [ids],
+  );
+  return useQueries({
+    queries: groupIds.map((id) => ({
+      queryKey: ["contact-group-members", id],
+      queryFn: () => apiGet<GroupMembersResponse>(`/contact-groups/${id}/members`),
+    })),
+    combine,
   });
 }
 

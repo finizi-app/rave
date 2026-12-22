@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithIntl } from "@/test/intl";
 import { AppTokensSettings } from "../AppTokensSettings";
+import { answerConfirm } from "@/test/confirm";
 
 const h = vi.hoisted(() => ({
   create: vi.fn(),
@@ -69,14 +70,14 @@ describe("AppTokensSettings", () => {
     expect(screen.queryByText(TOKEN)).toBeNull();
   });
 
-  it("revokes a token after confirming", () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  it("revokes a token after confirming", async () => {
     render(<AppTokensSettings />);
     const button = screen.getByRole("button", { name: "Revoke Desktop" });
     fireEvent.click(button);
+    expect(await answerConfirm("Cancel")).toMatch(/^Revoke the token Desktop\?/);
     expect(h.revoke).not.toHaveBeenCalled();
     fireEvent.click(button);
-    expect(confirm).toHaveBeenCalledTimes(2);
+    await answerConfirm("Revoke");
     expect(h.revoke).toHaveBeenCalledWith("bb", expect.anything());
   });
 

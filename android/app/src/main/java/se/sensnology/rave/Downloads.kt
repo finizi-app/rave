@@ -21,6 +21,7 @@ import androidx.core.app.NotificationCompat
 import android.app.PendingIntent
 import se.sensnology.rave.core.AttachmentGuard
 import se.sensnology.rave.core.ContentDisposition
+import se.sensnology.rave.core.HttpRedirect
 import se.sensnology.rave.core.PageMessage
 import se.sensnology.rave.push.Notifier
 import java.io.File
@@ -57,17 +58,37 @@ class Downloads(context: Context) {
         io.execute {
             var conn: HttpURLConnection? = null
             try {
-                conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 20_000
-                conn.readTimeout = 60_000
-                CookieManager.getInstance().getCookie(url)?.let { conn.setRequestProperty("Cookie", it) }
-                if (!userAgent.isNullOrEmpty()) conn.setRequestProperty("User-Agent", userAgent)
-                val code = conn.responseCode
-                if (code !in 200..299) throw IllegalStateException("HTTP $code")
-                val disposition = conn.getHeaderField("Content-Disposition") ?: contentDisposition
-                val type = conn.contentType?.substringBefore(';')?.trim() ?: mimeType
-                val name = fileName(ContentDisposition.fileName(disposition), url, disposition, type)
-                conn.inputStream.use { save(it, name, type) }
+                val original = URL(url)
+                var current = original
+                var redirects = 0
+                while (true) {
+                    val c = current.openConnection() as HttpURLConnection
+                    conn = c
+                    c.connectTimeout = 20_000
+                    c.readTimeout = 60_000
+                    c.instanceFollowRedirects = false
+                    // Only the same origin gets the WebView's cookies.
+                    if (HttpRedirect.sameOrigin(original, current)) {
+                        CookieManager.getInstance().getCookie(current.toString())?.let { c.setRequestProperty("Cookie", it) }
+                    }
+                    if (!userAgent.isNullOrEmpty()) c.setRequestProperty("User-Agent", userAgent)
+                    val code = c.responseCode
+                    if (HttpRedirect.isRedirect(code)) {
+                        val next = HttpRedirect.next(current, c.getHeaderField("Location"))
+                            ?: throw IllegalStateException("HTTP $code")
+                        if (redirects >= HttpRedirect.MAX) throw IllegalStateException("Too many redirects")
+                        redirects++
+                        c.disconnect()
+                        current = next
+                        continue
+                    }
+                    if (code !in 200..299) throw IllegalStateException("HTTP $code")
+                    val disposition = c.getHeaderField("Content-Disposition") ?: contentDisposition
+                    val type = c.contentType?.substringBefore(';')?.trim() ?: mimeType
+                    val name = fileName(ContentDisposition.fileName(disposition), current.toString(), disposition, type)
+                    c.inputStream.use { save(it, name, type) }
+                    break
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Download failed: ${e.javaClass.simpleName}")
                 failed()

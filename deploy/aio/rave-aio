@@ -2,12 +2,14 @@
 # rave-aio: entrypoint and supervisor of the Rave all-in-one image
 # (deploy/aio/README.md). Runs under tini as the container's main process.
 #
-#   rave-aio start            (the default) prepare /data, start Dovecot and
-#                             Rave, and stop the container when either ends
+#   rave-aio start            (the default) prepare /data, start Dovecot, the
+#                             chat and the Office converter, then Rave; stop the
+#                             container when Rave or Dovecot ends
 #   rave-aio health           the image's HEALTHCHECK
 #   rave-aio adduser LOGIN    add a mail login (password on stdin or asked)
 #   rave-aio passwd LOGIN     set a login's password (the same)
 #   rave-aio users            list the logins
+#   rave-aio versions         what is in this image
 #   anything else             run as a command (e.g. /app/rav-email-server user-dir LOGIN)
 #
 # Settings are environment variables only; an empty one counts as unset, as
@@ -15,20 +17,81 @@
 # is below /data:
 #
 #   /data/rave   Rave's DATA_DIR: settings, caches, search indexes, and the
-#                keys that decrypt connected accounts (root only)
-#   /data/mail   the mailboxes (Maildir), owned by MAIL_UID:MAIL_GID
-#   /data/auth   Dovecot's user list and the doveadm API key (root only)
+#                keys that decrypt connected accounts (the user rave only)
+#   /data/mail   the mailboxes (Maildir), owned by MAIL_UID:MAIL_GID; homes
+#                group-readable, for Rave's export (Administration → Users)
+#   /data/auth   Dovecot's user list, the doveadm API key and the SSO
+#                introspection secret (the user rave only: Rave's helper
+#                edits the list; Dovecot reads it as root)
 #   /data/ssl    the IMAPS certificate (tls.crt, tls.key; made on first start)
+#   /data/chat   the chat, once RAVE_CHAT has been on: config/ (the stack's
+#                chat-config: homeserver config, registrations, secrets/),
+#                secrets/ (what Rave reads), matrix/ (the homeserver's
+#                database), bridges/<bridge>/ (each bridge's config.yaml and
+#                its database with the network sign-ins)
 #
 # The built-in Dovecot (RAVE_BUILTIN_IMAP): auto (the default) runs it unless
 # IMAP_HOST is set, on always runs it (IMAP_HOST must then be empty), off
 # never does (IMAP_HOST is then required). Without it the container is Rave
 # alone in front of your own mail server, and /data/rave is all it uses.
+#
+# The chat (RAVE_CHAT=on, off by default): the stack's `chat` profile inside
+# the container. The internal Matrix homeserver (Continuwuity, server name
+# chat.internal, not federated) on 127.0.0.1:8008 and the bridges named in
+# CHAT_BRIDGES on 127.0.0.1, set up by the stack's own chat/init.sh and
+# chat/bridge-start.sh. Off again, nothing runs and /data/chat stays.
+#
+# Files (FILES_ENABLED) is on unless set to false, unlike Rave's own default;
+# the files are in /data/rave, or in /data/files when a folder of its own (a
+# NAS share) is mapped there (FILES_DIR; see files_dir_default). Then the
+# files already kept in /data/rave are moved there at start.
+#
+# Office previews (RAVE_OFFICE_PREVIEWS, on by default): rave-office-convert
+# with ArtCraft's command-line tools turns Word, Excel, PowerPoint,
+# OpenDocument text and spreadsheet, and RTF attachments into PDFs, on
+# 127.0.0.1 as Rave's OFFICE_CLI_URL, unless OFFICE_CLI_URL names another
+# converter; off runs none. Gotenberg (xls, OpenDocument presentations) is
+# not in the image: OFFICE_CONVERTER_URL can name one beside it. Up to 0.18
+# the full image had it and Tika inside; their settings from then are read
+# as described at legacy_converters. Rave reads every attachment type itself
+# and no longer uses Tika (0.22).
+#
+# Rave runs as the user rave (uid 61000), without capabilities, with
+# MAIL_GID as an extra group so that it can read the mail for an export.
+# rave-aio itself, Dovecot's master and the start-up stay root.
+#
+# Supervision: Rave and Dovecot ending ends the container (its restart policy
+# starts it again). The homeserver, the bridges and the converter are each
+# started again when they end, after a pause that grows to a minute, without
+# touching Rave.
 set -euo pipefail
 
 DATA=/data
 RUN_DIR=/run/rave-aio
 HELPER=(/app/rav-email-server user-directory passwd-file "$DATA/auth/passwd")
+LIB=/usr/local/lib/rave-aio
+# Rave's own user (Dockerfile; a fixed id, so /data/rave keeps its owner from
+# one image to the next).
+RAVE_USER=rave
+
+# The chat: the binaries in the image, the stack's scripts, the data.
+CHAT_BIN=/opt/rave-chat/bin
+CHAT_LIB=$LIB/chat
+CHAT_DIR=$DATA/chat
+CHAT_CONFIG=$CHAT_DIR/config
+CHAT_SECRETS=$CHAT_DIR/secrets
+CHAT_HS_DIR=$CHAT_DIR/matrix
+CHAT_BRIDGE_DIR=$CHAT_DIR/bridges
+CHAT_SERVER_NAME=chat.internal
+CHAT_HS_PORT=8008
+CHAT_DEFAULT_BRIDGES=whatsapp,signal
+# The users the image makes for them (Dockerfile): continuwuity and
+# mautrix-<bridge>; rave-office for the Office converter.
+CONVERT_PORT=3010
+CONVERT_USER=rave-office
+CONVERT_BIN=/usr/local/bin/rave-office-convert
+# A minimal environment for every helper process: none of Rave's secrets.
+BASE_ENV=(PATH=/usr/local/bin:/usr/bin:/bin "TZ=${TZ:-UTC}" LC_ALL=C.UTF-8 LANG=C.UTF-8)
 
 say() { echo "rave-aio: $*" >&2; }
 fail() {
@@ -69,10 +132,16 @@ read_password() {
 }
 
 # The user directory helper, as Rave runs it: JSON request in, exit 0 done,
-# 1 refused, 2 unknown user.
+# 1 refused, 2 unknown user. As Rave's user, so that the list it writes again
+# stays Rave's (from `docker exec`, which is root).
 helper() {
   [[ -f $DATA/auth/passwd ]] || fail "no user list in $DATA/auth: the built-in mail server has not started yet (or RAVE_BUILTIN_IMAP is off)"
-  "${HELPER[@]}"
+  if [[ $(id -u) == 0 ]]; then
+    setpriv --reuid="$RAVE_USER" --regid="$RAVE_USER" --init-groups --no-new-privs \
+      --inh-caps=-all --bounding-set=-all -- "${HELPER[@]}"
+  else
+    "${HELPER[@]}"
+  fi
 }
 
 user_command() {
@@ -150,9 +219,12 @@ rave_defaults() {
   : "${IMAGE_PROXY_ENABLED:=true}"
   : "${FETCH_ACCOUNTS_ENABLED:=true}"
   : "${IDENTITY_SMTP_ENABLED:=true}"
+  # Files is on in this image (Rave's own default is off); FILES_ENABLED=false
+  # turns it off.
+  : "${FILES_ENABLED:=true}"
   : "${RUST_LOG:=info,tantivy=warn,async_imap=warn}"
   export ENVIRONMENT COOKIE_SECURE HOST PORT STATIC_DIR SESSION_PERSIST SESSION_TIMEOUT_HOURS \
-    BACKGROUND_WATCH IMAGE_PROXY_ENABLED FETCH_ACCOUNTS_ENABLED IDENTITY_SMTP_ENABLED RUST_LOG
+    BACKGROUND_WATCH IMAGE_PROXY_ENABLED FETCH_ACCOUNTS_ENABLED IDENTITY_SMTP_ENABLED FILES_ENABLED RUST_LOG
   # Always here: the one data volume.
   export DATA_DIR=$DATA/rave
 }
@@ -168,11 +240,185 @@ rave_builtin_wiring() {
   export PASSWORD_CHANGE_COMMAND="${HELPER[*]}" USER_DIRECTORY_COMMAND="${HELPER[*]}"
   export DOVEADM_API_URL=http://127.0.0.1:8080/doveadm/v1 DOVEADM_API_KEY_FILE=$DATA/auth/doveadm-api.key
   unset DOVEADM_API_KEY
+  # OIDC SSO sign-in and mailbox XOAUTH2: Rave's internal introspection
+  # listener on loopback, with Dovecot's shared secret on /data/auth.
+  export SSO_INTROSPECT_BIND=127.0.0.1:3002 SSO_INTROSPECT_SECRET_FILE=$DATA/auth/sso-introspect.key
+  export SSO_INTROSPECT_HOST=127.0.0.1 SSO_INTROSPECT_PORT=3002
   export LOGIN_CASE=lower
   # Dovecot has no full-text index: Rave's own index answers searches.
   : "${SERVER_SEARCH:=off}"
   : "${LOGIN_REQUIRE_ADDRESS:=false}"
   export SERVER_SEARCH LOGIN_REQUIRE_ADDRESS
+}
+
+# hand_over <user> <dir> [find options]: what in <dir> is not <user>'s yet
+# becomes <user>'s (user and group). For data an older image left to root
+# (it ran Rave as root). Only at start, before anything runs as that user, so
+# nothing changes under it; symbolic links themselves (-h, never what they
+# point to), and no file with more than one link (a hard link to another
+# file is not handed over with it).
+hand_over() {
+  local user=$1 dir=$2
+  shift 2
+  find "$dir" "$@" \( \! -user "$user" -o \! -group "$user" \) \( -type d -o -type l -o -links 1 \) \
+    -exec chown -h "$user:$user" {} + || fail "could not give $dir to the user $user (above)"
+}
+
+# /data/rave: Rave's. /data itself must let Rave through (a host folder made
+# 0700 would not).
+prepare_rave_data() {
+  if ! setpriv --reuid="$RAVE_USER" --regid="$RAVE_USER" --init-groups test -x "$DATA"; then
+    say "$DATA (the host folder) does not let other users through: adding o+x (passing through, not listing) for Rave's user"
+    chmod o+x "$DATA"
+  fi
+  install -d -m 0700 "$DATA/rave"
+  hand_over "$RAVE_USER" "$DATA/rave"
+  chmod 0700 "$DATA/rave"
+}
+
+# FILES_DIR, where Files keeps the users' files: as set, else /data/files
+# when that is a mount of its own (a share mapped there; a plain folder
+# inside /data is not taken, the files stay in /data/rave). Unset otherwise:
+# the files stay in /data/rave as before. Once the files were kept in a
+# FILES_DIR (Rave's files-dir.id in /data/rave), a mapping that is gone is
+# not taken as "keep them in /data/rave": Rave refuses Files until it is
+# back (nothing is deleted).
+files_dir_default() {
+  [[ ${FILES_ENABLED,,} == true ]] || return 0
+  if [[ -z ${FILES_DIR:-} ]] && mountpoint -q "$DATA/files" 2>/dev/null; then
+    export FILES_DIR=$DATA/files
+  elif [[ -z ${FILES_DIR:-} && -f $DATA/rave/files-dir.id ]]; then
+    say "Files: the files are kept in a folder of their own (/data/files), but nothing is mapped there now: Files is refused until the share is mapped to /data/files again (nothing was deleted)"
+  elif [[ -z ${FILES_DIR:-} && -d $DATA/files ]]; then
+    say "$DATA/files is a plain folder, not a mapping of its own: not used (the files stay in $DATA/rave; set FILES_DIR=$DATA/files to use it)"
+  fi
+  return 0
+}
+
+# Whether the folder $1 holds only what Rave keeps in a FILES_DIR (users'
+# folders, its marker and leftovers, a file system's lost+found), or nothing.
+files_dir_is_ravish() {
+  local e name
+  for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [[ -e $e || -L $e ]] || continue
+    name=${e##*/}
+    case $name in
+      .rave-files | .rave-write-test-* | .moving-* | .deleting-* | lost+found) ;;
+      *) [[ ${#name} -eq 64 && $name != *[!0-9a-f]* && -d $e && ! -L $e ]] || return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# FILES_DIR: Rave's (61000), 0700, as /data/rave. Only the folder itself and
+# what Rave keeps in it are given to Rave's user, never anything else in a
+# folder that is shared with others: one that holds other things and is not
+# Rave's yet is refused. A share that does not let root change owners (NFS
+# root squash, SMB) must already be writable for 61000; Rave itself refuses
+# to start when it is not. It is made only when Rave never used one (an
+# unmapped share is not replaced by an empty folder). Then the files kept in
+# /data/rave until now move there (as Rave's user, before Rave runs).
+prepare_files_dir() {
+  [[ -n ${FILES_DIR:-} && ${FILES_ENABLED,,} == true ]] || return 0
+  if [[ ! -d $FILES_DIR ]]; then
+    if [[ -f $DATA/rave/files-dir.id ]]; then
+      say "Files: FILES_DIR=$FILES_DIR is not there (is the share mapped?): Files is refused until it is back (nothing was deleted)"
+      return 0
+    fi
+    [[ -d $(dirname "$FILES_DIR") ]] || fail "FILES_DIR=$FILES_DIR: neither it nor its parent folder exists (is the share mapped?)"
+    install -d -m 0700 -o "$RAVE_USER" -g "$RAVE_USER" "$FILES_DIR"
+  fi
+  if [[ ! -f $FILES_DIR/.rave-files ]] && ! files_dir_is_ravish "$FILES_DIR"; then
+    fail "FILES_DIR=$FILES_DIR holds other things and is not Rave's: give Rave a folder of its own (an empty one), so nothing of others' is taken over"
+  fi
+  local d
+  chown -h "$RAVE_USER:$RAVE_USER" "$FILES_DIR" 2>/dev/null || true
+  for d in "$FILES_DIR"/.rave-files "$FILES_DIR"/????????????????????????????????????????????????????????????????; do
+    [[ -e $d ]] || continue
+    if ! find "$d" \( \! -user "$RAVE_USER" -o \! -group "$RAVE_USER" \) \( -type d -o -type l -o -links 1 \) \
+      -exec chown -h "$RAVE_USER:$RAVE_USER" {} + 2>/dev/null; then
+      say "could not give everything in $d to Rave's user ($RAVE_USER, 61000); fine if the share already lets 61000 write"
+    fi
+  done
+  chmod 0700 "$FILES_DIR" 2>/dev/null || true
+  setpriv --reuid="$RAVE_USER" --regid="$RAVE_USER" --init-groups test -w "$FILES_DIR" -a -x "$FILES_DIR" ||
+    fail "FILES_DIR=$FILES_DIR is not writable for Rave's user (61000): give the share to that user id, or make it writable for it"
+  say "Files: the files are in $FILES_DIR"
+  # Files still in /data/rave (FILES_DIR is new): moved, with nothing else
+  # running. Ones that cannot be moved are listed; Files stays refused for
+  # those users (Rave's log says why) until it is sorted out.
+  if compgen -G "$DATA/rave/????????????????????????????????????????????????????????????????/files" >/dev/null; then
+    say "Files: moving the files kept in $DATA/rave to $FILES_DIR (a copy when it is another disk: this can take a while)"
+    env -i "${BASE_ENV[@]}" DATA_DIR="$DATA/rave" FILES_DIR="$FILES_DIR" FILES_ENABLED=true STATIC_DIR="$STATIC_DIR" PORT="$PORT" HOST=127.0.0.1 \
+      setpriv --reuid="$RAVE_USER" --regid="$RAVE_USER" --init-groups --no-new-privs -- /app/rav-email-server files-move >&2 ||
+      say "Files: not every user's files could be moved (above); Files is refused for them until they are"
+  fi
+}
+
+# /data/auth: Rave's (its helper writes the user list there: passwd, .lock,
+# .new); Dovecot's start script makes the list and the doveadm API key there
+# as root, and handing them over waits until Dovecot has started. Anything
+# there that is not a plain file goes first: Dovecot's start script writes
+# these names as root.
+prepare_auth() {
+  local f
+  install -d -m 0700 "$DATA/auth"
+  for f in passwd passwd.lock passwd.new doveadm-api.key doveadm-api.key.new; do
+    if [[ -L $DATA/auth/$f || (-e $DATA/auth/$f && ! -f $DATA/auth/$f) ]]; then
+      say "removing $DATA/auth/$f: not a plain file"
+      rm -rf -- "${DATA:?}/auth/$f"
+    fi
+  done
+  hand_over "$RAVE_USER" "$DATA/auth" -maxdepth 1
+  chmod 0700 "$DATA/auth"
+}
+
+# Run a command as the mail user: no capabilities, no new privileges.
+as_mail() {
+  setpriv --reuid="$MAIL_UID" --regid="$MAIL_GID" --clear-groups --no-new-privs \
+    --inh-caps=-all --bounding-set=-all -- "$@"
+}
+
+# The mail homes, group-readable (MAIL_GID, which Rave has as an extra
+# group) for Administration → Users → Export, which reads the Maildir files:
+# a home that does not exist yet is made now (mode 2750, and its Maildir when
+# MAIL_PATH is the default), as Dovecot would make it 0700 and every file in
+# it 0600; and what exists gets group read (not the Sieve scripts, which Rave
+# reads through the doveadm API), with setgid directories so that Dovecot
+# keeps making what comes group-readable. As the mail user, who owns it all.
+# Homes outside /data/mail (MAIL_HOME) are left alone.
+mail_homes() {
+  local login home
+  [[ -s $DATA/auth/passwd ]] || return 0
+  while IFS= read -r login; do
+    [[ -n $login ]] || continue
+    home=$(doveadm user -f home "$login" 2>/dev/null) || continue
+    [[ $home == "$DATA/mail"/?* && $home != *..* ]] || continue
+    if [[ ! -e $home ]]; then
+      as_mail sh -c 'umask 027 && mkdir -p "$1" && if [ -z "$2" ]; then mkdir -p "$1/Maildir"; fi' sh "$home" "${MAIL_PATH:-}" ||
+        say "could not make the mail home $home"
+    fi
+  done < <(awk -F: 'NF && $1 !~ /^#/ { print $1 }' "$DATA/auth/passwd")
+  as_mail find "$DATA/mail" -mindepth 1 -type d -name sieve -prune -o \
+    -type d \! -perm -2050 -exec chmod g+rxs {} + -o \
+    -type f \! -perm -040 -exec chmod g+r {} + 2>&1 | sed 's/^/rave-aio: mail homes: /' >&2 || true
+}
+
+# Keep the mail homes as mail_homes makes them: again whenever the user list
+# changes (a user added in the web or with rave-aio adduser), checked every
+# 2 s.
+watch_mail_homes() {
+  local seen='' now
+  while :; do
+    now=$(stat -c '%i %Y %s' "$DATA/auth/passwd" 2>/dev/null || true)
+    if [[ $now != "$seen" ]]; then
+      # Dovecot looks at a changed list at most once a second.
+      sleep 1
+      mail_homes
+      seen=$now
+    fi
+    sleep 2
+  done
 }
 
 # /data/auth, /data/mail and /data/ssl for the built-in Dovecot.
@@ -181,15 +427,16 @@ prepare_mail_store() {
   case $uid in '' | *[!0-9]*) fail "MAIL_UID must be a number, not '$uid'" ;; esac
   case $gid in '' | *[!0-9]*) fail "MAIL_GID must be a number, not '$gid'" ;; esac
   [[ $uid -ne 0 ]] || fail "MAIL_UID must not be 0 (root)"
-  install -d -m 0700 "$DATA/auth"
-  chmod 0700 "$DATA/auth"
+  prepare_auth
   mkdir -p "$DATA/mail"
   # A new mail folder belongs to root: hand it to the mail user, who creates
-  # the homes in it. An existing one keeps its owner.
+  # the homes in it. An existing one keeps its owner. Group-readable with the
+  # setgid bit either way: Rave reads it as a member of MAIL_GID.
   if [[ $(stat -c %u "$DATA/mail") == 0 ]]; then
     chown "$uid:$gid" "$DATA/mail"
     chmod 0750 "$DATA/mail"
   fi
+  chmod g+rxs "$DATA/mail" || say "could not make $DATA/mail group-readable (g+rxs): Administration's export may miss mail"
   # The homes on the data volume (the stack's default layout, below /data/mail).
   if [[ -z ${MAIL_HOME:-} ]]; then
     MAIL_HOME="$DATA/mail/%{user | domain}/%{user | username}"
@@ -210,6 +457,329 @@ prepare_mail_store() {
     mv -f "$DATA/ssl/tls.crt.new" "$DATA/ssl/tls.crt"
   fi
   chmod 0600 "$DATA/ssl/tls.key"
+  # The helpers' users must not own the mail.
+  local u
+  for u in $(helper_ids); do
+    [[ $uid -ne $u && $gid -ne $u ]] || fail "MAIL_UID/MAIL_GID $uid:$gid is one of the image's own ids (61000-61199, for Rave, the chat and the converters): choose another"
+  done
+}
+
+# The ids of the image's own users (Dockerfile), one per line.
+helper_ids() {
+  getent passwd | awk -F: '$1 == "rave" || $1 == "continuwuity" || $1 == "rave-office" || $1 ~ /^mautrix-/ { print $3 }'
+}
+
+# --- Chat -------------------------------------------------------------------------
+
+# Whether the chat runs (prints 1 or 0), from RAVE_CHAT.
+chat_mode() {
+  local mode=${RAVE_CHAT:-off}
+  case ${mode,,} in
+    on | true | yes | 1) echo 1 ;;
+    off | false | no | 0) echo 0 ;;
+    *) fail "RAVE_CHAT is on or off, not '$mode'" ;;
+  esac
+}
+
+# The bridges this image has, one per line.
+chat_image_bridges() {
+  local f
+  for f in "$CHAT_BIN"/mautrix-*; do
+    [[ -x $f ]] && echo "${f##*/mautrix-}"
+  done
+  return 0
+}
+
+# The bridges to run, comma-separated (CHAT_BRIDGES; `none`: none). One that
+# is not in this image is left out with a note.
+chat_bridges() {
+  local list=${CHAT_BRIDGES:-$CHAT_DEFAULT_BRIDGES} id have out=()
+  list=${list,,}
+  [[ $list != none ]] || return 0
+  have=$(chat_image_bridges)
+  for id in ${list//,/ }; do
+    [[ " ${out[*]} " == *" $id "* ]] && continue
+    if ! grep -qxF -- "$id" <<<"$have"; then
+      # The image has a user for every bridge the stack knows.
+      if getent passwd "mautrix-$id" >/dev/null; then
+        say "chat: the $id bridge is not in this image (the :full image has every bridge); left out"
+      else
+        say "chat: unknown bridge '$id' in CHAT_BRIDGES (this image has: $(paste -sd' ' <<<"$have")); left out"
+      fi
+      continue
+    fi
+    out+=("$id")
+  done
+  local IFS=,
+  echo "${out[*]}"
+}
+
+# The stack's chat/init.sh with this container's paths, as the stack's
+# chat-init and the LXC install's `rave-admin chat prepare` run it: secrets
+# made once and kept in /data/chat/config/secrets, everything else written
+# again from them. Then owners and modes for the users that read them.
+chat_prepare() {
+  local bridges=$1 d id
+  install -d -m 0755 "$CHAT_DIR" "$CHAT_BRIDGE_DIR"
+  install -d -m 0711 "$CHAT_CONFIG"
+  install -d -m 0700 "$CHAT_SECRETS"
+  install -d -m 0700 -o continuwuity -g continuwuity "$CHAT_HS_DIR"
+  env -i "${BASE_ENV[@]}" \
+    CHAT_BRIDGES="${bridges:-none}" \
+    TELEGRAM_API_ID="${TELEGRAM_API_ID:-}" TELEGRAM_API_HASH="${TELEGRAM_API_HASH:-}" \
+    MATRIX_SERVER_NAME=$CHAT_SERVER_NAME \
+    CHAT_CONFIG_DIR="$CHAT_CONFIG" CHAT_SECRETS_OUT="$CHAT_SECRETS" \
+    CHAT_HS_DATA="$CHAT_HS_DIR" CHAT_HS_DATABASE="$CHAT_HS_DIR" \
+    CHAT_HS_LISTEN=127.0.0.1 CHAT_HS_URL="http://127.0.0.1:$CHAT_HS_PORT" \
+    CHAT_BRIDGE_HOST=127.0.0.1 CHAT_BRIDGE_LISTEN=127.0.0.1 \
+    sh "$CHAT_LIB/init.sh" 2>&1 | sed -u 's/^/rave-aio: /' >&2 || fail "chat: the chat set-up failed (above)"
+  # The homeserver reads its configuration, each bridge its directory, Rave
+  # the secrets (group rave, as on the LXC install); config/secrets (every
+  # token and the admin password) stays root's.
+  chown root:continuwuity "$CHAT_CONFIG/continuwuity.toml" "$CHAT_CONFIG/continuwuity-admin.toml"
+  chmod 0640 "$CHAT_CONFIG/continuwuity.toml" "$CHAT_CONFIG/continuwuity-admin.toml"
+  chown -R "root:$RAVE_USER" "$CHAT_SECRETS"
+  chmod 0750 "$CHAT_SECRETS"
+  find "$CHAT_SECRETS" -type f -exec chmod 0640 {} +
+  # A database copied in from elsewhere (a restore) gets its owner back.
+  [[ $(stat -c %u "$CHAT_HS_DIR") == $(id -u continuwuity) ]] || chown -R continuwuity:continuwuity "$CHAT_HS_DIR"
+  chat_admin_account
+  for d in "$CHAT_CONFIG"/*/; do
+    id=$(basename "$d")
+    [[ $id == secrets || $id == doublepuppet ]] && continue
+    getent group "mautrix-$id" >/dev/null || continue
+    chown -R "root:mautrix-$id" "$d"
+    chmod 0750 "$d"
+    find "$d" -type f -exec chmod 0640 {} +
+  done
+  for id in ${bridges//,/ }; do
+    install -d -m 0700 -o "mautrix-$id" -g "mautrix-$id" "$CHAT_BRIDGE_DIR/$id"
+    [[ $(stat -c %u "$CHAT_BRIDGE_DIR/$id") == $(id -u "mautrix-$id") ]] ||
+      chown -R "mautrix-$id:mautrix-$id" "$CHAT_BRIDGE_DIR/$id"
+  done
+}
+
+# Run a command as one of the image's helper users: no capabilities, no new
+# privileges, files private to it, and only the environment given before it
+# (as NAME=value words) plus BASE_ENV.
+#   as_user <user> <dir> [NAME=value ...] -- command ...
+as_user() {
+  local user=$1 dir=$2 envs=()
+  shift 2
+  while [[ $# -gt 0 && $1 != -- ]]; do
+    envs+=("$1")
+    shift
+  done
+  shift
+  cd "$dir"
+  umask 077
+  exec env -i "${BASE_ENV[@]}" HOME="$dir" "${envs[@]}" \
+    setpriv --reuid="$user" --regid="$user" --init-groups --no-new-privs \
+    --inh-caps=-all --bounding-set=-all -- "$@"
+}
+
+# A new database: the homeserver's admin account, made by a run of its own
+# with continuwuity-admin.toml (chat/init.sh), which makes it and stops. Its
+# output goes to the log without the lines that hold the admin password
+# (Continuwuity prints it). When that fails the database is emptied again,
+# so that the next start makes the account rather than leaving the admin
+# role to the first Rave user.
+chat_admin_account() {
+  local log=$RUN_DIR/matrix-admin.log rc=0
+  grep -q 'users create-user' "$CHAT_CONFIG/continuwuity-admin.toml" || return 0
+  say "chat: making the homeserver's admin account (a new database)"
+  (umask 077 && : >"$log")
+  (as_user continuwuity "$CHAT_HS_DIR" CONTINUWUITY_LOG_COLORS=false -- \
+    timeout 120 "$CHAT_BIN/continuwuity" -c "$CHAT_CONFIG/continuwuity-admin.toml") >"$log" 2>&1 || rc=$?
+  grep -vF -f "$CHAT_CONFIG/secrets/admin_password" "$log" | sed 's/^/[matrix-admin] /' >&2 || true
+  rm -f "$log"
+  if ((rc != 0)); then
+    find "$CHAT_HS_DIR" -mindepth 1 -delete
+    fail "chat: the homeserver could not make its admin account (status $rc, above)"
+  fi
+}
+
+run_homeserver() {
+  as_user continuwuity "$CHAT_HS_DIR" CONTINUWUITY_LOG_COLORS=false -- \
+    "$CHAT_BIN/continuwuity" -c "$CHAT_CONFIG/continuwuity.toml"
+}
+
+# A bridge, through the stack's bridge-start.sh (BRIDGE_NATIVE=1: the bridge
+# binary itself, as on the LXC install). Its settings from the environment,
+# as the stack passes them from .env.
+run_bridge() {
+  local id=$1 v envs=()
+  for v in $(compgen -v | grep -E '^CHAT_BACKFILL_[A-Z0-9_]+$' || true); do
+    envs+=("$v=${!v}")
+  done
+  as_user "mautrix-$id" "$CHAT_BRIDGE_DIR/$id" \
+    BRIDGE="$id" BRIDGE_NATIVE=1 BRIDGE_DATA="$CHAT_BRIDGE_DIR/$id" BRIDGE_BIN="$CHAT_BIN/mautrix-$id" \
+    CHAT_CONFIG_DIR="$CHAT_CONFIG" PATH="$CHAT_BIN:/usr/local/bin:/usr/bin:/bin" \
+    CHAT_BRIDGE_ADMINS="${CHAT_BRIDGE_ADMINS:-}" CONTACT_NAMES="${CHAT_CONTACT_NAMES:-false}" \
+    TELEGRAM_API_ID="${TELEGRAM_API_ID:-}" TELEGRAM_API_HASH="${TELEGRAM_API_HASH:-}" "${envs[@]}" \
+    -- sh "$CHAT_LIB/bridge-start.sh"
+}
+
+chat_hs_ready() {
+  curl -fsS -m 2 -o /dev/null "http://127.0.0.1:$CHAT_HS_PORT/_matrix/client/versions" 2>/dev/null
+}
+
+# Start the homeserver and the bridges that chat_prepare set up (those with a
+# bridge.env: Telegram without its API keys has none).
+chat_start() {
+  local bridges=$1 id i
+  keep matrix run_homeserver
+  for ((i = 0; i < 300; i++)); do
+    chat_hs_ready && break
+    sleep 0.2
+  done
+  chat_hs_ready || say "chat: the homeserver does not answer yet; starting the bridges anyway (they wait for it)"
+  for id in ${bridges//,/ }; do
+    [[ -f $CHAT_CONFIG/$id/bridge.env ]] || continue
+    keep "$id" run_bridge "$id"
+  done
+}
+
+# Rave's wiring to the internal homeserver, as the stack's chat profile and
+# `rave-admin chat enable` have it.
+rave_chat_wiring() {
+  export MATRIX_MODE=internal MATRIX_HOMESERVER_URL=http://127.0.0.1:$CHAT_HS_PORT
+  export MATRIX_SERVER_NAME=$CHAT_SERVER_NAME CHAT_SECRETS_DIR=$CHAT_SECRETS
+}
+
+# --- Office previews --------------------------------------------------------------
+
+# Whether the built-in converter runs (prints 1 or 0), from
+# RAVE_OFFICE_PREVIEWS (on, the default, or off) and OFFICE_CLI_URL (another
+# converter, used instead).
+office_mode() {
+  local mode=${RAVE_OFFICE_PREVIEWS:-on}
+  case ${mode,,} in
+    on | true | yes | 1 | auto)
+      if [[ -n ${OFFICE_CLI_URL:-} || ! -x $CONVERT_BIN ]]; then echo 0; else echo 1; fi
+      ;;
+    off | false | no | 0) echo 0 ;;
+    *) fail "RAVE_OFFICE_PREVIEWS is on or off, not '$mode'" ;;
+  esac
+}
+
+# Settings for the Tika and Gotenberg the full image had up to 0.18, and
+# Tika's beside it up to 0.21. Rave no longer uses Tika (0.22): TIKA_URL,
+# the other TIKA_* and RAVE_BUILTIN_TIKA are named once and not passed on.
+# An OFFICE_CONVERTER_URL naming the built-in Gotenberg (127.0.0.1:3000) is
+# dropped, as nothing answers there now; one beside the container still
+# works. RAVE_BUILTIN_OFFICE is read no more, but RAVE_BUILTIN_OFFICE=off
+# (no built-in Office previews) stands for RAVE_OFFICE_PREVIEWS=off when
+# that is not set. One line each.
+legacy_converters() {
+  local local_url='^https?://(127\.0\.0\.1|localhost|\[::1\])' v tika=()
+  for v in $(compgen -e); do
+    [[ $v == TIKA_* || $v == RAVE_BUILTIN_TIKA ]] || continue
+    [[ -n ${!v} ]] && tika+=("$v")
+    unset "$v"
+  done
+  if ((${#tika[@]})); then
+    say "Tika is no longer used by Rave 0.22 (it reads every attachment type itself): ${tika[*]} ignored; you can remove them from the container's settings, and a Tika container beside it, to free memory"
+  fi
+  if [[ ${OFFICE_CONVERTER_URL:-} =~ ${local_url}:3000(/.*)?$ ]]; then
+    say "OFFICE_CONVERTER_URL=$OFFICE_CONVERTER_URL was the full image's built-in Gotenberg, which is gone since 0.19: ignored (the built-in converter previews Word, Excel, PowerPoint, OpenDocument text and spreadsheets, and RTF)"
+    unset OFFICE_CONVERTER_URL
+  fi
+  if [[ -n ${RAVE_BUILTIN_OFFICE:-} ]]; then
+    case ${RAVE_BUILTIN_OFFICE,,} in
+      off | false | no | 0)
+        if [[ -z ${RAVE_OFFICE_PREVIEWS:-} ]]; then
+          say "RAVE_BUILTIN_OFFICE=off read as RAVE_OFFICE_PREVIEWS=off (RAVE_BUILTIN_OFFICE is gone since 0.19)"
+          RAVE_OFFICE_PREVIEWS=off
+        fi
+        ;;
+      *) say "RAVE_BUILTIN_OFFICE=$RAVE_BUILTIN_OFFICE: ignored, the image has no Gotenberg since 0.19 (RAVE_OFFICE_PREVIEWS turns the built-in converter on or off)" ;;
+    esac
+  fi
+}
+
+# bytes <size>: 512m, 2g, 1048576 (bytes) as bytes, for prlimit.
+bytes() {
+  local v=${1,,} n
+  n=${v%[kmg]}
+  case $n in '' | *[!0-9]*) fail "not a size: '$1' (a number with k, m or g after it, e.g. 2g)" ;; esac
+  case $v in
+    *k) echo $((n * 1024)) ;;
+    *m) echo $((n * 1024 * 1024)) ;;
+    *g) echo $((n * 1024 * 1024 * 1024)) ;;
+    *) echo "$n" ;;
+  esac
+}
+
+# Where the converter keeps the documents it is converting (CONVERT_TMP): in
+# memory, as the stack's tmpfs /tmp, so attachments in clear text do not
+# touch the disk. /run/rave-aio when it is a tmpfs (--tmpfs
+# /run/rave-aio:size=512m, which also caps it), else /dev/shm when it is one
+# of at least 256 MB (--shm-size), else the container's writable layer,
+# with a note. Sets CONVERT_TMP_PARENT (the converter's directory is made
+# in it at each start) and says which.
+CONVERT_TMP_PARENT=$RUN_DIR
+choose_convert_tmp() {
+  local shm_kb
+  if [[ $(stat -f -c %T "$RUN_DIR" 2>/dev/null) == tmpfs ]]; then
+    CONVERT_TMP_PARENT=$RUN_DIR
+    say "Office converter: documents in memory ($RUN_DIR is a tmpfs)"
+    return 0
+  fi
+  shm_kb=$(df -k --output=size /dev/shm 2>/dev/null | tail -n 1 | tr -d ' ')
+  if [[ $(stat -f -c %T /dev/shm 2>/dev/null) == tmpfs && $shm_kb =~ ^[0-9]+$ ]] && ((shm_kb >= 256 * 1024)); then
+    CONVERT_TMP_PARENT=/dev/shm
+    say "Office converter: documents in memory (/dev/shm, $((shm_kb / 1024)) MB)"
+    return 0
+  fi
+  CONVERT_TMP_PARENT=$RUN_DIR
+  say "Office converter: documents being converted go to the container's disk while it works on them; add --tmpfs /run/rave-aio:size=512m (compose: tmpfs: [\"/run/rave-aio:size=512m\"]) to keep them in memory"
+}
+
+# rave-office-convert as the stack runs it (deploy/stack/compose.convert.yml:
+# the same settings and defaults), as its own user without capabilities or
+# new privileges, on 127.0.0.1 only (CONVERT_HOST). Its files, including
+# the documents it is converting, in a directory of its own made new at each
+# start (choose_convert_tmp). The stack's container limits as process limits, which the
+# tools it runs inherit: at most 128 processes and threads, files up to
+# 512 MB, RAVE_OFFICE_CONVERT_MEMORY of address space per process (2g by
+# default: address space, not memory in use, so above the stack's 1g), no
+# core dumps, and a lower CPU priority than Rave (the stack caps it at one
+# CPU; nothing here can).
+# kill_user <user>: SIGKILL every process of that user.
+kill_user() {
+  local uid f pid key value _
+  uid=$(id -u "$1" 2>/dev/null) || return 0
+  for f in /proc/[0-9]*/status; do
+    pid=${f#/proc/}
+    pid=${pid%/status}
+    while read -r key value _; do
+      if [[ $key == Uid: ]]; then
+        [[ $value == "$uid" ]] && kill -KILL "$pid" 2>/dev/null
+        break
+      fi
+    done <"$f" 2>/dev/null || true
+  done
+  return 0
+}
+
+run_converter() {
+  local home
+  # What a converter that crashed may have left running: its CLIs die with
+  # it (PR_SET_PDEATHSIG), but not what they started.
+  kill_user "$CONVERT_USER"
+  # The last run's (mktemp: /dev/shm is everyone's, so no fixed name).
+  rm -rf "$CONVERT_TMP_PARENT"/rave-office-convert.*
+  home=$(mktemp -d "$CONVERT_TMP_PARENT/rave-office-convert.XXXXXX")
+  chown "$CONVERT_USER:$CONVERT_USER" "$home"
+  install -d -m 0700 -o "$CONVERT_USER" -g "$CONVERT_USER" "$home/tmp"
+  as_user "$CONVERT_USER" "$home" CONVERT_HOST=127.0.0.1 CONVERT_PORT="$CONVERT_PORT" \
+    CONVERT_TMP="$home/tmp" CONVERT_MAX_MB="${RAVE_OFFICE_CONVERT_MAX_MB:-30}" \
+    CONVERT_TIMEOUT_SECS="${OFFICE_PREVIEW_TIMEOUT_SECS:-60}" \
+    CONVERT_CONCURRENCY="${RAVE_OFFICE_CONVERT_CONCURRENCY:-2}" -- \
+    prlimit --nproc=128 --fsize=$((512 * 1024 * 1024)) --core=0 \
+    --as="$(bytes "${RAVE_OFFICE_CONVERT_MEMORY:-2g}")" -- \
+    nice -n 10 "$CONVERT_BIN"
 }
 
 # --- Supervision ----------------------------------------------------------------
@@ -217,6 +787,7 @@ prepare_mail_store() {
 RAVE_PID=
 DOVECOT_PID=
 STOPPING=
+KEEPERS=()
 
 # Stop a child with SIGTERM, then SIGKILL after $2 seconds.
 stop_child() {
@@ -234,10 +805,72 @@ stop_child() {
   wait "$pid" 2>/dev/null || true
 }
 
-# Rave first (it may be delivering into Dovecot), then Dovecot.
+# keep <name> <command...>: run the command (a function above) in the
+# background and start it again whenever it ends, after 2 s, doubling up to
+# 60 s while it keeps failing (back to 2 s after 2 minutes up). Its output
+# goes to the container's log with "[<name>] " in front. SIGTERM to the
+# keeper stops the command (SIGKILL after 5 s) and then the keeper.
+keep() {
+  local name=$1
+  shift
+  (
+    local child='' stopping='' delay=2 started rc i
+    trap 'stopping=1; [[ -n $child ]] && kill -TERM "$child" 2>/dev/null' TERM
+    trap '' INT
+    while [[ -z $stopping ]]; do
+      started=$SECONDS
+      "$@" > >(sed -u "s/^/[$name] /") 2>&1 &
+      child=$!
+      [[ -z $stopping ]] || kill -TERM "$child" 2>/dev/null || true
+      rc=0
+      wait "$child" || rc=$?
+      if [[ -n $stopping ]]; then
+        for ((i = 0; i < 50; i++)); do
+          kill -0 "$child" 2>/dev/null || break
+          sleep 0.1
+        done
+        kill -KILL "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+        exit 0
+      fi
+      child=''
+      if ((SECONDS - started > 120)); then delay=2; fi
+      say "$name ended (status $rc); starting it again in $delay s"
+      sleep "$delay" &
+      wait $! || true
+      delay=$((delay * 2 > 60 ? 60 : delay * 2))
+    done
+  ) &
+  KEEPERS+=($!)
+}
+
+# Rave, the chat and the converter together, then Dovecot (Rave may be
+# delivering into it): at most 6 + 2 s, within Docker's default 10 s
+# (docker stop, --stop-timeout; the templates give 20 s).
 stop_all() {
-  stop_child "$RAVE_PID" 6
-  stop_child "$DOVECOT_PID" 3
+  local pid i alive
+  local -a pids=()
+  [[ -z $RAVE_PID ]] || pids+=("$RAVE_PID")
+  pids+=("${KEEPERS[@]+"${KEEPERS[@]}"}")
+  if ((${#pids[@]})); then
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    for ((i = 0; i < 60; i++)); do
+      alive=0
+      for pid in "${pids[@]}"; do
+        kill -0 "$pid" 2>/dev/null && alive=1
+      done
+      ((alive)) || break
+      sleep 0.1
+    done
+    if [[ -n $RAVE_PID ]] && kill -0 "$RAVE_PID" 2>/dev/null; then
+      say "pid $RAVE_PID did not stop in 6 s; killing it"
+    fi
+    for pid in "${pids[@]}"; do
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    done
+  fi
+  stop_child "$DOVECOT_PID" 2
 }
 
 on_signal() {
@@ -247,18 +880,49 @@ on_signal() {
   exit 0
 }
 
+versions() {
+  echo "Rave ${RAVE_AIO_VERSION:-?}"
+  echo "dovecot ${RAVE_AIO_DOVECOT_VERSION:-?}"
+  cat "$LIB/versions" 2>/dev/null || true
+}
+
 start() {
   [[ -d $DATA ]] || fail "$DATA is missing: map a folder or volume to $DATA"
   unset_empty
-  local builtin
+  local builtin chat office bridges=''
   builtin=$(builtin_mode)
+  chat=$(chat_mode)
+  legacy_converters
+  office=$(office_mode)
+  # (Checked here, so that a bad value stops the start rather than the keeper.)
+  bytes "${RAVE_OFFICE_CONVERT_MEMORY:-2g}" >/dev/null
   rave_defaults
-  install -d -m 0700 "$DATA/rave"
-  chmod 0700 "$DATA/rave"
-  mkdir -p "$RUN_DIR"
+  prepare_rave_data
+  files_dir_default
+  prepare_files_dir
+  install -d -m 0755 -o root -g root "$RUN_DIR"
   rm -f "$RUN_DIR/builtin"
 
-  say "Rave ${RAVE_AIO_VERSION:-?}, Dovecot ${RAVE_AIO_DOVECOT_VERSION:-?}; built-in mail server $([[ $builtin == 1 ]] && echo on || echo "off (IMAP_HOST=$IMAP_HOST)")"
+  say "Rave ${RAVE_AIO_VERSION:-?}, Dovecot ${RAVE_AIO_DOVECOT_VERSION:-?} (image ${RAVE_AIO_VARIANT:-default}); built-in mail server $([[ $builtin == 1 ]] && echo on || echo "off (IMAP_HOST=$IMAP_HOST)")"
+  if [[ $chat == 1 ]]; then
+    bridges=$(chat_bridges)
+    say "chat on: homeserver $CHAT_SERVER_NAME, bridges: ${bridges:-none}"
+  else
+    say "chat off$([[ -d $CHAT_DIR ]] && echo " (its data in $CHAT_DIR is kept)")"
+  fi
+  case ${FILES_ENABLED,,} in
+    true) say "Files: on ($([[ ${FILES_QUOTA_MB:-5120} == 0 ]] && echo "no quota" || echo "quota ${FILES_QUOTA_MB:-5120} MB per user"))" ;;
+    false) say "Files: off (FILES_ENABLED=false)" ;;
+    *) say "Files: FILES_ENABLED=$FILES_ENABLED (Rave reads true or false)" ;;
+  esac
+  if [[ $office == 1 ]]; then
+    say "Office previews: built-in converter (Word, Excel, PowerPoint, OpenDocument text and spreadsheets, RTF)${OFFICE_CONVERTER_URL:+; Gotenberg at $OFFICE_CONVERTER_URL for the rest}"
+    choose_convert_tmp
+  elif [[ -n ${OFFICE_CLI_URL:-} ]]; then
+    say "Office previews: the converter at $OFFICE_CLI_URL${OFFICE_CONVERTER_URL:+; Gotenberg at $OFFICE_CONVERTER_URL}"
+  else
+    say "Office previews: $([[ -n ${OFFICE_CONVERTER_URL:-} ]] && echo "Gotenberg at $OFFICE_CONVERTER_URL" || echo "off (RAVE_OFFICE_PREVIEWS=off)")"
+  fi
 
   trap on_signal TERM INT
 
@@ -268,7 +932,7 @@ start() {
     touch "$RUN_DIR/builtin"
     # The stack's start script: writes the storage settings, then execs
     # Dovecot in the foreground (its log goes to stdout).
-    sh /usr/local/lib/rave-aio/dovecot-start.sh &
+    sh "$LIB/dovecot-start.sh" &
     DOVECOT_PID=$!
     local i
     for ((i = 0; i < 300; i++)); do
@@ -283,19 +947,45 @@ start() {
       stop_all
       fail "Dovecot did not open port 143 within 60 s"
     }
+    # The user list and the keys Dovecot's start script made (as root).
+    hand_over "$RAVE_USER" "$DATA/auth" -maxdepth 1
+    keep mailhomes watch_mail_homes
+  else
+    # Without the built-in Dovecot, SSO sign-in is not offered: its mailbox
+    # path only works with the bundled Dovecot (docs/sso.md).
+    unset SSO_INTROSPECT_BIND SSO_INTROSPECT_SECRET_FILE SSO_INTROSPECT_HOST SSO_INTROSPECT_PORT
   fi
 
-  # Rave gets neither the image's switches nor Dovecot's proxy password.
+  if [[ $office == 1 ]]; then
+    keep convert run_converter
+    export OFFICE_CLI_URL=http://127.0.0.1:$CONVERT_PORT
+  fi
+  if [[ $chat == 1 ]]; then
+    chat_prepare "$bridges"
+    chat_start "$bridges"
+    rave_chat_wiring
+  fi
+
+  # Rave gets neither the image's switches nor Dovecot's proxy password, nor
+  # the bridges' settings. As its own user, without capabilities; MAIL_GID
+  # as an extra group for reading the mail (export).
+  local groups=$RAVE_USER
+  [[ $builtin != 1 ]] || groups="$groups,$MAIL_GID"
   (
     cd /app
-    exec env -u RAVE_BUILTIN_IMAP -u MAIL_PROXY_PASSWORD -u MAIL_UID -u MAIL_GID -u MAIL_HOME \
-      /app/rav-email-server
+    exec env -u RAVE_BUILTIN_IMAP -u RAVE_BUILTIN_OFFICE -u RAVE_CHAT -u CHAT_BRIDGES \
+      -u RAVE_OFFICE_PREVIEWS -u RAVE_OFFICE_CONVERT_MAX_MB -u RAVE_OFFICE_CONVERT_CONCURRENCY -u RAVE_OFFICE_CONVERT_MEMORY \
+      -u MAIL_PROXY_PASSWORD -u MAIL_UID -u MAIL_GID -u MAIL_HOME -u TELEGRAM_API_ID -u TELEGRAM_API_HASH \
+      HOME="$DATA/rave" USER="$RAVE_USER" LOGNAME="$RAVE_USER" \
+      setpriv --reuid="$RAVE_USER" --regid="$RAVE_USER" --groups="$groups" --no-new-privs \
+      --inh-caps=-all --bounding-set=-all -- /app/rav-email-server
   ) &
   RAVE_PID=$!
 
-  # Either one ending ends the container (its restart policy brings it back).
+  # Rave or Dovecot ending ends the container (its restart policy brings it
+  # back); the others are started again by their keepers.
   local rc=0 who
-  wait -n || rc=$?
+  wait -n "$RAVE_PID" ${DOVECOT_PID:+"$DOVECOT_PID"} || rc=$?
   [[ -z $STOPPING ]] || exit 0
   if ! kill -0 "$RAVE_PID" 2>/dev/null; then who=Rave; else who=Dovecot; fi
   say "$who exited (status $rc); stopping the container"
@@ -308,5 +998,6 @@ case ${1:-start} in
   health) health ;;
   adduser | passwd) user_command "$@" ;;
   users) echo '{"op":"list"}' | helper ;;
+  versions) versions ;;
   *) exec "$@" ;;
 esac

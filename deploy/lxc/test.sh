@@ -45,6 +45,14 @@ EOF
 cat >"$BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
 echo "systemctl $*" >>"$FAKE_LOG"
+# A running unit's main process (its /proc/<pid>/ns/net under the root is the test's).
+if [[ $1 == show && $2 == -p && $3 == MainPID ]]; then
+  echo "${FAKE_MAINPID:-0}"
+  exit 0
+fi
+# Units that are not running (FAKE_INACTIVE) or not enabled (FAKE_DISABLED).
+[[ $1 == is-active && " ${FAKE_INACTIVE:-} " == *" ${!#} "* ]] && exit 3
+[[ $1 == is-enabled && " ${FAKE_DISABLED:-} " == *" ${!#} "* ]] && exit 1
 # FAKE_DOWN: a file that exists while Dovecot is stopped (a failed restart
 # stops it, a start starts it).
 case "$1 ${!#}" in
@@ -88,22 +96,39 @@ case " $* " in
   # The messages here: FAKE_HERE, else as many as the last copy left.
   *" search "*) [[ ${FAKE_HERE_FAIL:-0} == 1 ]] && exit 68
     for ((i = 1; i < $#; i++)); do [[ ${!i} == -u ]] && { j=$((i + 1)); login=${!j}; }; done
-    # Saved since the last copy: FAKE_SAVED.
-    [[ " $* " == *" SAVEDSINCE "* ]] && { for ((n = 0; n < ${FAKE_SAVED:-0}; n++)); do echo "guid$n $n"; done; exit 0; }
+    # Saved since the date: what copies saved then or later (their times in
+    # .saved), and FAKE_SAVED more (delivered here).
+    if [[ " $* " == *" SAVEDSINCE "* ]]; then
+      saved=$(awk -v s="${!#}" '$1 >= s' "$FAKE_DIR/vmail/$login/Maildir/.saved" 2>/dev/null | wc -l)
+      for ((n = 0; n < saved + ${FAKE_SAVED:-0}; n++)); do echo "guid$n $n"; done
+      exit 0
+    fi
     here=${FAKE_HERE:-$(cat "$FAKE_DIR/vmail/$login/Maildir/.count" 2>/dev/null || echo 0)}
     for ((n = 0; n < here; n++)); do echo "guid$n $n"; done ;;
   *" mailbox status "*) [[ ${FAKE_THERE_FAIL:-0} == 1 ]] && { echo "Authentication failed" >&2; exit 77; }
     printf 'messages\n%s\n' "${FAKE_THERE:-0}" ;;
   # FAKE_BACKUP_RC_ONCE: that exit for the first backup only, as when the copy
   # here no longer fits the mailbox there and a fresh one does.
-  *" backup "*) if [[ -n ${FAKE_BACKUP_RC_ONCE:-} && ! -e $FAKE_DIR/backup.once ]]; then
+  # FAKE_BACKUP_SAVES: messages a backup saved here before it failed (or was
+  # stopped); FAKE_BACKUP_KILL=1: the run is stopped meanwhile (systemctl
+  # stop). A copy made leaves FAKE_THERE. When messages were saved: in .saved.
+  *" backup "*) dir=$FAKE_DIR/vmail/${*: -2:1}/Maildir
+    count=$(cat "$dir/.count" 2>/dev/null || echo 0)
+    saves() { mkdir -p "$dir"; for ((n = 0; n < $1; n++)); do date +%s >>"$dir/.saved"; done; }
+    if [[ -n ${FAKE_BACKUP_SAVES:-} ]]; then
+      saves "$FAKE_BACKUP_SAVES"
+      count=$((count + FAKE_BACKUP_SAVES))
+      echo "$count" >"$dir/.count"
+    fi
+    [[ ${FAKE_BACKUP_KILL:-0} == 1 ]] && { kill -TERM "$PPID"; exit 143; }
+    if [[ -n ${FAKE_BACKUP_RC_ONCE:-} && ! -e $FAKE_DIR/backup.once ]]; then
       touch "$FAKE_DIR/backup.once"
       exit "$FAKE_BACKUP_RC_ONCE"
     fi
     rm -f "$FAKE_DIR/backup.once"
     if [[ ${FAKE_BACKUP_RC:-0} == 0 ]]; then
-      mkdir -p "$FAKE_DIR/vmail/${*: -2:1}/Maildir"
-      echo "${FAKE_THERE:-0}" >"$FAKE_DIR/vmail/${*: -2:1}/Maildir/.count"
+      saves $((${FAKE_THERE:-0} > count ? ${FAKE_THERE:-0} - count : 0))
+      echo "${FAKE_THERE:-0}" >"$dir/.count"
     fi
     exit "${FAKE_BACKUP_RC:-0}" ;;
 esac
@@ -254,6 +279,30 @@ mkdir -p "$(dirname "$SCRIPT")"
 echo '# mine' >"$SCRIPT"
 check "own script: migrate" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >/dev/null 2>&1"
 check "own script: kept" test "$(cat "$SCRIPT")" = '# mine'
+
+# --- OIDC SSO mailbox introspection migration ---------------------------------------
+new_root sso
+cat >"$ROOT/etc/rave/rave.env" <<'EOF'
+# ---- BEGIN managed by install.sh: rerun it to change these (see install.conf) ----
+DOVEADM_API_KEY_FILE=/etc/dovecot/auth/doveadm-api.key
+LOGIN_CASE=lower
+# ---- END managed by install.sh ----
+EOF
+: >"$LOG"
+check "sso: migrate runs" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >/dev/null 2>&1"
+SSO_SECRET=$ROOT/etc/dovecot/auth/sso-introspect.key
+check "sso: secret key generated, mode 600" bash -c "[[ \$(stat -c %a '$SSO_SECRET') == 600 && \$(wc -c <'$SSO_SECRET') == 64 ]]"
+SSO_KEY=$(cat "$SSO_SECRET")
+check "sso: Dovecot's OAuth2 block written to rave-secrets.conf" bash -c "grep -qxF '# OIDC SSO mailbox sign-in (managed by Rave)' '$ROOT/etc/dovecot/rave-secrets.conf' && grep -qxF '!include /etc/dovecot/sso-mechanisms.conf' '$ROOT/etc/dovecot/rave-secrets.conf' && grep -qF 'introspection_url = http://dovecot:${SSO_KEY}@127.0.0.1:3002/internal/sso/introspect' '$ROOT/etc/dovecot/rave-secrets.conf'"
+check "sso: XOAUTH2 mechanisms start off until a provider is enabled" bash -c "grep -qx 'auth_mechanisms = plain' '$ROOT/etc/dovecot/sso-mechanisms.conf' && test -x '$ROOT/usr/local/sbin/rave-dovecot-sso-mechanisms' && test -f '$ROOT/etc/systemd/system/rave-dovecot-sso.path'"
+check "sso: secrets file root-only (600)" test "$(stat -c %a "$ROOT/etc/dovecot/rave-secrets.conf")" = 600
+check "sso: Rave gets the loopback listener settings" bash -c "grep -qx 'SSO_INTROSPECT_BIND=127.0.0.1:3002' '$ROOT/etc/rave/rave.env' && grep -qxF 'SSO_INTROSPECT_SECRET_FILE=/etc/dovecot/auth/sso-introspect.key' '$ROOT/etc/rave/rave.env'"
+check "sso: migrated once" bash -c "grep -q '^dovecot-sso ' '$ROOT/etc/rave/config-migrations'"
+check "sso: Dovecot validated and reloaded, Rave restarted" bash -c "grep -q '^doveconf -c $ROOT/etc/dovecot/dovecot.conf -n' '$LOG' && grep -q '^systemctl reload dovecot' '$LOG' && grep -q '^systemctl try-restart rave' '$LOG'"
+s_sso=$(sum "$ROOT/etc/dovecot/rave-secrets.conf")
+: >"$LOG"
+check "sso again: runs with nothing to do" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >/dev/null 2>&1"
+check "sso again: secrets unchanged, no reload" bash -c "test '$s_sso' = \$(sha256sum '$ROOT/etc/dovecot/rave-secrets.conf' | cut -d' ' -f1) && ! grep -q reload '$LOG'"
 
 # --- Caddy sets X-Real-IP -------------------------------------------------------------
 install_caddy_lines() {
@@ -416,7 +465,7 @@ check "proxy, running Dovecot refuses: no login handed on" bash -c "! ls '$LISTS
 echo 'anna@own.example::::::' >"$LISTS/proxy-imap"
 MB_STATE=$ROOT/var/lib/rave-mail-backup/last
 mkdir -p "$(dirname "$MB_STATE")"
-printf 'ok 2026-01-01T00:00:00+00:00 anna@own.example 4 4\nfresh anna@own.example\nerror 2026-01-02T00:00:00+00:00 anna@own.example no answer\n' >"$MB_STATE"
+printf 'ok 2026-01-01T00:00:00+00:00 anna@own.example 4 4\nfresh anna@own.example\nerror 2026-01-02T00:00:00+00:00 anna@own.example no answer\ntried 2026-01-02T00:00:00+00:00 anna@own.example 5\n' >"$MB_STATE"
 : >"$LOG"
 check "proxy, another login: runs" bash -c "FAKE_LIST_DIR='$LISTS' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-proxy --no-restart >/dev/null 2>&1"
 check "proxy, another login: no list while checking" grep -qx 'lists while checking: ' "$LOG"
@@ -426,7 +475,7 @@ check "proxy, another login: the new list after the restart" test "$(cat "$LISTS
 check "proxy, another login: its list root-only" test "$(stat -c %a "$LISTS/proxy-imap")" = 600
 check "proxy, another login: the copies of the previous one forgotten" test ! -e "$MB_STATE"
 check "proxy, another login: a copy being made stopped before the list goes" bash -c "grep -E '^systemctl stop rave-mail-backup.service|^lists at restart' '$LOG' | cut -c1-12 | paste -sd'|' | grep -qx 'systemctl st|lists at res'"
-printf 'ok 2026-01-01T00:00:00+00:00 bob@own.example 4 4\nfresh bob@own.example\n' >"$MB_STATE"
+printf 'ok 2026-01-01T00:00:00+00:00 bob@own.example 4 4\nfresh bob@own.example\ntried 2026-01-02T00:00:00+00:00 bob@own.example 5\n' >"$MB_STATE"
 # Only the password changes: the list stays throughout.
 echo 'MAIL_PROXY_PASSWORD=new' >>"$ROOT/etc/rave/rave.env"
 : >"$LOG"
@@ -446,7 +495,7 @@ check "proxy, new password refused: started again with its list" grep -qx 'lists
 check "proxy, new password refused: the list never left" bash -c "! grep -qE '^lists (while checking|at [a-z]+): $' '$LOG'"
 rm -f "$DOWN"
 sed -i '/^MAIL_PROXY_PASSWORD=newer$/d' "$ROOT/etc/rave/rave.env"
-check "proxy, same login: its copies kept" test "$(wc -l <"$MB_STATE")" = 2
+check "proxy, same login: its copies kept" test "$(wc -l <"$MB_STATE")" = 3
 
 s12=$(sum "$PROXY")
 echo 'MAIL_PROXY_LOGIN=anna@provider.example' >>"$ROOT/etc/rave/rave.env"
@@ -550,6 +599,41 @@ MB_FORCE=
 check "backup: delivered here, total unchanged: refused" bash -c "! FAKE_SAVED=1 FAKE_HERE=2 FAKE_THERE=2 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1 && grep -q '1 messages in anna@own.example.s mailbox here came after the last copy' '$TMP/out' && ! grep -q ' backup -R ' '$LOG'"
 check "backup: delivered here: asked for what was saved since the last copy" grep -qE "^doveadm search -u anna@own.example SAVEDSINCE [0-9]+$" "$LOG"
 check "backup: delivered here: --force says it deletes it" grep -q 'run --force, which deletes it here' "$TMP/out"
+# Mail came or went there during the copy: doveadm backup exits 2 ("run
+# again"), and is run again straight away.
+: >"$LOG"
+check "backup, exit 2: run again and copied" run_mb FAKE_BACKUP_RC_ONCE=2 FAKE_THERE=4
+check "backup, exit 2: says so, two backups" bash -c "grep -q 'running it again' '$TMP/out' && test \"\$(grep -c ' backup -R ' '$LOG')\" = 2"
+check "backup, exit 2: the copy recorded" grep -q '^ok .* anna@own.example 4 4$' "$STATE"
+: >"$LOG"
+check "backup, exit 2 twice: fails" bash -c "! FAKE_BACKUP_RC=2 FAKE_THERE=4 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1 && grep -q 'exit 2' '$STATE'"
+check "backup, exit 2 twice: run again only once" test "$(grep -c ' backup -R ' "$LOG")" = 2
+# A copy that failed partway had saved messages here: the next run counts
+# what came here from where it ended, not from the last copy (#81).
+check "backup, failed partway: fails" bash -c "! FAKE_BACKUP_RC=75 FAKE_BACKUP_SAVES=3 FAKE_THERE=7 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1"
+check "backup, failed partway: where it ended recorded" grep -qE '^tried [0-9T:+-]+ anna@own.example 7$' "$STATE"
+check "backup, failed partway: the last copy kept" grep -q '^ok .* anna@own.example 4 4$' "$STATE"
+check "backup, failed partway: still the last copy on the status page" bash -c "jq -e '.messages == 4 and (.last_error | test(\"exit 75\"))' '$JSON' >/dev/null"
+check "backup, failed partway: the next copy is made" run_mb FAKE_THERE=7
+check "backup, failed partway: then recorded as a copy" bash -c "grep -q '^ok .* anna@own.example 7 7$' '$STATE' && ! grep -q '^tried ' '$STATE'"
+# Stopped while copying (systemctl stop, a timeout): the same.
+check "backup, stopped partway: stops" bash -c "! FAKE_BACKUP_KILL=1 FAKE_BACKUP_SAVES=2 FAKE_THERE=9 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1"
+check "backup, stopped partway: where it got to recorded" grep -qE '^tried [0-9T:+-]+ anna@own.example 9$' "$STATE"
+check "backup, stopped partway: settings removed" bash -c "! ls '$ROOT'/etc/dovecot/.rave-mail-backup.* 2>/dev/null"
+check "backup, stopped partway: the next copy is made" run_mb FAKE_THERE=9
+# Mail delivered here after a failed copy is still found.
+check "backup, failed again" bash -c "! FAKE_BACKUP_RC=75 FAKE_BACKUP_SAVES=1 FAKE_THERE=10 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >/dev/null 2>&1"
+: >"$LOG"
+check "backup, delivered here after a failed copy: refused" bash -c "! FAKE_SAVED=1 FAKE_HERE=10 FAKE_THERE=10 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1 && grep -q '1 messages in anna@own.example.s mailbox here came after the last copy' '$TMP/out' && ! grep -q ' backup -R ' '$LOG'"
+check "backup, more here than a failed copy left: refused" bash -c "! FAKE_HERE=12 FAKE_THERE=10 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1 && grep -q '2 messages in anna@own.example.s mailbox here came after the last copy' '$TMP/out' && ! grep -q ' backup -R ' '$LOG'"
+check "backup, refused: what the failed copy got to kept" grep -qE '^tried [0-9T:+-]+ anna@own.example 10$' "$STATE"
+check "backup, after a failed copy: copied" run_mb FAKE_THERE=10
+# A record from before tried lines (only ok): as before.
+echo "ok $(date -Is) anna@own.example 10 10" >"$STATE"
+check "backup, old record: copied" run_mb FAKE_THERE=10
+echo "ok $(date -Is) anna@own.example 10 10" >"$STATE"
+check "backup, old record, delivered here: refused" bash -c "! FAKE_SAVED=1 FAKE_THERE=10 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1 && grep -q '1 messages in anna@own.example.s mailbox here came after the last copy' '$TMP/out'"
+check "backup, old record, more here: refused" bash -c "! FAKE_HERE=11 FAKE_THERE=10 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' mail-backup run >'$TMP/out' 2>&1 && grep -q '1 messages in anna@own.example.s mailbox here came after the last copy' '$TMP/out'"
 # The copy here no longer fits the mailbox there (a new UIDVALIDITY there):
 # doveadm backup exits 65 every time, so the copy starts over.
 A=$TMP/vmail/anna@own.example/Maildir
@@ -730,6 +814,7 @@ check "update --file: Rave restarted" grep -q '^systemctl start rave' "$LOG"
 check "update --file: rave-admin left as it is" bash -c "! grep -qE 'Updated rave-admin|download rave-admin' '$TMP/out'"
 check "update --file: names the SHA-256" grep -q "SHA-256 $(sum "$PKG")" "$TMP/out"
 check "update --file: says how to go back" grep -q 'rave-admin rollback' "$TMP/out"
+check "update --file: no Tika, no hint about it" bash -c "! grep -q 'tika remove' '$TMP/out'"
 # Refused, nothing changed.
 check "update --file: no version beside it" fails ufile --file "$PKG" 1.2.3
 check "update --file: no file given" fails ufile --file
@@ -750,13 +835,381 @@ echo junk >"$TMP/junk.tar.gz"
 check "update --file: not a package refused" fails ufile --file "$TMP/junk.tar.gz"
 check "update --file: still on the package's version" test "$(readlink "$O/current")" = "$O/1.0.1-local"
 check "update --file: only for update" bash -c "! RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' status --file '$PKG' >/dev/null 2>&1"
+# With Tika here: from 0.22 on, a note that it is no longer used, once per
+# version; the update leaves it as it is.
+mkdir -p "$ROOT/etc/systemd/system"
+printf '[Service]\nPrivateNetwork=yes\n' >"$ROOT/etc/systemd/system/tika.service"
+touch "$ROOT/etc/systemd/system/tika-proxy.socket" "$ROOT/etc/systemd/system/tika-proxy.service"
+make_package rave-1.0.4 "$TMP/rave_1.0.4_linux_$ARCH.tar.gz"
+check "update, Tika here: runs" ufile --file "$TMP/rave_1.0.4_linux_$ARCH.tar.gz"
+check "update, Tika here: says it is no longer used" bash -c "grep -q 'Tika is no longer used by Rave 1.0.4' '$TMP/out' && grep -q 'You can remove it to free memory (Java, ~0.5–1 GB): rave-admin tika remove' '$TMP/out'"
+check "update, Tika here: left as it is" bash -c "test -f '$ROOT/etc/systemd/system/tika.service' -a -f '$ROOT/etc/systemd/system/tika-proxy.socket' && ! grep -qE 'systemctl (disable|stop).*tika' '$LOG'"
+check "update, Tika here: noted for this version" grep -qx '1.0.4' "$ROOT/etc/rave/tika-hint-shown"
+echo 1.0.5 >>"$ROOT/etc/rave/tika-hint-shown"
+make_package rave-1.0.5 "$TMP/rave_1.0.5_linux_$ARCH.tar.gz"
+check "update, Tika here, hint shown before: runs" ufile --file "$TMP/rave_1.0.5_linux_$ARCH.tar.gz"
+check "update, Tika here, hint shown before: not again" bash -c "! grep -q 'tika remove' '$TMP/out'"
 
-# --- Chat (beta): the stack's chat scripts, run for the LXC install -----------------
+# --- Tika: no longer used (0.22); rave-admin tika remove|status, install.sh --------------
+check "install.sh: no RAVE_TIKA, no Java, no Tika set up" bash -c "! grep -qE 'RAVE_TIKA|default-jre|rave-admin tika setup' '$HERE/install.sh' '$HERE/proxmox-rave.sh'"
+check "install.sh: OCR no longer needs Tika" bash -c "! grep -q 'needs Tika' '$HERE/install.sh'"
+check "install.sh: a re-run keeps the block's Tika lines" grep -q "grep -E '^(TIKA_URL|TIKA_OCR|TIKA_TIMEOUT_SECS)='" "$HERE/install.sh"
+check "install.sh: does not stop an existing Tika" bash -c "! grep -qE 'systemctl (disable|stop|restart).*tika' '$HERE/install.sh'"
+check "install.sh: Rave still starts after a Tika there" grep -q 'After=.* tika.service tika-proxy.socket ' "$HERE/install.sh"
+check "rave-admin: no Tika setup, install or download any more" bash -c "! grep -qE '^TIKA_(VERSION|SHA512)=|tika_setup|cmd_tika_install|tika-private-network' '$ADMIN'"
+cat >"$BIN/getent" <<'EOF'
+#!/usr/bin/env bash
+# The tika user and group while $FAKE_DIR/tika.user exists; the rest as it is.
+if [[ ${2:-} == tika ]]; then [[ -e $FAKE_DIR/tika.user ]] && echo "tika:x:999:999::/var/lib/tika:/usr/sbin/nologin"; [[ -e $FAKE_DIR/tika.user ]]; exit; fi
+exec /usr/bin/getent "$@"
+EOF
+cat >"$BIN/userdel" <<'EOF'
+#!/usr/bin/env bash
+echo "userdel $*" >>"$FAKE_LOG"
+rm -f "$FAKE_DIR/tika.user"
+EOF
+cat >"$BIN/groupdel" <<'EOF'
+#!/usr/bin/env bash
+echo "groupdel $*" >>"$FAKE_LOG"
+EOF
+cat >"$BIN/dpkg-query" <<'EOF'
+#!/usr/bin/env bash
+[[ -e $FAKE_DIR/java.installed ]] && echo "install ok installed" && exit 0
+exit 1
+EOF
+# apt: oldpkg is up for autoremove anyway; Java's packages join it once
+# default-jre-headless is automatic, unless FAKE_JAVA_NEEDED (another
+# package depends on it).
+cat >"$BIN/apt-mark" <<'EOF'
+#!/usr/bin/env bash
+echo "apt-mark $*" >>"$FAKE_LOG"
+case $1 in
+  showmanual) [[ -e $FAKE_DIR/java.auto ]] || echo default-jre-headless ;;
+  auto) touch "$FAKE_DIR/java.auto" ;;
+  manual) rm -f "$FAKE_DIR/java.auto" ;;
+esac
+EOF
+cat >"$BIN/apt-get" <<'EOF'
+#!/usr/bin/env bash
+echo "apt-get $*" >>"$FAKE_LOG"
+if [[ $1 == -s && $2 == autoremove ]]; then
+  echo "Remv oldpkg [1.0]"
+  if [[ -e $FAKE_DIR/java.auto && ${FAKE_JAVA_NEEDED:-0} != 1 ]]; then
+    echo "Remv default-jre-headless [2:1.21]"
+    echo "Remv openjdk-21-jre-headless [21.0.9]"
+  fi
+fi
+exit 0
+EOF
+cat >"$BIN/apt-cache" <<'EOF'
+#!/usr/bin/env bash
+printf 'default-jre-headless\nReverse Depends:\n  some-java-app\n'
+EOF
+chmod +x "$BIN"/*
+tika_root() {
+  new_root "tika-$1"
+  mkdir -p "$ROOT/etc/systemd/system" "$ROOT/opt/tika" "$ROOT/etc/tika" "$ROOT/opt/rave/0.18.0/bin"
+  printf '#!/bin/sh\n' >"$ROOT/opt/rave/0.18.0/bin/rav-email-server"
+  ln -s "$ROOT/opt/rave/0.18.0" "$ROOT/opt/rave/current"
+  echo '[Service]' >"$ROOT/etc/systemd/system/tika.service"
+  echo jar >"$ROOT/opt/tika/tika-server-standard-3.4.0.jar"
+  echo '<properties/>' >"$ROOT/etc/tika/tika-config.xml"
+  printf 'RAVE_DOMAIN=mail.example.com\nRAVE_OCR=1\nRAVE_TIKA=1\n' >"$ROOT/etc/rave/install.conf"
+  cat >"$ROOT/etc/rave/rave.env" <<'EOF'
+# ---- BEGIN managed by install.sh: rerun it to change these (see install.conf) ----
+LMTP_RECIPIENT={login}
+TIKA_URL=http://127.0.0.1:9998
+TIKA_OCR=true
+TIKA_TIMEOUT_SECS=60
+OCR_TESSDATA=/usr/share/tesseract-ocr/5/tessdata
+SERVER_SEARCH=off
+# ---- END managed by install.sh ----
+
+# ---- Your settings (kept when install.sh runs again) ----
+RAVE_ADMINS=alice@example.com
+TIKA_URL=http://127.0.0.1:9998
+TIKA_MAX_BYTES=1000
+EOF
+  touch "$TMP/tika.user" "$TMP/java.installed"
+  rm -f "$TMP/java.auto"
+}
+tika_admin() { PATH="$TMP/healthy:$PATH" RAVE_ADMIN_ROOT=$ROOT bash "$ADMIN" tika "$@" >"$TMP/out" 2>&1 </dev/null; }
+ENVF=$ROOT/etc/rave/rave.env
+
+tika_root remove
+ENVF=$ROOT/etc/rave/rave.env
+s_env=$(sum "$ENVF")
+check "tika remove: asks first (no terminal: refused)" fails tika_admin remove
+check "tika remove: refused, nothing changed" bash -c "test '$s_env' = \"\$(sha256sum '$ENVF' | cut -d' ' -f1)\" && test -f '$ROOT/etc/systemd/system/tika.service'"
+check "tika remove --yes: runs" tika_admin remove --yes
+check "tika remove: the unit stopped and disabled" grep -q '^systemctl disable -q --now tika' "$LOG"
+check "tika remove: its unit and files gone" test ! -e "$ROOT/etc/systemd/system/tika.service" -a ! -e "$ROOT/opt/tika" -a ! -e "$ROOT/etc/tika"
+check "tika remove: the user removed" grep -qx 'userdel tika' "$LOG"
+check "tika remove: Tika's lines out of install.sh's block" bash -c "! sed -n '/BEGIN managed/,/END managed/p' '$ENVF' | grep -q 'TIKA'"
+check "tika remove: TIKA_OCR lines gone" bash -c "! grep -qE '^(TIKA_OCR|TIKA_TIMEOUT_SECS)=' '$ENVF'"
+check "tika remove: the rest of the block kept, in order" bash -c "sed -n '/BEGIN managed/,/END managed/p' '$ENVF' | grep -vE '^#' | paste -sd' ' | grep -qx 'LMTP_RECIPIENT={login} OCR_TESSDATA=/usr/share/tesseract-ocr/5/tessdata SERVER_SEARCH=off'"
+check "tika remove: your TIKA_URL for this Tika commented out" grep -qx '# Tika removed (rave-admin tika remove): TIKA_URL=http://127.0.0.1:9998' "$ENVF"
+check "tika remove: your other settings kept" bash -c "grep -qx 'TIKA_MAX_BYTES=1000' '$ENVF' && grep -qx 'RAVE_ADMINS=alice@example.com' '$ENVF'"
+check "tika remove: no TIKA_URL left for Rave" bash -c "! grep -q '^TIKA_URL=' '$ENVF'"
+check "tika remove: install.sh leaves it out from now on" bash -c "grep -qx 'RAVE_TIKA=0' '$ROOT/etc/rave/install.conf' && grep -qx 'RAVE_OCR=1' '$ROOT/etc/rave/install.conf'"
+check "tika remove: Java's packages removed" grep -qx 'apt-get remove -y -qq default-jre-headless openjdk-21-jre-headless' "$LOG"
+check "tika remove: nothing else autoremove would take" bash -c "! grep -q 'remove.*oldpkg' '$LOG'"
+check "tika remove: Rave restarted" grep -q '^systemctl restart rave' "$LOG"
+check "tika remove: again, nothing to do" tika_admin remove --yes
+check "tika remove: again, says so" grep -q 'Tika is not installed' "$TMP/out"
+check "tika status: not installed" bash -c "PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' tika status 2>&1 | grep -q '^Tika: *not installed'"
+
+tika_root java-needed
+ENVF=$ROOT/etc/rave/rave.env
+check "tika remove, Java needed: runs" env FAKE_JAVA_NEEDED=1 PATH="$TMP/healthy:$PATH" RAVE_ADMIN_ROOT="$ROOT" bash "$ADMIN" tika remove --yes --no-restart >"$TMP/out" 2>&1
+check "tika remove, Java needed: Java kept" bash -c "! grep -q '^apt-get remove' '$LOG'"
+check "tika remove, Java needed: marked manual again" grep -qx 'apt-mark manual default-jre-headless' "$LOG"
+check "tika remove, Java needed: says why" grep -q 'Java kept: other installed packages need it (some-java-app)' "$TMP/out"
+check "tika remove --no-restart: Rave left running" bash -c "! grep -q '^systemctl restart rave' '$LOG'"
+
+tika_root elsewhere
+ENVF=$ROOT/etc/rave/rave.env
+sed -i 's|^TIKA_URL=http://127.0.0.1:9998$|TIKA_URL=http://tika.example.com:9998|; 1,/^TIKA_URL=/ s|^TIKA_URL=http://tika.example.com:9998$|TIKA_URL=http://127.0.0.1:9998|' "$ENVF"
+check "tika remove, a Tika elsewhere: runs" tika_admin remove --yes
+check "tika remove, a Tika elsewhere: your TIKA_URL kept" grep -qx 'TIKA_URL=http://tika.example.com:9998' "$ENVF"
+
+tika_root status
+check "tika status: installed" bash -c "PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' tika status 2>&1 | grep -q '^Tika: *installed (3.4.0)'"
+check "tika status: says it is optional" bash -c "PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' tika status 2>&1 | grep -q 'rave-admin tika remove'"
+check "tika: unknown subcommand refused" fails tika_admin frobnicate
+
+# The configuration changes leave a Tika alone (tika-private-network of 0.19
+# is gone: Rave sends it nothing any more).
+tika_root migrate
+printf '[Service]\nExecStart=/usr/bin/java -jar /opt/tika/tika-server-standard-3.4.0.jar --host 127.0.0.1 --port 9998\nIPAddressDeny=any\n' >"$ROOT/etc/systemd/system/tika.service"
+U=$ROOT/etc/systemd/system
+s_unit=$(sum "$U/tika.service")
+# Other configuration changes (dovecot-sso) add lines of their own to rave.env.
+tika_env_lines() { grep TIKA "$ROOT/etc/rave/rave.env"; }
+s_env=$(tika_env_lines)
+: >"$LOG"
+check "migrate with Tika: runs" bash -c "PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >'$TMP/out' 2>&1"
+check "migrate with Tika: unit and files untouched" bash -c "test '$s_unit' = \"\$(sha256sum '$U/tika.service' | cut -d' ' -f1)\" && test -f '$ROOT/opt/tika/tika-server-standard-3.4.0.jar'"
+check "  ... Tika's lines in rave.env" test "$s_env" = "$(tika_env_lines)"
+check "migrate with Tika: Tika and Java not touched" bash -c "! grep -qE 'systemctl .*tika|apt-|userdel' '$LOG'"
+check "tika install: gone" fails tika_admin install
+check "tika install: says why" grep -q 'Rave 0.22 no longer uses Tika' "$TMP/out"
+touch "$U/tika-proxy.socket" "$U/tika-proxy.service"
+check "tika remove: takes the socket and proxy of 0.19 to 0.21 too" bash -c "PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' tika remove --yes >'$TMP/out' 2>&1 </dev/null && test ! -e '$U/tika-proxy.socket' -a ! -e '$U/tika-proxy.service' && grep -q '^systemctl disable -q --now tika-proxy.socket tika-proxy.service tika' '$LOG'"
+
+# The network namespace a Tika left from 0.19 to 0.21 runs in, as status
+# shows it (rave-admin no longer starts or checks it).
+netns() { # netns <pid 1's> <the unit's>: fake /proc links
+  rm -rf "$ROOT/proc"
+  mkdir -p "$ROOT/proc/1/ns" "$ROOT/proc/4242/ns"
+  ln -s "net:[$1]" "$ROOT/proc/1/ns/net"
+  ln -s "net:[$2]" "$ROOT/proc/4242/ns/net"
+}
+tika_root netns
+netns 4026531840 4026531840
+check "tika status: a Tika with the container's network says so" bash -c "FAKE_MAINPID=4242 PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' tika status 2>&1 | grep -q '^Network: *THE CONTAINER.S NETWORK'"
+check "tika status: rave-admin status too" bash -c "FAKE_MAINPID=4242 PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' status 2>&1 | grep -q '^tika: .*network: THE CONTAINER.S NETWORK'"
+netns 4026531840 4026532999
+check "tika status: a Tika in its own namespace says so" bash -c "FAKE_MAINPID=4242 PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' tika status 2>&1 | grep -q '^Network: *a network namespace of its own'"
+check "tika: no netns subcommand any more" fails tika_admin netns
+check "install.sh: the converter's setup refusal" grep -q '4) OFFICE_NOTE=' "$HERE/install.sh"
+check "office: the start and the update check the converter's namespace" bash -c "test \$(grep -c 'netns_guard rave-office.service' '$ADMIN') = 2"
+
+# --- Office previews: rave-admin office, install.sh's default, the update --------------
+DOCKERFILE=$HERE/../office/Dockerfile
+office_pins() { sed -n "/^OFFICE_PINS='/,/'\$/p" "$ADMIN" | sed "s/^OFFICE_PINS='//;s/'\$//"; }
+check "office: each pin has a repository, tag, version and two SHA-256 sums" bash -c "awk -F'|' 'NF != 6 || \$2 !~ /^[A-Za-z0-9-]+\/[A-Za-z0-9.-]+\$/ || \$5 !~ /^[0-9a-f]{64}\$/ || \$6 !~ /^[0-9a-f]{64}\$/ { bad = 1 } END { exit bad || NR < 3 }' <<<\"\$1\"" _ "$(office_pins)"
+# The same releases as the rave-office image's (deploy/office/Dockerfile):
+# its ARG <APP>_CLI=repository:tag:version where the CLI comes from a build
+# of its own (gridcraft-cli from the fork, W10), else ARG <APP>=tag:version:...,
+# and, where it has them, the same tarballs.
+compared=0
+while IFS='|' read -r app repo tag ver amd arm; do
+  up=${app^^}
+  cli=$(sed -n "s/^ARG ${up}_CLI=//p" "$DOCKERFILE")
+  df=$(sed -n "s/^ARG $up=//p" "$DOCKERFILE")
+  if [[ -n $cli ]]; then
+    check "office: $app-cli is the rave-office image's build ($cli)" test "$cli" = "$repo:$tag:$ver"
+  elif [[ -n $df ]]; then
+    check "office: $app is the rave-office image's release" test "$(cut -d: -f1-2 <<<"$df")" = "$tag:$ver"
+  fi
+  for a in "AMD64 $amd" "ARM64 $arm"; do
+    pin=$(sed -n "s/^ARG ${up}_CLI_${a%% *}=//p" "$DOCKERFILE")
+    if [[ -n $pin ]]; then
+      check "office: $app-cli ${a%% *} is the image's" test "$pin" = "${a#* }"
+      compared=$((compared + 1))
+    fi
+  done
+done <<<"$(office_pins)"
+check "office: the image's wordcraft-cli, deckcraft-cli and gridcraft-cli pins were compared" test "$compared" -ge 6
+check "install.sh: Office previews on by default on a new install" grep -qx 'RAVE_OFFICE=${RAVE_OFFICE:-$(office_default)}' "$HERE/install.sh"
+check "install.sh: an install made before them keeps what it has" bash -c "sed -n '/^office_default() {/,/^}/p' '$HERE/install.sh' | grep -q 'FIRST_RUN)) || \[\[ -f /etc/systemd/system/rave-office.service'"
+check "install.sh: the converter set up by rave-admin" grep -q 'rave-admin office setup' "$HERE/install.sh"
+check "install.sh and rave-admin: the same line without the converter" bash -c \
+  "grep -qF '\"# OFFICE_CLI_URL: Office previews are off (rave-admin office install turns them on)\"' '$HERE/install.sh' &&
+   grep -qF '\"# OFFICE_CLI_URL: Office previews are off (rave-admin office install turns them on)\"' '$ADMIN'"
+check "install.sh and rave-admin: the same converter address" bash -c \
+  "grep -qF 'office_lines=\"OFFICE_CLI_URL=http://127.0.0.1:3000\"' '$HERE/install.sh' && grep -qx 'OFFICE_PORT=3000' '$ADMIN'"
+
+cat >"$BIN/getent" <<'EOF'
+#!/usr/bin/env bash
+# The tika and rave-office users and groups while $FAKE_DIR/<name>.user exists.
+if [[ ${2:-} == tika || ${2:-} == rave-office ]]; then [[ -e $FAKE_DIR/$2.user ]] && echo "$2:x:999:999::/nonexistent:/usr/sbin/nologin"; [[ -e $FAKE_DIR/$2.user ]]; exit; fi
+exec /usr/bin/getent "$@"
+EOF
+cat >"$BIN/userdel" <<'EOF'
+#!/usr/bin/env bash
+echo "userdel $*" >>"$FAKE_LOG"
+rm -f "$FAKE_DIR/${!#}.user"
+EOF
+cat >"$BIN/useradd" <<'EOF'
+#!/usr/bin/env bash
+echo "useradd $*" >>"$FAKE_LOG"
+touch "$FAKE_DIR/${!#}.user"
+EOF
+cat >"$BIN/groupadd" <<'EOF'
+#!/usr/bin/env bash
+echo "groupadd $*" >>"$FAKE_LOG"
+EOF
+chmod +x "$BIN"/*
+
+# The tools as rave-admin leaves them after a download: nothing to fetch.
+office_tools() {
+  local a app ver amd arm sum
+  a=$(dpkg --print-architecture)
+  mkdir -p "$ROOT/opt/rave-office/dl" "$ROOT/opt/rave-office/bin"
+  while IFS='|' read -r app _ _ ver amd arm; do
+    [[ $a == amd64 ]] && sum=$amd || sum=$arm
+    printf '#!/bin/sh\n' >"$ROOT/opt/rave-office/dl/$app-cli-$ver"
+    chmod +x "$ROOT/opt/rave-office/dl/$app-cli-$ver"
+    echo "$sum" >"$ROOT/opt/rave-office/dl/$app-cli-$ver.sha256"
+    ln -sfn "../dl/$app-cli-$ver" "$ROOT/opt/rave-office/bin/$app-cli"
+  done <<<"$(office_pins)"
+}
+office_root() {
+  new_root "office-$1"
+  mkdir -p "$ROOT/etc/systemd/system" "$ROOT/opt/rave/1.0.0/bin"
+  printf '#!/bin/sh\n' >"$ROOT/opt/rave/1.0.0/bin/rav-email-server"
+  chmod +x "$ROOT/opt/rave/1.0.0/bin/rav-email-server"
+  ln -s "$ROOT/opt/rave/1.0.0" "$ROOT/opt/rave/current"
+  printf 'RAVE_DOMAIN=mail.example.com\n' >"$ROOT/etc/rave/install.conf"
+  cat >"$ROOT/etc/rave/rave.env" <<'EOF'
+# ---- BEGIN managed by install.sh: rerun it to change these (see install.conf) ----
+LMTP_RECIPIENT={login}
+# TIKA_URL: Tika is not installed (rave-admin tika install adds it)
+SERVER_SEARCH=off
+# ---- END managed by install.sh ----
+
+# ---- Your settings (kept when install.sh runs again) ----
+RAVE_ADMINS=alice@example.com
+EOF
+  rm -f "$TMP/rave-office.user" "$TMP/java.installed"
+}
+with_converter() {
+  printf '#!/bin/sh\n' >"$ROOT/opt/rave/current/bin/rave-office-convert"
+  chmod +x "$ROOT/opt/rave/current/bin/rave-office-convert"
+}
+office_admin() { PATH="$TMP/healthy:$PATH" RAVE_ADMIN_ROOT=$ROOT bash "$ADMIN" office "$@" >"$TMP/out" 2>&1 </dev/null; }
+
+office_root install-old
+check "office install, a release without the converter: refused" fails office_admin install
+check "office install, a release without the converter: says 0.19" grep -q 'comes with Rave 0.19' "$TMP/out"
+check "office install, a release without the converter: nothing written" test ! -e "$ROOT/etc/systemd/system/rave-office.service"
+
+office_root install
+with_converter
+office_tools
+check "office install: runs" office_admin install
+U=$ROOT/etc/systemd/system/rave-office.service
+check "office install: the unit runs the release's converter, after the network check" grep -q "^ExecStart=/bin/sh -c '.*/proc/self/net/dev.*; exec /opt/rave/current/bin/rave-office-convert'\$" "$U"
+check "office install: not restarted when the network check fails" grep -qx 'RestartPreventExitStatus=79' "$U"
+check "office install: as its own user" grep -qx 'User=rave-office' "$U"
+check "office install: no network of its own" grep -qx 'PrivateNetwork=yes' "$U"
+check "office install: Rave's socket on localhost" grep -qx 'ListenStream=127.0.0.1:3000' "$ROOT/etc/systemd/system/rave-office-proxy.socket"
+check "office install: the proxy in the converter's namespace" bash -c "grep -qx 'JoinsNamespaceOf=rave-office.service' '$ROOT/etc/systemd/system/rave-office-proxy.service' && grep -q '^ExecStart=.*systemd-socket-proxyd .*127.0.0.1:3002\$' '$ROOT/etc/systemd/system/rave-office-proxy.service'"
+check "office install: both sandboxed" test "$(cat "$U" "$ROOT/etc/systemd/system/rave-office-proxy.service" | grep -c '^SystemCallFilter=~@privileged')" = 2
+check "office install: sandboxed" bash -c "grep -qx 'NoNewPrivileges=yes' '$U' && grep -qx 'ProtectSystem=strict' '$U' && grep -qx 'CapabilityBoundingSet=' '$U'"
+check "office install: the stack's limits" bash -c "grep -qx 'MemoryMax=1G' '$U' && grep -qx 'CPUQuota=100%' '$U' && grep -qx 'TasksMax=128' '$U' && grep -qx 'Environment=CONVERT_TIMEOUT_SECS=60' '$U' && grep -q '^TemporaryFileSystem=/tmp:size=512M' '$U'"
+check "office install: the tools from /opt/rave-office" grep -qx 'Environment=WORDCRAFT_CLI=/opt/rave-office/bin/wordcraft-cli' "$U"
+check "office install: the user made" grep -q '^useradd .*rave-office$' "$LOG"
+check "office install: fonts installed" grep -q '^apt-get install .*fonts-crosextra-carlito' "$LOG"
+check "office install: nothing downloaded (the tools were there)" bash -c "! grep -q Downloading '$TMP/out'"
+check "office install: started" grep -q '^systemctl restart rave-office.service' "$LOG"
+check "office install: Rave gets OFFICE_CLI_URL in the block" bash -c "sed -n '/BEGIN managed/,/END managed/p' '$ROOT/etc/rave/rave.env' | grep -qx 'OFFICE_CLI_URL=http://127.0.0.1:3000'"
+check "office install: before SERVER_SEARCH, the rest in order" bash -c "sed -n '/BEGIN managed/,/END managed/p' '$ROOT/etc/rave/rave.env' | grep -vE '^#' | paste -sd' ' | grep -qx 'LMTP_RECIPIENT={login} OFFICE_CLI_URL=http://127.0.0.1:3000 SERVER_SEARCH=off'"
+check "office install: install.sh keeps it from now on" grep -qx 'RAVE_OFFICE=1' "$ROOT/etc/rave/install.conf"
+check "office install: Rave restarted" grep -q '^systemctl restart rave$' "$LOG"
+check "office status: installed, the tools' versions" bash -c "PATH='$TMP/healthy:$PATH' RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' office status 2>&1 | grep -q '^Tool: *wordcraft-cli 0\.'"
+check "office install again: runs" office_admin install
+check "office install again: one line in the block" test "$(grep -c '^OFFICE_CLI_URL=' "$ROOT/etc/rave/rave.env")" = 1
+# A tool of an older pin is removed; a new sum for the same version fetches again.
+touch "$ROOT/opt/rave-office/dl/wordcraft-cli-0.0.1" "$ROOT/opt/rave-office/dl/wordcraft-cli-0.0.1.sha256"
+check "office install, an old tool: runs" office_admin install
+check "office install, an old tool: removed" test ! -e "$ROOT/opt/rave-office/dl/wordcraft-cli-0.0.1"
+
+echo 'OFFICE_CLI_URL=http://127.0.0.1:3000' >>"$ROOT/etc/rave/rave.env"
+: >"$LOG"
+check "office remove: asks first (no terminal: refused)" fails office_admin remove
+check "office remove: refused, nothing changed" test -f "$U" -a -d "$ROOT/opt/rave-office"
+check "office remove --yes: runs" office_admin remove --yes
+check "office remove: stopped and disabled" grep -q '^systemctl disable -q --now rave-office' "$LOG"
+check "office remove: its units and tools gone" test ! -e "$U" -a ! -e "$ROOT/etc/systemd/system/rave-office-proxy.socket" -a ! -e "$ROOT/etc/systemd/system/rave-office-proxy.service" -a ! -e "$ROOT/opt/rave-office"
+check "office remove: the user removed" grep -qx 'userdel rave-office' "$LOG"
+check "office remove: the block's line replaced by the note" bash -c "sed -n '/BEGIN managed/,/END managed/p' '$ROOT/etc/rave/rave.env' | grep -qx '# OFFICE_CLI_URL: Office previews are off (rave-admin office install turns them on)'"
+check "office remove: your OFFICE_CLI_URL for it commented out" grep -qx '# Office converter removed (rave-admin office remove): OFFICE_CLI_URL=http://127.0.0.1:3000' "$ROOT/etc/rave/rave.env"
+check "office remove: no OFFICE_CLI_URL left for Rave" bash -c "! grep -q '^OFFICE_CLI_URL=' '$ROOT/etc/rave/rave.env'"
+check "office remove: your other settings kept" grep -qx 'RAVE_ADMINS=alice@example.com' "$ROOT/etc/rave/rave.env"
+check "office remove: install.sh leaves it out from now on" grep -qx 'RAVE_OFFICE=0' "$ROOT/etc/rave/install.conf"
+check "office remove: Rave restarted" grep -q '^systemctl restart rave$' "$LOG"
+check "office remove: again, nothing to do" office_admin remove --yes
+check "office remove: again, says so" grep -q 'not installed' "$TMP/out"
+check "office: unknown subcommand refused" fails office_admin frobnicate
+
+# The update: the converter comes with the release.
+office_package() { # office_package <version> [converter]: a package, with bin/rave-office-convert or not
+  make_package "rave-$1" "$TMP/rave_$1_linux_$ARCH.tar.gz"
+  if [[ ${2:-} == converter ]]; then
+    printf '#!/bin/sh\n' >"$TMP/pkg-src/rave-$1/bin/rave-office-convert"
+    chmod +x "$TMP/pkg-src/rave-$1/bin/rave-office-convert"
+    tar -C "$TMP/pkg-src" -czf "$TMP/rave_$1_linux_$ARCH.tar.gz" "rave-$1"
+  fi
+  echo "$TMP/rave_$1_linux_$ARCH.tar.gz"
+}
+office_root update
+check "update without the converter: runs" ufile --file "$(office_package 1.0.1)"
+check "update without the converter: no hint" bash -c "! grep -q 'office install' '$TMP/out'"
+check "update with the converter: runs" ufile --file "$(office_package 1.0.2 converter)"
+check "update with the converter: says how to turn it on" grep -q 'Turn them on with: rave-admin office install' "$TMP/out"
+check "update with the converter: not set up by itself" test ! -e "$ROOT/etc/systemd/system/rave-office.service"
+check "update with the converter: once" ufile --file "$(office_package 1.0.3 converter)"
+check "update with the converter: not again" bash -c "! grep -q 'office install' '$TMP/out'"
+
+office_root update-on
+printf 'RAVE_OFFICE=1\n' >>"$ROOT/etc/rave/install.conf"
+office_tools
+check "update, RAVE_OFFICE=1 before 0.19: runs" ufile --file "$(office_package 1.0.1 converter)"
+check "update, RAVE_OFFICE=1 before 0.19: the converter set up now" test -f "$ROOT/etc/systemd/system/rave-office.service"
+check "update, RAVE_OFFICE=1 before 0.19: Rave uses it" grep -qx 'OFFICE_CLI_URL=http://127.0.0.1:3000' "$ROOT/etc/rave/rave.env"
+: >"$LOG"
+check "update, converter set up: runs" ufile --file "$(office_package 1.0.2 converter)"
+check "update, converter set up: restarted with the new release" grep -q '^systemctl restart rave-office.service' "$LOG"
+check "update, converter set up: no hint" bash -c "! grep -q 'Turn them on' '$TMP/out'"
+sed -i 's/^RAVE_OFFICE=.*/RAVE_OFFICE=0/' "$ROOT/etc/rave/install.conf"
+: >"$LOG"
+check "update, converter stopped by RAVE_OFFICE=0: runs" ufile --file "$(office_package 1.0.3 converter)"
+check "update, converter stopped by RAVE_OFFICE=0: stays stopped" bash -c "! grep -q 'rave-office' '$LOG'"
+sed -i 's/^RAVE_OFFICE=.*/RAVE_OFFICE=1/' "$ROOT/etc/rave/install.conf"
+: >"$LOG"
+check "update to a release without the converter: runs" ufile --file "$(office_package 1.0.4)"
+check "update to a release without the converter: stopped" grep -q '^systemctl disable -q --now rave-office' "$LOG"
+
+# --- Chat: the stack's chat scripts, run for the LXC install -----------------
 STACK_CHAT=$HERE/../stack/chat
 COMPOSE=$HERE/../stack/docker-compose.yml
 # The pinned versions are the stack's images' (instagram: its ig- tag).
 pin_version() { awk -F'|' -v n="$1" '$1 == n || $1 ~ "^CHAT_PINS=.?" n "$" { print $2 }' <(sed "s/^CHAT_PINS='//" "$ADMIN"); }
-image_version() { sed -n "s|.*\${$1:-[^}]*:\(ig-\)\{0,1\}\(v[0-9.]*\)}.*|\2|p" "$COMPOSE"; }
+# (One version: matrix-admin and matrix are the same image.)
+image_version() { sed -n "s|.*\${$1:-[^}]*:\(ig-\)\{0,1\}\(v[0-9.]*\)}.*|\2|p" "$COMPOSE" | sort -u; }
 same_version() { [[ -n $(pin_version "$1") && $(pin_version "$1") == "$(image_version "$2")" ]]; }
 check "chat: Continuwuity is the stack's version" same_version continuwuity MATRIX_IMAGE
 for b in $(sed -n 's/^mautrix-\([a-z]*\)|.*/\1/p' "$ADMIN"); do
@@ -805,8 +1258,9 @@ check "chat prepare: the bridge on localhost" grep -qx 'url: http://127.0.0.1:29
 check "chat prepare: Rave provisions it there" grep -q '"provisioning_url":"http://127.0.0.1:29335/_matrix/provision"' "$ROOT/var/lib/rave-chat/secrets/bridges.json"
 check "chat prepare: the homeserver on localhost" grep -qx 'address = \["127.0.0.1"\]' "$CFG/continuwuity.toml"
 check "chat prepare: its database in its state directory" grep -qx 'database_path = "/var/lib/continuwuity"' "$CFG/continuwuity.toml"
-check "chat prepare: the admin account on a new database" grep -q 'users create-user _rave_admin' "$CFG/continuwuity.toml"
-check "chat prepare: a start with the first-start config survives the admin being there" grep -qx 'admin_execute_errors_ignore = true' "$CFG/continuwuity.toml"
+check "chat prepare: the admin account on a new database, in a run of its own" grep -q 'users create-user _rave_admin' "$CFG/continuwuity-admin.toml"
+check "chat prepare: ... which then stops" grep -q '"server shutdown"' "$CFG/continuwuity-admin.toml"
+check "chat prepare: the homeserver's own config never has the admin password" bash -c "! grep -qF \"\$(cat '$CFG/secrets/admin_password')\" '$CFG/continuwuity.toml'"
 check "chat prepare: bridges reach it on localhost" grep -qx "HOMESERVER_URL='http://127.0.0.1:8008'" "$CFG/slack/bridge.env"
 check "chat prepare: bridges listen on localhost" grep -qx "LISTEN='127.0.0.1'" "$CFG/slack/bridge.env"
 check "chat prepare: telegram left out without its keys" test ! -e "$CFG/telegram/bridge.env"
@@ -821,7 +1275,8 @@ touch "$ROOT/var/lib/continuwuity/db"
 check "chat prepare again: runs" prep
 check "chat prepare again: the same token" test "$token" = "$(cat "$ROOT/var/lib/rave-chat/secrets/registration_token")"
 check "chat prepare again: the same bridge tokens" test "$as" = "$(grep '^as_token' "$CFG/whatsapp/registration.yaml")"
-check "chat prepare again: no admin account on an existing database" bash -c "! grep -q 'create-user' '$CFG/continuwuity.toml'"
+check "chat prepare again: no admin account on an existing database" bash -c "! grep -q 'create-user' '$CFG/continuwuity.toml' '$CFG/continuwuity-admin.toml'"
+check "chat prepare again: the admin run would only stop, on a database of its own" bash -c "grep -q '\"server shutdown\"' '$CFG/continuwuity-admin.toml' && ! grep -q '/var/lib/continuwuity' '$CFG/continuwuity-admin.toml'"
 check "chat prepare again: failing startup commands stop the homeserver again" grep -qx 'admin_execute_errors_ignore = false' "$CFG/continuwuity.toml"
 sed -i 's/^CHAT_BRIDGES=.*/CHAT_BRIDGES=whatsapp/' "$ROOT/etc/rave/rave.env"
 check "chat prepare, a bridge taken out: runs" prep
@@ -842,7 +1297,7 @@ check "chat disable: its data kept" test -s "$CFG/continuwuity.toml" -a -e "$ROO
 check "chat disable: says how to come back" grep -q 'rave-admin chat enable' "$TMP/out"
 
 # bridge-start.sh as the LXC's bridge service, with a stand-in for the bridge.
-if command -v yq >/dev/null && yq --version 2>&1 | grep -q 'mikefarah'; then
+if command -v yq >/dev/null && grep -q 'mikefarah' <<<"$(yq --version 2>&1)"; then
   D=$TMP/bridge-data
   mkdir -p "$D"
   cat >"$BIN/fake-bridge" <<'EOF'
@@ -860,6 +1315,186 @@ EOF
 else
   echo "skip chat bridge-start: needs mikefarah's yq v4 on the PATH"
 fi
+
+# --- rave-admin files-dir: never a silent switch away from the files -----------------
+ROOT=$TMP/files-root
+mkdir -p "$ROOT/etc/rave" "$ROOT/var/lib/rave" "$ROOT/opt/rave/current/bin" "$ROOT/etc/systemd/system"
+printf '#!/bin/sh\n' >"$ROOT/opt/rave/current/bin/rav-email-server"
+chmod +x "$ROOT/opt/rave/current/bin/rav-email-server"
+printf 'FILES_ENABLED=true\n' >"$ROOT/etc/rave/rave.env"
+cat >"$BIN/runuser" <<'EOF'
+#!/usr/bin/env bash
+# runuser -u <user> -- <command...>: as this user here.
+shift 3
+exec "$@"
+EOF
+chmod +x "$BIN/runuser"
+fd() { RAVE_ADMIN_ROOT=$ROOT bash "$ADMIN" files-dir "$@" >"$TMP/out" 2>&1; }
+fd_refused() { ! fd "$@"; }
+FD_A=$TMP/files-a FD_B=$TMP/files-b DROPIN=$ROOT/etc/systemd/system/rave.service.d/files-dir.conf
+check "files-dir: a first one is made" bash -c "$(declare -f fd); TMP='$TMP' ROOT='$ROOT' ADMIN='$ADMIN' fd '$FD_A' && test -d '$FD_A'"
+check "files-dir: set in rave.env" grep -qx "FILES_DIR=$FD_A" "$ROOT/etc/rave/rave.env"
+check "files-dir: the unit waits for the mount" grep -qx "RequiresMountsFor=$FD_A" "$DROPIN"
+check "files-dir: and may write there" grep -qx "ReadWritePaths=$FD_A" "$DROPIN"
+# Rave used it (its marker in both places, as the server writes them).
+echo 0123abcd >"$ROOT/var/lib/rave/files-dir.id"
+echo 0123abcd >"$FD_A/.rave-files"
+mkdir -p "$FD_A/$(printf 'a%.0s' {1..64})/blobs"
+check "files-dir: another folder while the files are in use is refused" fd_refused "$FD_B"
+check "files-dir: says how to move them" grep -q "cp -a $FD_A/. $FD_B/" "$TMP/out"
+check "files-dir: nothing changed" bash -c "grep -qx 'FILES_DIR=$FD_A' '$ROOT/etc/rave/rave.env' && test ! -e '$FD_B' && grep -qx 'RequiresMountsFor=$FD_A' '$DROPIN'"
+mkdir -p "$FD_B"
+echo someone-else >"$FD_B/.rave-files"
+check "files-dir: another Rave's folder is refused" fd_refused "$FD_B"
+cp -a "$FD_A/." "$FD_B/"
+check "files-dir: a copy of this one is taken" fd "$FD_B"
+check "files-dir: switched" bash -c "grep -qx 'FILES_DIR=$FD_B' '$ROOT/etc/rave/rave.env' && grep -qx 'RequiresMountsFor=$FD_B' '$DROPIN'"
+check "files-dir: says the old folder is no longer used" grep -q "$FD_A are no longer used" "$TMP/out"
+# The share not mounted: an empty mount point is not taken as the files.
+mv "$FD_B" "$FD_B.away"
+mkdir "$FD_B"
+check "files-dir: an unmounted share is refused" fd_refused "$FD_B"
+check "files-dir: says to mount it" grep -q "mounted" "$TMP/out"
+rmdir "$FD_B"
+check "files-dir: a missing one is not made once Rave used one" bash -c "$(declare -f fd fd_refused); TMP='$TMP' ROOT='$ROOT' ADMIN='$ADMIN' fd_refused '$FD_B' && test ! -e '$FD_B'"
+# export and deluser refuse while FILES_DIR cannot be reached.
+reach() { bash -c "$(awk '/^marker_id\(\) \{/,/^}/; /^files_dir_reachable\(\) \{/,/^}/' "$ADMIN"); DATA_DIR='$ROOT/var/lib/rave'; files_dir_reachable \"\$1\"" _ "$1"; }
+unreachable() { ! reach "$@"; }
+check "files-dir: reachable when unset" reach ""
+check "files-dir: not reachable while unmounted" unreachable "$FD_B"
+mv "$FD_B.away" "$FD_B"
+check "files-dir: reachable when mounted" reach "$FD_B"
+check "files-dir: export and deluser check it" test "$(grep -c 'files_dir_reachable "$fdir"' "$ADMIN")" -eq 2
+
+# --- Shared mailboxes: rave-shared.conf ---------------------------------------------------
+shared_admin() { bash -c "$(awk '/^rave_shared_conf\(\) \{/ { on = 1 } on { print } on && /^EOF$/ { eof = 1 } eof && /^}$/ { exit }' "$ADMIN"); rave_shared_conf 111 222"; }
+shared_install() {
+  awk '/^cat >\/etc\/dovecot\/rave-shared.conf <<EOF$/ { on = 1; next } on && /^EOF$/ { exit } on { print }' "$HERE/install.sh" |
+    sed -e 's/\$VMAIL_UID/111/' -e 's/\$VMAIL_GID/222/' -e 's/\\\$user/$user/'
+}
+check "install.sh and rave-admin: the same rave-shared.conf" diff <(shared_install) <(shared_admin)
+check "rave-shared.conf is not empty" test "$(shared_admin | wc -l)" -ge 20
+check "install.sh and rave-admin: the same rave-shared.conf include" \
+  bash -c "diff <(echo \"\$1\") <(awk '/^# Shared mailboxes \\(Administration/ { on = 1 } on { print } on && /^!include_try/ { exit }' \"\$2\")" \
+  _ "$(fn_output rave_shared_include)" "$HERE/install.sh"
+check "the stack writes the same namespace" bash -c \
+  "diff <(shared_admin_ns() { grep -E '^  (type|separator|prefix|subscriptions|list) =' <<<\"\$1\"; }; shared_admin_ns \"\$1\") <(grep -E '^  (type|separator|subscriptions|list) =|^  prefix = shared' \"\$2\" | sed 's/\\\\\\\$/\$/')" \
+  _ "$(shared_admin)" "$HERE/../stack/dovecot/start.sh"
+
+new_root shared
+cat >>"$CONF" <<'EOF'
+mail_uid = 111
+mail_gid = 222
+EOF
+check "shared: migrate" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >/dev/null 2>&1"
+check "shared: the include is added once" test "$(grep -c '^!include_try /etc/dovecot/rave-shared.conf$' "$CONF")" = 1
+check "shared: rave-shared.conf for the mail user" diff <(shared_admin) "$ROOT/etc/dovecot/rave-shared.conf"
+check "shared: recorded" grep -q '^dovecot-shared-mailboxes ' "$ROOT/etc/rave/config-migrations"
+s_shared=$(sum "$CONF")
+check "shared: migrate again" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >/dev/null 2>&1"
+check "shared: dovecot.conf unchanged the second time" test "$s_shared" = "$(sum "$CONF")"
+new_root shared-refused
+cat >>"$CONF" <<'EOF'
+mail_uid = 111
+mail_gid = 222
+EOF
+s_refused=$(sum "$CONF")
+check "shared, refused by Dovecot: not recorded" bash -c "! FAKE_DOVECONF_FAIL=1 RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >/dev/null 2>&1; ! grep -q '^dovecot-shared-mailboxes ' '$ROOT/etc/rave/config-migrations' 2>/dev/null"
+check "shared, refused by Dovecot: dovecot.conf as before" test "$s_refused" = "$(sum "$CONF")"
+check "shared, refused by Dovecot: no rave-shared.conf" test ! -e "$ROOT/etc/dovecot/rave-shared.conf"
+
+new_root shared-hidden
+cat >>"$CONF" <<'EOF'
+mail_uid = 111
+mail_gid = 222
+EOF
+mkdir -p "$ROOT/srv/vmail/example.com/anna/Maildir/.shared.Projects" "$ROOT/srv/vmail/example.com/bob/Maildir/.Sent"
+RAVE_ADMIN_ROOT=$ROOT bash "$ADMIN" migrate >"$TMP/shared-hidden.out" 2>&1 || true
+check "shared, a personal folder named shared: refused, its Maildir named" grep -q 'example.com/anna/Maildir' "$TMP/shared-hidden.out"
+check "shared, a personal folder named shared: only that one" bash -c "! grep -q 'example.com/bob' '$TMP/shared-hidden.out'"
+check "shared, a personal folder named shared: not recorded" bash -c "! grep -q '^dovecot-shared-mailboxes ' '$ROOT/etc/rave/config-migrations' 2>/dev/null"
+check "shared, a personal folder named shared: not included" bash -c "! grep -q 'rave-shared.conf' '$CONF' && test ! -e '$ROOT/etc/dovecot/rave-shared.conf'"
+mv "$ROOT/srv/vmail/example.com/anna/Maildir/.shared.Projects" "$ROOT/srv/vmail/example.com/anna/Maildir/.Projects"
+check "shared, once renamed: migrate" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >/dev/null 2>&1"
+check "shared, once renamed: recorded" grep -q '^dovecot-shared-mailboxes ' "$ROOT/etc/rave/config-migrations"
+
+# The stack's check (start.sh), both layouts.
+stack_collisions() {
+  sh -c "$(awk '/^rave_shared_collisions\(\) \{/ { on = 1 } on { print } on && /^}$/ { exit }' "$HERE/../stack/dovecot/start.sh"); rave_shared_collisions \"\$@\"" _ "$@"
+}
+SC=$TMP/stack-collisions
+mkdir -p "$SC/pp/example.com/anna/Maildir/.shared" "$SC/pp/example.com/bob/Maildir/.Sent" "$SC/fs/example.com/carl/Maildir/shared/cur" "$SC/fs/example.com/dina/Maildir/Shared"
+check "stack: a personal shared folder found (maildir++)" test "$(stack_collisions "$SC/pp/%{user | domain}/%{user | username}" '%{home}/Maildir' maildir++)" = "$SC/pp/example.com/anna/Maildir"
+check "stack: a personal shared folder found (fs)" test "$(stack_collisions "$SC/fs/%{user | domain}/%{user | username}" '%{home}/Maildir' fs)" = "$SC/fs/example.com/carl/Maildir"
+check "stack: none, none found" test -z "$(stack_collisions "$SC/none/%{user}" '%{home}/Maildir' maildir++)"
+
+# --- An install with an external mail server (RAVE_MAIL_SERVER=external) ------------
+new_root external
+rm -rf "$ROOT/etc/dovecot"
+cat >"$ROOT/etc/rave/install.conf" <<'EOF'
+RAVE_DOMAIN=mail.example.com
+RAVE_HTTPS=proxy
+RAVE_MAIL_SERVER=external
+RAVE_IMAP_HOST=mx.example.net
+RAVE_IMAP_PORT=993
+RAVE_SMTP_HOST=mx.example.net
+RAVE_SMTP_PORT=587
+EOF
+printf 'IMAP_HOST=mx.example.net\nRAVE_ADMINS=\n' >"$ROOT/etc/rave/rave.env"
+for c in "adduser anna@example.com" "passwd anna@example.com" "deluser anna@example.com" list \
+  "exists anna@example.com" "export anna@example.com" "restore anna@example.com" purge mailhomes mail-proxy "mail-backup on"; do
+  # shellcheck disable=SC2086
+  check "external: $c refused" bash -c "! RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' $c --yes --password-stdin </dev/null >'$TMP/out' 2>&1 && grep -q 'is for the bundled Dovecot.*mx.example.net' '$TMP/out'"
+done
+: >"$LOG"
+check "external: migrate runs" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' migrate >'$TMP/out' 2>&1"
+check "external: no Dovecot migration recorded" bash -c "! grep -q '^dovecot-' '$ROOT/etc/rave/config-migrations' 2>/dev/null"
+check "external: Dovecot left alone" bash -c "test ! -e '$ROOT/etc/dovecot' && ! grep -q dovecot '$LOG'"
+check "external: admin on works" bash -c "RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' admin anna@example.com on >/dev/null 2>&1 && grep -qx 'RAVE_ADMINS=anna@example.com' '$ROOT/etc/rave/rave.env'"
+check "external: RAVE_MAIL_SERVER in the environment does not count" bash -c "sed -i '/RAVE_MAIL_SERVER/d' '$ROOT/etc/rave/install.conf'; mkdir -p '$ROOT/etc/dovecot/auth'; : >'$ROOT/etc/dovecot/auth/passwd'; RAVE_MAIL_SERVER=external RAVE_ADMIN_ROOT='$ROOT' bash '$ADMIN' list 2>&1 | grep -q 'No users yet'"
+
+# install.sh's dry run: the rave.env block of each mode, nothing written.
+dry() { env -i PATH="$PATH" HOME="$TMP" DRY_RUN=1 RAVE_DOMAIN=mail.example.com RAVE_OFFICE=0 "$@" bash "$HERE/install.sh" </dev/null 2>&1; }
+out=$(dry RAVE_MAIL_SERVER=external RAVE_IMAP_HOST=mx.example.net RAVE_SMTP_PORT=465 RAVE_SIEVE_HOST=mx.example.net)
+check "dry run external: IMAP and SMTP" bash -c "grep -qx 'IMAP_HOST=mx.example.net' <<<\"\$1\" && grep -qx 'IMAP_PORT=993' <<<\"\$1\" && grep -qx 'SMTP_PORT=465' <<<\"\$1\" && grep -qx 'TLS_ENABLED=true' <<<\"\$1\"" _ "$out"
+check "dry run external: Sieve, no LMTP" bash -c "grep -qx 'SIEVE_HOST=mx.example.net' <<<\"\$1\" && ! grep -q '^LMTP_HOST=' <<<\"\$1\"" _ "$out"
+check "dry run external: no Dovecot wiring" bash -c "! grep -qE '^(USER_DIRECTORY_COMMAND|PASSWORD_CHANGE_COMMAND|DOVEADM_API|SSO_INTROSPECT|SERVER_SEARCH)' <<<\"\$1\" && ! grep -q 'packages:.*dovecot' <<<\"\$1\"" _ "$out"
+out=$(dry)
+check "dry run bundled: Dovecot wiring" bash -c "grep -qx 'IMAP_HOST=127.0.0.1' <<<\"\$1\" && grep -q '^USER_DIRECTORY_COMMAND=' <<<\"\$1\" && grep -q 'packages:.*dovecot-core' <<<\"\$1\"" _ "$out"
+check "dry run external: STARTTLS IMAP refused" bash -c "! env -i PATH='$PATH' DRY_RUN=1 RAVE_DOMAIN=m.example.com RAVE_MAIL_SERVER=external RAVE_IMAP_HOST=mx.example.net RAVE_IMAP_TLS=starttls bash '$HERE/install.sh' </dev/null >/dev/null 2>&1"
+check "dry run external: plain IMAP with SMTP TLS refused" bash -c "! env -i PATH='$PATH' DRY_RUN=1 RAVE_DOMAIN=m.example.com RAVE_MAIL_SERVER=external RAVE_IMAP_HOST=mx.example.net RAVE_IMAP_TLS=none RAVE_SMTP_TLS=starttls bash '$HERE/install.sh' </dev/null >/dev/null 2>&1"
+
+
+# --- install.sh: an install without install.conf, and the mail server check (reach) ----
+bundled_here_in() { # bundled_here_in <passwd> <rave.env>: install.sh's bundled_here with these files
+  bash -c "$(awk '/^bundled_here\(\) \{/,/^}/' "$HERE/install.sh"); PASSWD=\$1 RAVE_ENV=\$2; bundled_here" _ "$1" "$2"
+}
+not_bundled_in() { ! bundled_here_in "$@"; }
+BH=$TMP/bundled-here
+mkdir -p "$BH"
+check "no install.conf: a new machine is not a bundled install" not_bundled_in "$BH/none" "$BH/none"
+: >"$BH/passwd"
+check "no install.conf: Dovecot's passwd file means bundled" bundled_here_in "$BH/passwd" "$BH/none"
+printf '# ---- BEGIN managed by install.sh: rerun it to change these (see install.conf) ----\nIMAP_HOST=127.0.0.1\n# ---- END managed by install.sh ----\n' >"$BH/rave.env"
+check "no install.conf: rave.env's managed IMAP_HOST=127.0.0.1 means bundled" bundled_here_in "$BH/none" "$BH/rave.env"
+printf '# ---- BEGIN managed by install.sh: rerun it to change these (see install.conf) ----\nIMAP_HOST=mx.example.net\n# ---- END managed by install.sh ----\n# ---- Your settings (kept when install.sh runs again) ----\nIMAP_HOST=127.0.0.1\n' >"$BH/rave.env"
+check "no install.conf: an external server's block is not bundled (own settings below it do not count)" not_bundled_in "$BH/none" "$BH/rave.env"
+check "no install.conf: install.sh treats a bundled machine as installed" grep -qx 'elif bundled_here; then' "$HERE/install.sh"
+
+mkdir -p "$TMP/openssl-stub"
+printf '#!/bin/sh\necho "$*" >"$OPENSSL_ARGS"\n' >"$TMP/openssl-stub/openssl"
+chmod +x "$TMP/openssl-stub/openssl"
+mail_reach() { # mail_reach <host> <port> <tls>: install.sh's reach; the openssl arguments go to $TMP/openssl-args
+  PATH="$TMP/openssl-stub:$PATH" OPENSSL_ARGS="$TMP/openssl-args" bash -c "ok() { :; }; warn() { :; }; RAVE_MAIL_CA_CERT=; MAIL_CA_FILE=; $(awk '/^printable\(\) \{/,/^}/; /^reach\(\) \{/,/^}/' "$HERE/install.sh"); reach IMAP \"\$@\"" _ "$@"
+}
+mail_reach mx.example.net 993 tls
+check "reach: a host name is checked as one, with SNI" grep -q -- '-servername mx.example.net -verify_hostname mx.example.net' "$TMP/openssl-args"
+mail_reach 192.0.2.10 993 tls
+check "reach: an IPv4 address is checked as an IP, no SNI" bash -c "grep -q -- '-noservername -verify_ip 192.0.2.10' '$TMP/openssl-args' && ! grep -q -- '-verify_hostname' '$TMP/openssl-args'"
+mail_reach 2001:db8::1 993 tls
+check "reach: an IPv6 address too" bash -c "grep -qF -- '-connect [2001:db8::1]:993' '$TMP/openssl-args' && grep -q -- '-verify_ip 2001:db8::1' '$TMP/openssl-args'"
+printable_of() { bash -c "$(awk '/^printable\(\) \{/,/^}/' "$HERE/install.sh"); printable \"\$1\"" _ "$1"; }
+check "reach: a banner's escape sequences are not shown" test "$(printable_of $'* OK \e]0;owned\a\e[2Jready\x01')" = "* OK ]0;owned[2Jready"
 
 echo
 echo "$PASS passed, $FAIL failed"

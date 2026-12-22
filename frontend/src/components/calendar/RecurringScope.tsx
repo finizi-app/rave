@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { useTranslations } from "@/lib/i18n";
 import type { RecurrenceScope } from "@/types/calendar";
@@ -12,13 +12,15 @@ type RecurringScopeProps = {
   pending?: boolean;
   onChoose: (scope: RecurrenceScope) => void;
   onCancel: () => void;
+  /** Shown above the buttons (deleting: who is emailed a cancellation). */
+  children?: ReactNode;
 };
 
 /**
  * Which occurrences of a repeating event a change or deletion applies to:
  * this event, this and the following ones, or all of them.
  */
-export function RecurringScope({ mode, allowThis = true, pending = false, onChoose, onCancel }: RecurringScopeProps) {
+export function RecurringScope({ mode, allowThis = true, pending = false, onChoose, onCancel, children }: RecurringScopeProps) {
   const tf = useTranslations("calendar.form");
   const tc = useTranslations("common");
   const [scope, setScope] = useState<RecurrenceScope>(allowThis ? "this" : "following");
@@ -40,6 +42,7 @@ export function RecurringScope({ mode, allowThis = true, pending = false, onChoo
           </label>
         ))}
       </div>
+      {children}
       <div className="flex justify-end gap-2 pt-1">
         <Button type="button" variant="outline" size="sm" onClick={onCancel} disabled={pending}>
           {tc("cancel")}

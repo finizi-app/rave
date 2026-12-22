@@ -1,17 +1,20 @@
 "use client";
 
-import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AtSign, Bell, BellOff, ChevronLeft, File, Film, Image as ImageIcon, Loader2, MessageSquareText, Music, X } from "lucide-react";
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { AtSign, Bell, BellOff, ChevronLeft, Copy, File, Film, Image as ImageIcon, Loader2, MessageSquare, MessageSquareText, Music, UserRound, X } from "lucide-react";
+import { MessageStatus } from "./MessageStatus";
 import { ChatAvatar } from "./ChatAvatar";
 import { ChatMediaView, LinkPreviewCard } from "./ChatMedia";
 import { DeletedLabel, DisappearingMark, ForwardedLabel, SpecialContent, SystemLine } from "./ChatSpecial";
 import { isSpecial, sameRun } from "@/lib/chatSpecial";
 import { withoutUnfurlFallback } from "@/lib/chatMedia";
+import { chatDraftKey } from "@/lib/chatDrafts";
 import { dropHandlers, useChatFiles, type PendingFile } from "./ChatFiles";
 import { TypingLine } from "@/components/chat/TypingIndicator";
-import { Composer, type ComposerSend } from "./Composer";
+import { Composer, type ComposerHandle, type ComposerSend } from "./Composer";
+import { ChatProfilePanel, SenderContext, copyMatrixId, type ProfileTarget, type SenderActions } from "./ChatProfilePanel";
 import { toast } from "sonner";
-import { AlertDialog } from "radix-ui";
+import { AlertDialog, alertButtonClass } from "@/components/ui/AlertDialog";
 import { Button } from "@/components/ui/button";
 import {
   TIMELINE_PAGE,
@@ -37,12 +40,14 @@ import { MentionContext, MessageBody } from "./MessageBody";
 import { NetworkBadge, RoomAvatar } from "./RoomList";
 import { useShownLabel } from "./useShownLabel";
 import { useRoomNotifyMenu } from "./RoomNotifyMenu";
-import { useNavItemMenu } from "@/components/shared/NavBadge";
+import { useNavItemMenu, type NavMenuItem } from "@/components/shared/NavBadge";
+import { ResizeHandle } from "@/components/shared/ResizeHandle";
 import { usePersonLinkItems } from "./ContactLink";
 import { isSnoozed, notifyMark } from "@/lib/chatNotify";
 import { MessageReactions } from "./MessageReactions";
-import { MessageActionSheet, MessageToolbar } from "./MessageToolbar";
+import { MessageActionSheet, MessageToolbar, ToolbarSlot, type MenuRequest } from "./MessageToolbar";
 import { useMessageActions } from "./useMessageActions";
+import { useQuoteSelection, type QuoteSelection } from "./useQuoteSelection";
 import { allowedReactions, lastEditable } from "@/lib/chatActions";
 import { fromMatrix } from "@/lib/chatFormat";
 import { useUiStore } from "@/stores/useUiStore";
@@ -133,7 +138,9 @@ function MessageText({ m, room }: { m: ChatMessage; room: string }) {
   const previewsEvent = m.previews_event || m.event_id;
   return (
     <>
-      <MessageBody body={body} formatted={formatted} />
+      <div data-chat-quotable="">
+        <MessageBody body={body} formatted={formatted} />
+      </div>
       {previewsEvent &&
         previews.map((p) => <LinkPreviewCard key={`${p.index}-${p.url}`} room={room} eventId={previewsEvent} preview={p} />)}
     </>
@@ -150,7 +157,7 @@ function MessageInner({ m, room }: { m: ChatMessage; room: string }) {
       <div data-testid="chat-media" data-msgtype={m.media.msgtype}>
         <ChatMediaView room={room} m={m} />
         {m.kind === "media" && m.body && (
-          <div className="mt-1">
+          <div className="mt-1" data-chat-quotable="">
             <MessageBody body={m.body} formatted={m.formatted} />
           </div>
         )}
@@ -170,7 +177,7 @@ function MessageInner({ m, room }: { m: ChatMessage; room: string }) {
           </span>
         </div>
         {m.body && (
-          <div className="mt-1">
+          <div className="mt-1" data-chat-quotable="">
             <MessageBody body={m.body} formatted={m.formatted} />
           </div>
         )}
@@ -181,36 +188,60 @@ function MessageInner({ m, room }: { m: ChatMessage; room: string }) {
 }
 
 /**
- * The sender's picture or name as a button that opens the chat with them
- * (as a click on a mention does); plain for the user's own messages.
+ * The sender's picture or name as a button: the picture opens their profile
+ * panel, the name mentions them in the composer; plain for the user's own
+ * messages.
  */
-function SenderLink({ m, children, className }: { m: ChatMessage; children: ReactNode; className?: string }) {
+function SenderLink({ m, part, children, className }: { m: ChatMessage; part: "avatar" | "name"; children: ReactNode; className?: string }) {
   if (m.own) return <>{children}</>;
   return (
-    <SenderButton m={m} className={className}>
+    <SenderButton m={m} part={part} className={className}>
       {children}
     </SenderButton>
   );
 }
 
-/** SenderLink for someone else: a click opens the chat with them, right-click or a long press Link to contact…. */
-function SenderButton({ m, children, className }: { m: ChatMessage; children: ReactNode; className?: string }) {
+/**
+ * SenderLink for someone else. Right-click or a long press: View profile,
+ * Open chat with…, Copy Matrix ID and Link to contact… (with its own items
+ * once linked).
+ */
+function SenderButton({ m, part, children, className }: { m: ChatMessage; part: "avatar" | "name"; children: ReactNode; className?: string }) {
   const t = useTranslations("chat");
   const onOpen = useContext(MentionContext);
+  const sender = useContext(SenderContext);
   const name = m.sender_name || m.sender;
   const person = usePersonLinkItems(m.sender, name);
-  const menu = useNavItemMenu(person.items);
+  const profile = useCallback(() => sender?.openProfile({ userId: m.sender, name, avatar: m.sender_avatar }), [sender, m.sender, m.sender_avatar, name]);
+  const items = useMemo<NavMenuItem[]>(() => {
+    const own: NavMenuItem[] = [];
+    if (sender) own.push({ key: "profile", label: t("viewProfile"), icon: <UserRound className="size-4 shrink-0" aria-hidden />, onSelect: profile });
+    if (onOpen) {
+      own.push({ key: "open-chat", label: t("openChatWith", { name }), icon: <MessageSquare className="size-4 shrink-0" aria-hidden />, onSelect: () => onOpen(m.sender, name) });
+    }
+    own.push({
+      key: "copy-id",
+      label: t("copyMatrixId"),
+      icon: <Copy className="size-4 shrink-0" aria-hidden />,
+      onSelect: () => void copyMatrixId(m.sender, t("matrixIdCopied"), t("copyFailed")),
+    });
+    return [...own, ...person.items];
+  }, [sender, onOpen, profile, person.items, m.sender, name, t]);
+  const menu = useNavItemMenu(items);
+  const label = part === "avatar" ? t("viewProfileOf", { name }) : t("mentionPerson", { name });
   return (
     <>
       <button
         type="button"
         className={cn("shrink-0 cursor-pointer rounded-full text-left hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", className)}
-        aria-label={onOpen ? t("openChatWith", { name }) : name}
-        data-testid="chat-sender"
+        aria-label={label}
+        title={label}
+        data-testid={part === "avatar" ? "chat-sender-avatar-button" : "chat-sender"}
         {...menu.triggerProps}
         onClick={() => {
           if (menu.consumeLongPress()) return;
-          onOpen?.(m.sender, name);
+          if (part === "avatar") profile();
+          else sender?.mention(m.sender, name);
         }}
       >
         {children}
@@ -234,7 +265,7 @@ function Bubble({ m, room, group, showSender, below }: { m: ChatMessage; room: s
     // messages ("He he") onto two lines.
     <div className={cn("flex w-full min-w-0 flex-col", m.own ? "items-end" : "items-start", withAvatar && "flex-1")}>
       {withAvatar && showSender && (
-        <SenderLink m={m} className="rounded-sm">
+        <SenderLink m={m} part="name" className="rounded-sm">
           <span className="mb-0.5 block px-1 text-xs font-medium text-muted-foreground">{name}</span>
         </SenderLink>
       )}
@@ -245,7 +276,7 @@ function Bubble({ m, room, group, showSender, below }: { m: ChatMessage; room: s
         )}
       >
         <MessageContent m={m} room={room} />
-        <div className="mt-0.5 text-right text-[10px] text-muted-foreground">{formatTime(new Date(m.ts))}</div>
+        <div className="mt-0.5 text-right text-[10px] text-muted-foreground">{formatTime(new Date(m.ts))}{m.own && m.delivery_status && <MessageStatus status={m.delivery_status} />}</div>
       </div>
       {below}
     </div>
@@ -260,7 +291,7 @@ function Bubble({ m, room, group, showSender, below }: { m: ChatMessage; room: s
   return (
     <div className="flex items-start gap-2" data-testid="chat-message" data-own={m.own}>
       {showSender ? (
-        <SenderLink m={m}>
+        <SenderLink m={m} part="avatar">
           <ChatAvatar avatar={m.sender_avatar} name={name} seed={m.sender} className="mt-0.5 size-7 text-xs" testId="chat-sender-avatar" />
         </SenderLink>
       ) : (
@@ -277,7 +308,7 @@ function CompactRow({ m, room, header, below }: { m: ChatMessage; room: string; 
   return (
     <div className={cn("flex gap-2.5", header && "mt-2")} data-testid="chat-message" data-own={m.own}>
       {header ? (
-        <SenderLink m={m} className="self-start">
+        <SenderLink m={m} part="avatar" className="self-start">
           <ChatAvatar avatar={m.sender_avatar} name={name} seed={m.sender} className="mt-0.5 size-8 text-xs" testId="chat-sender-avatar" />
         </SenderLink>
       ) : (
@@ -286,15 +317,16 @@ function CompactRow({ m, room, header, below }: { m: ChatMessage; room: string; 
       <div className="min-w-0 flex-1 text-sm">
         {header && (
           <div className="mb-0.5 flex items-baseline gap-2" data-testid="chat-run-header">
-            <SenderLink m={m} className="min-w-0 truncate rounded-sm">
+            <SenderLink m={m} part="name" className="min-w-0 truncate rounded-sm">
               <span className="font-bold">{name}</span>
             </SenderLink>
-            <span className="shrink-0 text-xs text-muted-foreground">{formatTime(new Date(m.ts))}</span>
+            <span className="shrink-0 text-xs text-muted-foreground">{formatTime(new Date(m.ts))}{m.own && m.delivery_status && <MessageStatus status={m.delivery_status} />}</span>
           </div>
         )}
         {/* The text a little softer than the name (as Slack), so the name stands out. */}
         <div className="text-foreground/85" title={header ? undefined : formatTime(new Date(m.ts))}>
           <MessageContent m={m} room={room} />
+          {!header && m.own && m.delivery_status && <MessageStatus status={m.delivery_status} />}
         </div>
         {below}
       </div>
@@ -361,9 +393,17 @@ function MessageRow({
   const newDay = !prev || dayKey(prev.ts) !== dayKey(m.ts);
   const newRun = newDay || !sameRun(prev, m) || m.ts - prev.ts > RUN_GAP;
   // A kept deleted message: nothing to answer, react to or delete any more.
-  const canAct = !!m.event_id && !m.event_id.startsWith("~") && !m.deleted;
+  const selectable = !!m.event_id && !m.event_id.startsWith("~");
+  const canAct = selectable && !m.deleted && !actions.selected;
   const all = actions.handlersFor(m);
   const h = inThread ? { ...all, thread: null, reply: null } : all;
+  const [menuRequest, setMenuRequest] = useState<MenuRequest | null>(null);
+  // A snippet shows the toolbar in its header (beside its own buttons) instead of over its corner.
+  const [slotClaimed, setSlotClaimed] = useState(false);
+  const slot = {
+    toolbar: canAct && !mobile ? <MessageToolbar h={h} features={room.features} open={actionsOpen} menuRequest={menuRequest} inline /> : null,
+    claim: setSlotClaimed,
+  };
   const onThread = h.thread;
   if (m.event_id && actions.editing === m.event_id) {
     return (
@@ -373,14 +413,35 @@ function MessageRow({
     );
   }
   const reactions = <ReactionsUnder m={m} features={room.features} align={layout === "bubbles" && m.own ? "end" : "start"} onToggle={h.react} />;
+  // A right-click, long press or Shift+F10 on a picture: the message's menu
+  // (Save to Files, Save as, Copy image and the rest).
+  // `at`: where the menu opens (the pointer, or below the picture from the keyboard).
+  const pictureMenu = (target: EventTarget, at?: { x: number; y: number }) => {
+    const picture = (target as HTMLElement).closest?.('[data-testid="chat-image"]');
+    if (!canAct || !picture) return false;
+    if (mobile) actions.setSheetFor(m.event_id);
+    else {
+      onActions(m.event_id);
+      const r = picture.getBoundingClientRect();
+      setMenuRequest((q) => ({ n: (q?.n ?? 0) + 1, at: at ?? { x: r.left, y: r.bottom } }));
+    }
+    return true;
+  };
   return (
     <div
-      className="group relative rounded-md"
+      className={actions.selected ? "group relative rounded-md pl-9" : "group relative rounded-md"}
       data-event-id={m.event_id}
       onMouseEnter={() => actions.setCurrent(m)}
       onMouseLeave={() => actions.setCurrent(null)}
       onFocus={() => actions.setCurrent(m)}
+      onKeyDown={(e) => {
+        if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && pictureMenu(e.target)) e.preventDefault();
+      }}
       onContextMenu={(e) => {
+        if (pictureMenu(e.target, { x: e.clientX, y: e.clientY })) {
+          e.preventDefault();
+          return;
+        }
         if (!canAct) return;
         // A long press on a phone (or a right click): the actions, not the browser's menu.
         if ((e.target as HTMLElement).closest("a, img, video, audio")) return;
@@ -391,13 +452,24 @@ function MessageRow({
         else onActions(m.event_id);
       }}
     >
-      {m.kind === "system" ? (
-        <SystemLine m={m} />
-      ) : layout === "bubbles" ? (
-        <Bubble m={m} room={room.id} group={room.is_group} showSender={newDay || !sameRun(prev, m)} below={reactions} />
-      ) : (
-        <CompactRow m={m} room={room.id} header={newRun} below={reactions} />
+      {selectable && actions.selected && (
+        <label className="absolute inset-y-0 left-0 flex w-9 cursor-pointer items-center justify-center">
+          <input type="checkbox" className="size-5" aria-label={t("selectMessages")} checked={actions.selected.has(m.event_id)}
+            disabled={actions.removing} onChange={() => actions.toggleSelection(m.event_id)} />
+        </label>
       )}
+      {selectable && m.deleted && !actions.selected && (
+        <button className="text-xs text-muted-foreground hover:underline" onClick={h.select}>{t("selectMessages")}</button>
+      )}
+      <ToolbarSlot.Provider value={slot}>
+        {m.kind === "system" ? (
+          <SystemLine m={m} />
+        ) : layout === "bubbles" ? (
+          <Bubble m={m} room={room.id} group={room.is_group} showSender={newDay || !sameRun(prev, m)} below={reactions} />
+        ) : (
+          <CompactRow m={m} room={room.id} header={newRun} below={reactions} />
+        )}
+      </ToolbarSlot.Provider>
       {replies > 0 && onThread && (
         <div className={cn("mt-0.5 flex", layout === "bubbles" ? (m.own ? "justify-end" : "justify-start") : "pl-10")}>
           <button
@@ -411,7 +483,7 @@ function MessageRow({
           </button>
         </div>
       )}
-      {canAct && !mobile && <MessageToolbar h={h} features={room.features} open={actionsOpen} />}
+      {canAct && !mobile && !slotClaimed && <MessageToolbar h={h} features={room.features} open={actionsOpen} menuRequest={menuRequest} />}
       {canAct && mobile && actions.sheetFor === m.event_id && (
         <MessageActionSheet h={h} features={room.features} allowed={allowedReactions(room.features)} onClose={() => actions.setSheetFor(null)} />
       )}
@@ -450,7 +522,7 @@ function PendingRows({ pending, files, layout, onDismiss }: { pending: Pending[]
               )}
             >
               <div className="whitespace-pre-wrap break-words">{p.body}</div>
-              <div className="mt-0.5 text-right text-[10px] opacity-80">{p.failed ? t("notSent") : t("sending")}</div>
+              <div className="mt-0.5 text-right text-[10px] opacity-80">{p.failed ? t("notSent") : t("sending")}<MessageStatus status={p.failed ? "failed" : "sending"} /></div>
             </div>
           </div>
         ) : (
@@ -458,7 +530,7 @@ function PendingRows({ pending, files, layout, onDismiss }: { pending: Pending[]
             <span className="w-8 shrink-0" aria-hidden />
             <div className={cn("min-w-0 flex-1", p.failed ? "text-destructive" : "text-foreground/70")}>
               <div className="whitespace-pre-wrap break-words">{p.body}</div>
-              <div className="text-[10px] opacity-80">{p.failed ? t("notSent") : t("sending")}</div>
+              <div className="text-[10px] opacity-80">{p.failed ? t("notSent") : t("sending")}<MessageStatus status={p.failed ? "failed" : "sending"} /></div>
             </div>
           </div>
         ),
@@ -471,9 +543,9 @@ function PendingRows({ pending, files, layout, onDismiss }: { pending: Pending[]
               p.failed ? "bg-destructive/15 text-destructive" : "bg-primary/10 text-foreground/80",
             )}
           >
-            {p.failed ? <File className="size-4 shrink-0" aria-hidden /> : <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />}
+            <File className="size-4 shrink-0" aria-hidden />
             <span className="min-w-0 truncate">{p.name}</span>
-            <span className="shrink-0 text-[10px] opacity-80">{p.failed ? t("notSent") : t("sending")}</span>
+            <span className="shrink-0 text-[10px] opacity-80">{p.failed ? t("notSent") : t("sending")}<MessageStatus status={p.failed ? "failed" : "sending"} /></span>
             {p.failed && (
               <button type="button" className="shrink-0 text-xs underline" onClick={() => onDismiss(p.key)}>
                 {t("dismiss")}
@@ -491,6 +563,12 @@ interface SendTarget {
   replyTo: string | null;
   thread: string | null;
   alsoInRoom: boolean;
+}
+
+/** The thread panel's width: at least 300 px, at most 60 % of the window. */
+function clampThreadWidth(w: number): number {
+  const max = typeof window === "undefined" ? 800 : window.innerWidth * 0.6;
+  return Math.round(Math.max(300, Math.min(w, max)));
 }
 
 /**
@@ -514,6 +592,8 @@ function ThreadPanel({
   actions,
   actionsFor,
   onActions,
+  composer,
+  hidden = false,
 }: {
   room: ChatRoom;
   root: ChatMessage;
@@ -529,14 +609,30 @@ function ThreadPanel({
   actions: Actions;
   actionsFor: string | null;
   onActions: (id: string | null) => void;
+  /** The thread's composer (a quote of selected text goes there). */
+  composer: RefObject<ComposerHandle | null>;
+  /** Kept (with what is typed) but not shown: a profile is open in its place. */
+  hidden?: boolean;
 }) {
   const t = useTranslations("chat");
   const mobile = useIsMobile();
   const [alsoInRoom, setAlsoInRoom] = useState(false);
+  // A sender's name clicked in the thread mentions them in the thread's composer.
+  const parent = useContext(SenderContext);
+  const senders = useMemo<SenderActions | null>(
+    () => parent && { ...parent, mention: (userId: string, name: string) => composer.current?.insertMention(userId, name) },
+    [parent, composer],
+  );
   const [staged, setStaged] = useState<File[]>([]);
   const scroller = useRef<HTMLDivElement>(null);
   const latest = replies.length > 0 ? replies[replies.length - 1].event_id : null;
   const target = (): SendTarget => ({ replyTo: latest, thread: root.event_id, alsoInRoom });
+  // The panel's width (wider layouts): dragged or moved with the arrow keys, kept per browser.
+  const width = useUiStore((s) => s.chatThreadWidth);
+  const setWidth = useUiStore((s) => s.setChatThreadWidth);
+  const shownWidth = clampThreadWidth(width);
+  const getWidth = useCallback(() => shownWidth, [shownWidth]);
+  const resize = useCallback((w: number) => setWidth(clampThreadWidth(w)), [setWidth]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -545,66 +641,74 @@ function ThreadPanel({
 
   const list = [root, ...replies];
   return (
-    <aside
-      aria-label={t("thread")}
-      data-testid="chat-thread"
-      className={cn(
-        "flex min-h-0 flex-col bg-background",
-        mobile ? "absolute inset-0 z-20" : "w-[380px] shrink-0 border-l border-border",
-      )}
-    >
-      <div className="flex items-center gap-2 border-b border-border px-3 py-2">
-        <h3 className="min-w-0 flex-1 truncate text-sm font-semibold">
-          {t("thread")} <span className="font-normal text-muted-foreground">· {roomTitle(room)}</span>
-        </h3>
-        <Button variant="ghost" size="icon" aria-label={t("closeThread")} title={t("closeThread")} onClick={onClose}>
-          <X className="size-4" />
-        </Button>
-      </div>
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        <div className="flex flex-col gap-1.5">
-          {list.map((m, i) => (
-            <Fragment key={m.event_id}>
-              <MessageRow
-                m={m}
-                prev={list[i - 1]}
-                room={room}
-                layout={layout}
-                replies={0}
-                actionsOpen={!!m.event_id && actionsFor === m.event_id}
-                onActions={onActions}
-                actions={actions}
-                mobile={mobile}
-                inThread
-              />
-              {i === 0 && (
-                <div className="my-1 flex items-center gap-2 text-xs text-muted-foreground" aria-hidden>
-                  <span className="h-px flex-1 bg-border" />
-                  {t("replies", { count: replies.length })}
-                  <span className="h-px flex-1 bg-border" />
-                </div>
-              )}
-            </Fragment>
-          ))}
-          <PendingRows pending={pending} files={files} layout={layout} onDismiss={onDismissFile} />
+    <SenderContext.Provider value={senders}>
+      {!mobile && !hidden && <ResizeHandle reverse getSize={getWidth} setSize={resize} />}
+      <aside
+        aria-label={t("thread")}
+        data-testid="chat-thread"
+        hidden={hidden}
+        className={cn(
+          "flex min-h-0 flex-col bg-background",
+          mobile ? "absolute inset-0 z-20" : "shrink-0 border-l border-border",
+          hidden && "hidden",
+        )}
+        style={mobile ? undefined : { width: shownWidth }}
+      >
+        <div className="flex items-center gap-2 border-b border-border px-3 py-2">
+          <h3 className="min-w-0 flex-1 truncate text-sm font-semibold">
+            {t("thread")} <span className="font-normal text-muted-foreground">· {roomTitle(room)}</span>
+          </h3>
+          <Button variant="ghost" size="icon" aria-label={t("closeThread")} title={t("closeThread")} onClick={onClose}>
+            <X className="size-4" />
+          </Button>
         </div>
-      </div>
-      <Composer
-        room={room}
-        placeholder={t("threadPlaceholder")}
-        testId="chat-thread-composer"
-        autoFocus={!mobile}
-        thread={{ alsoInRoom, setAlsoInRoom }}
-        staged={staged}
-        onStage={(f) => setStaged((s) => [...s, ...accept(f)])}
-        onUnstage={(i) => setStaged((s) => s.filter((_, j) => j !== i))}
-        onSend={(send) => {
-          onSend(send, target());
-          setStaged([]);
-        }}
-        onVoice={(clip) => onVoice(clip, target())}
-      />
-    </aside>
+        <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+          <div className="flex flex-col gap-1.5">
+            {list.map((m, i) => (
+              <Fragment key={m.event_id}>
+                <MessageRow
+                  m={m}
+                  prev={list[i - 1]}
+                  room={room}
+                  layout={layout}
+                  replies={0}
+                  actionsOpen={!!m.event_id && actionsFor === m.event_id}
+                  onActions={onActions}
+                  actions={actions}
+                  mobile={mobile}
+                  inThread
+                />
+                {i === 0 && (
+                  <div className="my-1 flex items-center gap-2 text-xs text-muted-foreground" aria-hidden>
+                    <span className="h-px flex-1 bg-border" />
+                    {t("replies", { count: replies.length })}
+                    <span className="h-px flex-1 bg-border" />
+                  </div>
+                )}
+              </Fragment>
+            ))}
+            <PendingRows pending={pending} files={files} layout={layout} onDismiss={onDismissFile} />
+          </div>
+        </div>
+        <Composer
+          ref={composer}
+          room={room}
+          placeholder={t("threadPlaceholder")}
+          testId="chat-thread-composer"
+          draftKey={chatDraftKey(room.id, root.event_id)}
+          autoFocus={!mobile}
+          thread={{ alsoInRoom, setAlsoInRoom }}
+          staged={staged}
+          onStage={(f) => setStaged((s) => [...s, ...accept(f)])}
+          onUnstage={(i) => setStaged((s) => s.filter((_, j) => j !== i))}
+          onSend={(send) => {
+            onSend(send, target());
+            setStaged([]);
+          }}
+          onVoice={(clip) => onVoice(clip, target())}
+        />
+      </aside>
+    </SenderContext.Provider>
   );
 }
 
@@ -649,7 +753,6 @@ function RoomNotifyButton({ room }: { room: ChatRoom }) {
  */
 function useMentionOpener(room: string) {
   const t = useTranslations("chat");
-  const tc = useTranslations("common");
   const { mutate, isPending } = useOpenDirectChat();
   const [ask, setAsk] = useState<{ userId: string; label: string } | null>(null);
   const open = useCallback(
@@ -679,31 +782,58 @@ function useMentionOpener(room: string) {
     [isPending, open],
   );
   const dialog = ask && (
-    <AlertDialog.Root open onOpenChange={(o) => !o && setAsk(null)}>
-      <AlertDialog.Portal>
-        <AlertDialog.Overlay className="fixed inset-0 z-50 bg-black/40" />
-        <AlertDialog.Content
-          data-testid="chat-direct-confirm"
-          className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl border border-border bg-background p-5 shadow-2xl"
+    <AlertDialog
+      title={t("directConfirmTitle", { name: ask.label.replace(/^@/, "") })}
+      description={t("directConfirmDescription")}
+      onCancel={() => setAsk(null)}
+      testId="chat-direct-confirm"
+      actions={
+        <button
+          type="button"
+          data-testid="chat-direct-start"
+          className={alertButtonClass("primary")}
+          onClick={() => {
+            setAsk(null);
+            open(ask.userId, ask.label, true);
+          }}
         >
-          <AlertDialog.Title className="text-base font-semibold">{t("directConfirmTitle", { name: ask.label.replace(/^@/, "") })}</AlertDialog.Title>
-          <AlertDialog.Description className="mt-2 text-sm text-muted-foreground">{t("directConfirmDescription")}</AlertDialog.Description>
-          <p className="mt-3 break-all rounded-md bg-muted/40 px-2 py-1 font-mono text-xs">{ask.userId}</p>
-          <div className="mt-4 flex justify-end gap-2">
-            <AlertDialog.Cancel asChild>
-              <Button variant="outline">{tc("cancel")}</Button>
-            </AlertDialog.Cancel>
-            <AlertDialog.Action asChild>
-              <Button data-testid="chat-direct-start" onClick={() => open(ask.userId, ask.label, true)}>
-                {t("directConfirmStart")}
-              </Button>
-            </AlertDialog.Action>
-          </div>
-        </AlertDialog.Content>
-      </AlertDialog.Portal>
-    </AlertDialog.Root>
+          {t("directConfirmStart")}
+        </button>
+      }
+    >
+      <p className="break-all rounded-md bg-muted/40 px-2 py-1 font-mono text-xs">{ask.userId}</p>
+    </AlertDialog>
   );
   return { onMention, dialog };
+}
+
+
+// Which thread is open in which chat, so it opens again when you come back to the chat.
+const OPEN_THREADS_KEY = "rave.chat.openThreads";
+const OPEN_THREADS_MAX = 50;
+function readOpenThreads(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(OPEN_THREADS_KEY);
+    const v: unknown = raw ? JSON.parse(raw) : {};
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+export function openThreadOf(roomId: string): string | null {
+  const id = readOpenThreads()[roomId];
+  return typeof id === "string" ? id : null;
+}
+export function rememberOpenThread(roomId: string, eventId: string | null) {
+  try {
+    const all = readOpenThreads();
+    delete all[roomId];
+    if (eventId) all[roomId] = eventId;
+    const entries = Object.entries(all).slice(-OPEN_THREADS_MAX);
+    localStorage.setItem(OPEN_THREADS_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Storage full or off: the thread just isn't remembered.
+  }
 }
 
 export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void }) {
@@ -721,9 +851,32 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
   const [pending, setPending] = useState<Pending[]>([]);
   const [staged, setStaged] = useState<File[]>([]);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
-  const [threadRoot, setThreadRoot] = useState<string | null>(null);
+  // The thread open in this chat comes back when you return to it (kept per chat in this browser).
+  const [threadRoot, setThreadRootState] = useState<string | null>(() => openThreadOf(room.id));
+  const roomId = room.id;
+  const setThreadRoot = useCallback(
+    (id: string | null) => {
+      setThreadRootState(id);
+      rememberOpenThread(roomId, id);
+    },
+    [roomId],
+  );
   const [actionsFor, setActionsFor] = useState<string | null>(null);
   const [shareText, setShareText] = useState<string | null>(null);
+  // The person whose profile is open beside the room (in place of the thread, which stays as it was).
+  const [profile, setProfile] = useState<ProfileTarget | null>(null);
+  const composer = useRef<ComposerHandle>(null);
+  const threadComposer = useRef<ComposerHandle>(null);
+  const senders = useMemo<SenderActions>(
+    () => ({
+      openProfile: (p) => {
+        setActionsFor(null);
+        setProfile(p);
+      },
+      mention: (userId, name) => composer.current?.insertMention(userId, name),
+    }),
+    [],
+  );
   const nextKey = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
   const edges = useRef<{ first: string | null; last: string | null; height: number; top: number } | null>(null);
@@ -856,6 +1009,7 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
   const openThread = (m: ChatMessage) => {
     setActionsFor(null);
     setReplyTo(null);
+    setProfile(null);
     setThreadRoot(m.event_id);
   };
   const startReply = (m: ChatMessage) => {
@@ -863,6 +1017,20 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
     setReplyTo(m);
   };
   const actions = useMessageActions({ room, onReply: canReply ? startReply : null, onThread: canThread ? openThread : null });
+
+  // Text selected in one message: quoted in the composer, as an answer to it where the chat has answers
+  // (in the thread panel: in the thread's composer, which answers in the thread).
+  const viewRef = useRef<HTMLDivElement>(null);
+  const quoteSelection = (q: QuoteSelection) => {
+    if (q.inThread) {
+      threadComposer.current?.insertQuote(q.text);
+      return;
+    }
+    const m = messages.find((x) => x.event_id === q.eventId);
+    if (m && canReply) startReply(m);
+    composer.current?.insertQuote(q.text);
+  };
+  const quoteButton = useQuoteSelection(viewRef, quoteSelection, { below: mobile });
 
   // A link to a message (or a saved one): load back until it is there, then show it.
   const focusId = useUiStore((s) => s.chatFocusEventId);
@@ -891,12 +1059,12 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
       setFocus(null);
       toast(t("messageNotFound"));
     }
-  }, [focusId, focusFound, all, timeline.isFetching, timeline.data, back, setFocus, t]);
+  }, [focusId, focusFound, all, timeline.isFetching, timeline.data, back, setFocus, setThreadRoot, t]);
 
   const dropProps = dropHandlers(files.setDragging, (f) => setStaged((s) => [...s, ...files.accept(f)]));
 
   const view = (
-    <div className="relative flex min-h-0 min-w-0 flex-1">
+    <div ref={viewRef} className="relative flex min-h-0 min-w-0 flex-1">
       <section
         className="relative flex min-h-0 min-w-0 flex-1 flex-col"
         aria-label={roomTitle(room)}
@@ -920,6 +1088,18 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
           <RoomAvatar room={room} className="size-8" />
           <h2 className="min-w-0 truncate text-sm font-semibold">{roomTitle(room)}</h2>
           <NetworkBadge network={room.network} server={room.homeserver} />
+          {timeline.data?.stale && (
+            // The cached page is shown while the room loads from its homeserver.
+            <span
+              className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
+              role="status"
+              data-testid="chat-updating"
+              title={timeline.data.as_of ? t("updatingSince", { time: new Date(timeline.data.as_of).toLocaleString() }) : undefined}
+            >
+              <Loader2 className="size-3 animate-spin" aria-hidden />
+              {t("updating")}
+            </span>
+          )}
           <RoomNotifyButton room={room} />
         </div>
         {room.account === "external" && (timeline.data?.utd ?? 0) > 0 && (
@@ -988,6 +1168,7 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
 
         <TypingLine room={room.id} />
         <Composer
+          ref={composer}
           room={room}
           placeholder={t("composerPlaceholder")}
           staged={staged}
@@ -996,6 +1177,7 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
           replyTo={replyTo}
           onCancelReply={() => setReplyTo(null)}
           initialText={shareText}
+          draftKey={chatDraftKey(room.id)}
           onEditLast={() => {
             const last = lastEditable(messages, room.features);
             if (last) actions.startEdit(last.event_id);
@@ -1030,15 +1212,33 @@ export function RoomView({ room, onBack }: { room: ChatRoom; onBack?: () => void
           actions={actions}
           actionsFor={actionsFor}
           onActions={setActionsFor}
+          composer={threadComposer}
+          hidden={!!profile}
+        />
+      )}
+      {profile && (
+        <ChatProfilePanel
+          key={profile.userId}
+          room={room.id}
+          target={profile}
+          onClose={() => setProfile(null)}
+          onOpenChat={onMention}
+          onMention={senders.mention}
         />
       )}
       {actions.dialogs}
+      {quoteButton}
     </div>
   );
   return (
     <MentionContext.Provider value={onMention}>
-      {view}
-      {directDialog}
+      <SenderContext.Provider value={senders}>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {view}
+          {actions.selectionBar}
+        </div>
+        {directDialog}
+      </SenderContext.Provider>
     </MentionContext.Provider>
   );
 }

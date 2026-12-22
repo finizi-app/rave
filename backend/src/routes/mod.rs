@@ -1,11 +1,14 @@
 pub mod admin;
 pub mod app_tokens;
+pub mod asset_links;
 pub mod attachments;
 pub mod badge;
 #[cfg(feature = "matrix")]
 pub mod chat;
 #[cfg(feature = "matrix")]
 pub mod chat_actions;
+#[cfg(feature = "matrix")]
+pub mod chat_history;
 #[cfg(feature = "matrix")]
 pub mod chat_compose;
 #[cfg(feature = "matrix")]
@@ -23,11 +26,18 @@ pub mod chat_source;
 #[cfg(feature = "matrix")]
 pub mod chat_notify;
 #[cfg(feature = "matrix")]
+pub mod chat_profile;
+#[cfg(feature = "matrix")]
+pub mod chat_timeline;
+#[cfg(feature = "matrix")]
 pub mod chat_typing;
 #[cfg(feature = "matrix")]
 pub mod chat_kept;
 pub mod auth;
+pub mod oidc;
 pub mod avatars;
+#[cfg(feature = "matrix")]
+pub mod boards;
 pub mod mfa;
 pub mod calendar;
 pub mod calendar_caldav;
@@ -37,15 +47,23 @@ pub mod sso;
 #[cfg(feature = "stickers")]
 pub mod stickers;
 pub mod contact_groups;
+pub mod contact_merge;
 pub mod contacts;
+pub mod activity_log;
 pub mod display_preferences;
 pub mod recent_searches;
 pub mod saved_searches;
 pub mod templates;
-mod draft_paths;
+pub(crate) mod draft_paths;
 pub mod drafts;
 pub mod export_notice;
 pub mod fetch_accounts;
+pub mod files;
+pub mod files_chat;
+pub mod files_immich;
+pub mod files_import;
+pub mod files_share;
+pub mod filter_suggestions;
 pub mod filters;
 pub mod folder_mgmt;
 pub mod folders;
@@ -59,40 +77,52 @@ pub mod messages;
 pub mod notification_preferences;
 pub mod oauth_bounce;
 pub mod outbox;
+#[cfg(test)]
+pub(crate) mod probe;
+pub mod follow_up;
+pub mod mute;
 pub mod quota;
+mod registry;
 pub mod relay_senders;
 pub mod remote_images;
 pub mod search;
+pub mod notebook;
+pub mod notebook_capture;
+pub mod search_all;
 pub mod pgp;
 pub mod push;
 pub mod google_calendar;
+pub mod task_comments;
+pub mod task_seen;
 pub mod tasks;
+pub mod video_preview;
+pub mod task_marks;
 pub mod send;
+pub mod shared_mailboxes;
 pub mod share_target;
 pub mod sessions;
 pub mod setup;
 pub mod status;
 pub mod snooze;
 pub mod spam;
+pub mod bulk_jobs;
 pub mod tag_admin;
 pub mod tags;
 pub(crate) mod untrusted;
 pub mod vacation;
+pub mod auto_empty;
 pub mod webhooks;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Request, header};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::get;
 use axum::{Extension, Router, middleware};
 use ipnet::IpNet;
 use tower_governor::GovernorError;
-use tower_governor::GovernorLayer;
-use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::key_extractor::KeyExtractor;
 use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
@@ -101,8 +131,6 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use crate::auth::csrf::csrf_protection;
-use crate::auth::middleware::{auth_guard, auth_guard_allow_password_change};
 #[cfg(test)]
 use crate::auth::session::ServerEndpoint;
 use crate::auth::session::SessionStore;
@@ -115,6 +143,7 @@ use crate::mfa::passkey::PasskeyService;
 use crate::realtime::events::EventBus;
 use crate::realtime::idle::IdleManager;
 use crate::smtp::client::SmtpClient;
+pub(crate) use registry::{Demo, RateLimits, Routes};
 
 /// Parse a comma-separated list of CIDR strings into IpNet values.
 ///
@@ -370,7 +399,7 @@ pub(crate) fn secure_cookies(config: &AppConfig, from_trusted_proxy: bool, heade
 /// A proxy's word that the browser's connection was https:
 /// `X-Forwarded-Proto` (any entry, as a chain of proxies lists one each) or
 /// `Forwarded: proto=https` (RFC 7239).
-fn forwarded_https(headers: &HeaderMap) -> bool {
+pub(crate) fn forwarded_https(headers: &HeaderMap) -> bool {
     let values = |name: &str| headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).map(str::to_string).collect::<Vec<_>>();
     let xfp = values("x-forwarded-proto")
         .into_iter()
@@ -427,12 +456,12 @@ pub fn log_cookie_mode(config: &AppConfig) {
 /// Per-IP key extractor for rate limiting, keyed by `client_ip`; an IPv6
 /// address by its /64 (one host usually has the whole prefix to pick from).
 #[derive(Debug, Clone)]
-struct RealIpKeyExtractor {
+pub(crate) struct RealIpKeyExtractor {
     rule: ClientIpRule,
 }
 
 /// The rate-limit key of `ip`: itself for IPv4, its /64 for IPv6.
-fn rate_limit_key(ip: IpAddr) -> IpAddr {
+pub(crate) fn rate_limit_key(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -543,6 +572,166 @@ where
     }
 }
 
+/// Every route of the app with what the demo allows on it: the API below
+/// `/api` and the pages around it (the fallback, the web app's files, and
+/// the outer layers are `create_router`'s).
+fn app_routes(config: &AppConfig) -> Routes {
+    let limits = RateLimits::new(RealIpKeyExtractor { rule: ClientIpRule::from_config(config) });
+
+    let api_router = Routes::new()
+        // Without a session.
+        .merge(health::routes())
+        .merge(setup::routes(&limits))
+        .merge(files_share::public_routes(&limits))
+        .merge(image_proxy::routes())
+        .merge(link_proxy::routes())
+        .merge(oidc::public_routes(&limits))
+        .merge(badge::routes())
+        .merge(crate::mcp::public_routes(&limits))
+        .nest("/auth", auth::routes(&limits))
+        .nest("/admin", admin::routes(&limits))
+        // WebSocket route — auth is handled inside the handler via cookie,
+        // so it bypasses CSRF and auth_guard middleware.
+        .route("/ws", get(crate::realtime::ws::ws_handler))
+        // Signed in (session and CSRF), and in Settings → Security
+        // re-authentication and rate limits for changes to signing in.
+        .merge(mfa::routes(&limits))
+        .merge(files::save_routes())
+        .merge(folders::routes())
+        .merge(messages::routes())
+        .merge(spam::routes())
+        .merge(snooze::routes())
+        .merge(mute::routes())
+        .merge(follow_up::routes())
+        .merge(send::routes())
+        .merge(outbox::routes())
+        .merge(drafts::routes())
+        .merge(attachments::routes())
+        .merge(search::routes())
+        .merge(search_all::routes())
+        .merge(recent_searches::routes())
+        .merge(saved_searches::routes())
+        .merge(templates::routes())
+        .merge(tags::routes())
+        .merge(tag_admin::routes())
+        .merge(bulk_jobs::routes())
+        .merge(identities::routes())
+        .merge(identity_smtp::routes())
+        .merge(avatars::routes())
+        .merge(relay_senders::routes())
+        .merge(display_preferences::routes())
+        .merge(remote_images::routes())
+        .merge(notification_preferences::routes())
+        .merge(filters::routes())
+        .merge(filter_suggestions::routes())
+        .merge(push::routes())
+        .merge(status::routes())
+        .merge(vacation::routes())
+        .merge(auto_empty::routes())
+        .merge(activity_log::routes())
+        .merge(fetch_accounts::routes())
+        .merge(quota::routes())
+        .merge(export_notice::routes())
+        .merge(pgp::routes())
+        .merge(app_tokens::routes())
+        .merge(crate::mcp::routes())
+        .merge(webhooks::routes())
+        .merge(contact_groups::routes())
+        .merge(contacts::routes())
+        .merge(contact_merge::routes())
+        .merge(calendar::routes())
+        .merge(google_calendar::routes())
+        .merge(calendar_subscriptions::routes())
+        .merge(calendar_caldav::routes())
+        .merge(tasks::routes())
+        .merge(task_marks::routes())
+        .merge(task_comments::routes())
+        .merge(task_seen::routes())
+        .merge(calendar_graph::routes())
+        .merge(files::routes())
+        .merge(files_chat::routes())
+        .merge(files_immich::routes())
+        .merge(files_import::routes())
+        .merge(files_share::routes())
+        .merge(notebook::routes())
+        .merge(notebook_capture::routes());
+
+    #[cfg(feature = "stickers")]
+    let api_router = api_router.merge(stickers::routes());
+
+    // Matrix chat.
+    #[cfg(feature = "matrix")]
+    let api_router = api_router
+        .merge(chat::routes())
+        .merge(chat_history::routes())
+        .merge(chat_typing::routes())
+        .merge(chat_compose::routes())
+        .merge(chat_profile::routes())
+        .merge(chat_media::routes())
+        .merge(chat_actions::routes())
+        .merge(chat_source::routes())
+        .merge(chat_search::routes())
+        .merge(chat_kept::routes())
+        .merge(chat_notify::routes())
+        .merge(chat_direct::routes())
+        .merge(chat_links::routes())
+        .merge(chat_new::routes())
+        .merge(boards::routes());
+
+    // Outermost, after every merge (stickers and chat too): bring back
+    // persisted sessions before any route looks them up. Merged after this
+    // layer, the chat routes answered "session expired" to the first request
+    // after a restart, and the web app then signed the account out.
+    let api_router = api_router.layer(middleware::from_fn(crate::auth::middleware::restore_sessions));
+
+    // The mail app is exported as mail.html next to a mail/ directory, so ServeDir would
+    // redirect /mail to /mail/ and then fall back to the start page, which redirects to
+    // /mail again on the client; serve the page itself so a reload keeps the URL (and the
+    // view in its hash) as it is.
+    let mail_page = Path::new(&config.static_dir).join("mail.html");
+    // The SSO invitation onboarding page: reads the token from the address.
+    // no-store, no-referrer, noindex so a shared link is not cached or leaked.
+    let onboarding_page = Path::new(&config.static_dir).join("onboarding.html");
+    let onboarding_routes = Routes::new()
+        .route_service("/onboarding", ServeFile::new(&onboarding_page))
+        .route_service("/onboarding/", ServeFile::new(&onboarding_page))
+        .layer(middleware::from_fn(files_share::public_layer));
+    // A public link's page (#118): the web app's share page, which reads the
+    // token from the address. no-store, no-referrer, noindex.
+    let share_page = Path::new(&config.static_dir).join("share.html");
+    let share_routes = Routes::new()
+        .route_service("/s/{token}", ServeFile::new(&share_page))
+        .layer(middleware::from_fn(files_share::public_layer));
+    Routes::new()
+        .nest("/api", api_router)
+        .route_service("/mail", ServeFile::new(&mail_page))
+        .route_service("/mail/", ServeFile::new(&mail_page))
+        .merge(onboarding_routes)
+        .merge(share_routes)
+        // Android share sheet; normally answered by the service worker (sw.js).
+        .route("/share-target", get(share_target::share_get).post(share_target::share_post))
+        // OAuth discovery for MCP clients (crate::mcp::oauth; 404 when off).
+        .route("/.well-known/oauth-protected-resource", get(crate::mcp::oauth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/api/mcp", get(crate::mcp::oauth::protected_resource))
+        .route("/.well-known/oauth-authorization-server", get(crate::mcp::oauth::authorization_server))
+        .route("/.well-known/openid-configuration", get(crate::mcp::oauth::authorization_server))
+        // Files over WebDAV (crate::webdav): app passwords (Basic), no
+        // cookies, so no CSRF; bodies stream to the store (no body limit).
+        .route("/dav", axum::routing::any(crate::webdav::handle))
+        .route("/dav/", axum::routing::any(crate::webdav::handle))
+        .route("/dav/{*rest}", axum::routing::any(crate::webdav::handle).layer(axum::extract::DefaultBodyLimit::disable()))
+        // Calendar apps' discovery of the CalDAV server (crate::caldav_server; 404 when off).
+        .route("/.well-known/caldav", axum::routing::any(crate::caldav_server::well_known))
+        // Passkeys in the Android app (asset_links; 404 when passkeys are off).
+        .route("/.well-known/assetlinks.json", get(asset_links::asset_links))
+}
+
+/// The routes' demo declarations (tests: the route table).
+#[cfg(test)]
+pub(crate) fn route_rules(config: &AppConfig) -> Vec<crate::demo::RouteRule> {
+    app_routes(config).into_parts().1
+}
+
 pub fn create_router(svc: AppServices) -> Router {
     let AppServices {
         config,
@@ -567,667 +756,54 @@ pub fn create_router(svc: AppServices) -> Router {
         office_preview,
         mcp,
     } = svc;
-    let key_extractor = RealIpKeyExtractor { rule: ClientIpRule::from_config(&config) };
-
-    // Rate-limit login routes: replenish 1 token every 12 s, burst of 5.
-    let passkey_governor = GovernorConfigBuilder::default()
-        .key_extractor(key_extractor.clone())
-        .period(Duration::from_secs(12))
-        .burst_size(5)
-        .finish()
-        .expect("valid governor config");
-
-    let login_governor = GovernorConfigBuilder::default()
-        .key_extractor(key_extractor.clone())
-        .period(Duration::from_secs(12))
-        .burst_size(5)
-        .finish()
-        .expect("valid governor config");
-
-    // Password change verifies the current password over IMAP, so it gets
-    // the same per-IP limit as login against guessing with a stolen session.
-    let password_governor = GovernorConfigBuilder::default()
-        .key_extractor(key_extractor.clone())
-        .period(Duration::from_secs(12))
-        .burst_size(5)
-        .finish()
-        .expect("valid governor config");
-
-    // Public passkey login routes (rate-limited + CSRF, no auth_guard).
-    let public_passkey = Router::new()
-        .route("/mfa/passkey/login/begin", post(mfa::passkey_login_begin))
-        .route("/mfa/passkey/login/complete", post(mfa::passkey_login_complete))
-        .layer(middleware::from_fn(csrf_protection))
-        .layer(GovernorLayer::new(passkey_governor));
-
-    // Public auth route: GovernorLayer (outermost) -> CSRF -> handler.
-    let public_auth = Router::new()
-        .route("/login", post(auth::login))
-        // DEMO_MODE: sign in to the shared demo account (404 otherwise).
-        .route("/demo", post(crate::demo::demo_login))
-        .layer(middleware::from_fn(csrf_protection))
-        .layer(GovernorLayer::new(login_governor));
-
-    // First-run setup (routes/setup.rs): the status for the sign-in page,
-    // and making the first administrator: GovernorLayer -> CSRF -> handler.
-    let setup_governor = GovernorConfigBuilder::default()
-        .key_extractor(key_extractor.clone())
-        .period(Duration::from_secs(12))
-        .burst_size(5)
-        .finish()
-        .expect("valid governor config");
-    let setup_routes = Router::new().route(
-        "/setup",
-        get(setup::status).merge(
-            post(setup::create_admin)
-                .layer::<_, std::convert::Infallible>(middleware::from_fn(csrf_protection))
-                .layer::<_, std::convert::Infallible>(GovernorLayer::new(setup_governor)),
-        ),
-    );
-
-    // Browser-bound routes (no auth_guard, no rate limit).
-    // These routes only need the browser cookie, not full auth.
-    let browser_routes = Router::new()
-        .route("/accounts", get(auth::list_accounts))
-        .route("/accounts/{id}", delete(auth::remove_account).layer(middleware::from_fn(csrf_protection)));
-
-    // What a user who must choose a new password may still use: the session
-    // (the app shell asks for it) and signing out. The password route below.
-    let password_change_allowed = Router::new()
-        .route("/session", get(auth::get_session))
-        .route("/logout", post(auth::logout))
-        .layer(middleware::from_fn(auth_guard_allow_password_change))
-        .layer(middleware::from_fn(csrf_protection));
-
-    // Protected auth routes (auth_guard + CSRF).
-    let protected_auth = Router::new()
-        .route("/sessions", get(sessions::list_sessions))
-        .route("/sessions/sign-out-others", post(sessions::revoke_other_sessions))
-        .route("/sessions/{id}", delete(sessions::revoke_session))
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection));
-
-    // Password change: GovernorLayer (outermost) -> CSRF -> auth_guard -> handler.
-    let password_auth = Router::new()
-        .route("/password", post(auth::change_password))
-        .layer(middleware::from_fn(auth_guard_allow_password_change))
-        .layer(middleware::from_fn(csrf_protection))
-        .layer(GovernorLayer::new(password_governor));
-
-    let auth_router = Router::new()
-        .merge(public_passkey)
-        .merge(public_auth)
-        .merge(browser_routes)
-        .merge(password_change_allowed)
-        .merge(protected_auth)
-        .merge(password_auth);
-
-    // Administration: CSRF -> auth_guard -> RAVE_ADMINS -> recent re-auth.
-    // Re-authentication checks a password over IMAP: limited per IP as login.
-    let reauth_governor = GovernorConfigBuilder::default()
-        .key_extractor(key_extractor.clone())
-        .period(Duration::from_secs(12))
-        .burst_size(5)
-        .finish()
-        .expect("valid governor config");
-    let admin_reauth = Router::new()
-        .route("/reauth", post(admin::reauth))
-        .layer(middleware::from_fn(admin::admin_guard))
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection))
-        .layer(GovernorLayer::new(reauth_governor));
-    let admin_router = Router::new()
-        .route("/users", get(admin::list_users).post(admin::add_user))
-        .route("/users/{login}/reset-password", post(admin::reset_password))
-        .route("/users/{login}/reset-two-step", post(admin::reset_two_step))
-        .route("/users/{login}/disable", post(admin::disable_user))
-        .route("/users/{login}/enable", post(admin::enable_user))
-        .route("/users/{login}/export", post(admin::start_export))
-        .route("/users/{login}/delete", post(admin::delete_user))
-        .route("/users/{login}/restore", post(admin::restore_user))
-        .route("/users/{login}/purge", post(admin::purge_user))
-        // A plain link (the download goes straight to disk), so no CSRF
-        // header: the one-time ticket from `start_export` stands in for it.
-        .route("/exports/{token}", get(admin::download_export))
-        .route("/log", get(admin::admin_log))
-        .layer(middleware::from_fn(admin::require_recent_auth))
-        .layer(middleware::from_fn(admin::require_two_step_session))
-        .layer(middleware::from_fn(admin::admin_guard))
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection))
-        .merge(admin_reauth);
-
-    // Settings → Security. Changing how one signs in (a factor enrolled or
-    // removed, passkey-only) needs a re-authentication within ten minutes
-    // (`POST /api/mfa/reauth`, limited per IP as login: it checks the
-    // password over IMAP). Starting a passkey ceremony is limited per IP too.
-    let mfa_reauth_governor = GovernorConfigBuilder::default()
-        .key_extractor(key_extractor.clone())
-        .period(Duration::from_secs(12))
-        .burst_size(5)
-        .finish()
-        .expect("valid governor config");
-    let ceremony_governor = GovernorConfigBuilder::default()
-        .key_extractor(key_extractor.clone())
-        .period(Duration::from_secs(3))
-        .burst_size(20)
-        .finish()
-        .expect("valid governor config");
-    let mfa_reauth = Router::new()
-        .route("/mfa/reauth", post(mfa::reauth))
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection))
-        .layer(GovernorLayer::new(mfa_reauth_governor));
-    let mfa_changes = Router::new()
-        .route("/mfa/totp/setup", post(mfa::totp_setup))
-        .route("/mfa/totp/confirm", post(mfa::totp_confirm))
-        .route("/mfa/totp", delete(mfa::totp_delete))
-        .route("/mfa/passkey/register/complete", post(mfa::passkey_register_complete))
-        .route("/mfa/passkeys/{id}", delete(mfa::passkey_delete))
-        .route("/mfa/settings/passkey-only", put(mfa::passkey_only_set))
-        .route("/mfa/second-factor/register/complete", post(mfa::second_factor_register_complete))
-        .route("/mfa/second-factor/keys/{id}", delete(mfa::second_factor_delete))
-        .layer(middleware::from_fn(admin::require_recent_auth))
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection));
-    let mfa_ceremonies = Router::new()
-        .merge(
-            Router::new()
-                .route("/mfa/passkey/register/begin", post(mfa::passkey_register_begin))
-                .route("/mfa/second-factor/register/begin", post(mfa::second_factor_register_begin))
-                .layer(middleware::from_fn(admin::require_recent_auth)),
-        )
-        .route("/mfa/second-factor/challenge", post(mfa::second_factor_challenge))
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection))
-        .layer(GovernorLayer::new(ceremony_governor));
-
-    // Protected data routes (auth_guard + CSRF).
-    let protected_data = Router::new()
-        .route(
-            "/folders",
-            get(folders::list_folders).post(folder_mgmt::create_folder),
-        )
-        .route(
-            "/folders/{name}",
-            patch(folder_mgmt::rename_folder).delete(folder_mgmt::delete_folder),
-        )
-        .route(
-            "/folders/{name}/subscribe",
-            patch(folder_mgmt::subscribe_folder),
-        )
-        .route("/folders/{folder}/messages", get(messages::list_messages))
-        .route("/folders/{folder}/years", get(messages::list_folder_years))
-        .route("/folders/{folder}/sources", get(messages::list_folder_sources))
-        .route("/folders/mark-all-read", post(messages::mark_all_folders_read))
-        .route("/folders/oldest-unread", post(messages::oldest_unread))
-        .route("/folders/{folder}/mark-all-read", post(messages::mark_all_read))
-        .route("/folders/{folder}/empty", post(messages::empty_folder))
-        .route("/messages/by-message-id", post(messages::get_message_by_message_id))
-        .route("/messages/{folder}/{uid}/report-spam", post(spam::report_spam_handler))
-        .route("/messages/{folder}/{uid}/report-ham", post(spam::report_ham_handler))
-        .route("/messages/{folder}/{uid}/unsubscribe", post(messages::unsubscribe::unsubscribe))
-        .route("/messages/{folder}/{uid}", get(messages::get_message))
-        .route("/messages/{folder}/{uid}/raw", get(messages::raw::download_raw))
-        .route("/messages/{folder}/{uid}/thread", get(messages::get_thread))
-        .route(
-            "/messages/{folder}/{uid}/invite",
-            get(messages::invite::get_invite).post(messages::invite::reply_invite),
-        )
-        .route(
-            "/messages/{folder}/{uid}/flags",
-            patch(messages::update_flags),
-        )
-        .route(
-            "/messages/{folder}/flags/bulk",
-            patch(messages::bulk_update_flags),
-        )
-        .route(
-            "/messages/{folder}/{uid}/attachments/{attachment_id}",
-            get(messages::download_attachment),
-        )
-        .route(
-            "/messages/{folder}/{uid}/attachments/{attachment_id}/preview.pdf",
-            get(messages::office_preview::preview_pdf),
-        )
-        .route(
-            "/inline/{key}/{part}/{name}",
-            get(messages::inline_image::inline_image),
-        )
-        .route("/messages/move", post(messages::move_message_handler))
-        .route("/messages/move/bulk", post(messages::bulk_move_messages))
-        .route("/snooze", get(snooze::list_snoozes).post(snooze::snooze_messages))
-        .route("/snooze/unsnooze", post(snooze::unsnooze_messages))
-        // A signed or encrypted message carries its attachments in the request.
-        .route(
-            "/messages/send",
-            post(send::send_message_handler).layer(axum::extract::DefaultBodyLimit::max(send::PGP_REQUEST_LIMIT)),
-        )
-        .route("/messages/pgp-body", post(send::pgp_body_handler))
-        .route(
-            "/outbox",
-            get(outbox::list_handler)
-                .post(outbox::enqueue_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(send::PGP_REQUEST_LIMIT)),
-        )
-        .route("/outbox/{id}", delete(outbox::delete_handler))
-        .route("/outbox/{id}/retry", post(outbox::retry_handler))
-        .route("/outbox/{id}/send-now", post(outbox::send_now_handler))
-        .route(
-            "/messages/{folder}/{uid}",
-            delete(messages::delete_message_handler),
-        )
-        .route(
-            "/messages/{folder}/delete/bulk",
-            post(messages::bulk_delete_messages),
-        )
-        .route("/drafts/reply-for", post(drafts::get_reply_draft_handler))
-        .route("/drafts/{uuid}", post(drafts::save_draft_handler))
-        .route("/drafts/{uuid}", delete(drafts::delete_draft_handler))
-        .route(
-            "/drafts/{uuid}/attachments",
-            // axum takes 2 MB by default; one file up to MAX_ATTACHMENT_SIZE a request.
-            post(attachments::upload_attachment)
-                .layer(axum::extract::DefaultBodyLimit::max(attachments::MAX_UPLOAD_BODY))
-                .get(attachments::list_attachments),
-        )
-        .route(
-            "/drafts/{uuid}/attachments/{attachment_id}",
-            delete(attachments::delete_attachment),
-        )
-        .route(
-            "/drafts/{uuid}/attachments/{attachment_id}/content",
-            get(attachments::get_attachment_content),
-        )
-        .route("/search", post(search::search_messages))
-        .route(
-            "/search/recent",
-            get(recent_searches::get_recent).post(recent_searches::add_recent),
-        )
-        .route("/search/recent/remove", post(recent_searches::remove_recent))
-        .route(
-            "/search/saved",
-            get(saved_searches::get_saved).post(saved_searches::create_saved),
-        )
-        .route(
-            "/search/saved/{id}",
-            put(saved_searches::update_saved).delete(saved_searches::delete_saved),
-        )
-        .route("/templates", get(templates::get_templates).post(templates::create_template))
-        .route(
-            "/templates/{id}",
-            put(templates::update_template).delete(templates::delete_template),
-        )
-        .route(
-            "/contact-groups",
-            get(contact_groups::list_groups_handler).post(contact_groups::create_group_handler),
-        )
-        .route(
-            "/contact-groups/{id}",
-            put(contact_groups::update_group_handler).delete(contact_groups::delete_group_handler),
-        )
-        .route(
-            "/contact-groups/{id}/members",
-            get(contact_groups::list_members_handler).post(contact_groups::add_member_handler),
-        )
-        .route(
-            "/contact-groups/{id}/members/{contact_id}",
-            delete(contact_groups::remove_member_handler),
-        )
-        .route(
-            "/tags",
-            get(tags::list_tags_handler).post(tags::create_tag_handler),
-        )
-        .route("/tags/sidebar", put(tag_admin::sidebar_handler))
-        .route(
-            "/tags/{id}",
-            put(tags::update_tag_handler).delete(tags::delete_tag_handler),
-        )
-        .route("/tags/{id}/merge", post(tag_admin::merge_handler))
-        .route("/tags/{id}/restore", post(tag_admin::restore_handler))
-        .route(
-            "/folders/{folder}/archive-as-tags",
-            get(tag_admin::archive_preview_handler).post(tag_admin::archive_start_handler),
-        )
-        .route("/tag-jobs", get(tag_admin::list_jobs_handler))
-        .route("/tag-jobs/{id}", delete(tag_admin::delete_job_handler))
-        .route("/tag-jobs/{id}/cancel", post(tag_admin::cancel_job_handler))
-        .route("/tag-jobs/{id}/resume", post(tag_admin::resume_job_handler))
-        .route(
-            "/tags/{id}/messages",
-            post(tags::tag_message_handler).get(tags::list_tag_messages_handler),
-        )
-        .route(
-            "/tags/{id}/messages/bulk",
-            post(tags::bulk_tag_handler),
-        )
-        .route(
-            "/tags/{id}/messages/{folder}/{uid}",
-            delete(tags::untag_message_handler),
-        )
-        .route(
-            "/messages/{folder}/{uid}/tags",
-            get(tags::get_message_tags_handler),
-        )
-        .route(
-            "/contacts",
-            get(contacts::list_contacts_handler).post(contacts::create_contact_handler),
-        )
-        .route("/contacts/export", get(contacts::export_contacts_handler))
-        .route("/contacts/books", get(contacts::books_handler))
-        .route("/contacts/google/{account}", put(contacts::set_google_handler))
-        .route("/contacts/google/{account}/summary", delete(contacts::dismiss_google_summary_handler))
-        .route("/contacts/photos", get(contacts::photos_handler))
-        .route("/contacts/{id}/photo", get(contacts::photo_handler))
-        .route("/contacts/import", post(contacts::import_contacts_handler))
-        .route(
-            "/contacts/autocomplete/all",
-            get(contacts::autocomplete_all_handler),
-        )
-        .route(
-            "/contacts/autocomplete",
-            get(contacts::autocomplete_handler),
-        )
-        .route(
-            "/contacts/{id}",
-            get(contacts::get_contact_handler).delete(contacts::delete_contact_handler),
-        )
-        .route(
-            "/contacts/{id}/export",
-            get(contacts::export_single_contact_handler),
-        )
-        .route(
-            "/identities",
-            get(identities::list_identities_handler).post(identities::create_identity_handler),
-        )
-        .route(
-            "/identities/smtp/test",
-            post(identity_smtp::test),
-        )
-        .route("/identities/{id}/smtp", put(identity_smtp::save))
-        .route(
-            "/identities/{id}",
-            get(identities::get_identity_handler)
-                .put(identities::update_identity_handler)
-                .delete(identities::delete_identity_handler),
-        )
-        .route("/avatars", get(avatars::lookup))
-        .route("/avatars/img/{key}", get(avatars::image))
-        .route("/relay-senders", get(relay_senders::list))
-        .route(
-            "/settings/display",
-            get(display_preferences::get_display_preferences)
-                .put(display_preferences::update_display_preferences),
-        )
-        .route(
-            "/settings/remote-images",
-            get(remote_images::get_settings).put(remote_images::update_settings),
-        )
-        .route("/settings/remote-images/senders", post(remote_images::add_sender))
-        .route(
-            "/settings/notifications",
-            get(notification_preferences::get_notification_preferences)
-                .put(notification_preferences::update_notification_preferences),
-        )
-        .route(
-            "/calendar/events",
-            get(calendar::list_events).post(calendar::create_event),
-        )
-        .route(
-            "/calendar/events/import-ics",
-            post(calendar::import_ics),
-        )
-        .route(
-            "/calendar/events/{id}",
-            get(calendar::get_event)
-                .put(calendar::update_event)
-                .delete(calendar::delete_event),
-        )
-        .route("/calendar/events/{id}/details", get(calendar::event_details))
-        .route("/calendar/events/{id}/respond", post(calendar::respond))
-        .route("/calendar/google", get(google_calendar::list))
-        .route("/calendar/google/connect", get(google_calendar::connect))
-        .route("/calendar/google/calendars", put(google_calendar::select))
-        .route("/calendar/google/sync", post(google_calendar::sync_now))
-        .route("/calendar/google/accounts/{id}", delete(google_calendar::disconnect))
-        .route(
-            "/calendar/subscriptions",
-            get(calendar_subscriptions::list).post(calendar_subscriptions::create),
-        )
-        .route(
-            "/calendar/subscriptions/{id}",
-            put(calendar_subscriptions::update).delete(calendar_subscriptions::remove),
-        )
-        .route("/calendar/subscriptions/{id}/refresh", post(calendar_subscriptions::refresh))
-        .route("/calendar/caldav", get(calendar_caldav::list).post(calendar_caldav::create))
-        .route("/calendar/caldav/probe", post(calendar_caldav::probe))
-        .route("/calendar/caldav/{id}", put(calendar_caldav::update).delete(calendar_caldav::remove))
-        .route("/calendar/caldav/{id}/refresh", post(calendar_caldav::refresh))
-        .route("/calendar/caldav/{id}/contacts", put(calendar_caldav::set_contacts))
-        .route("/calendar/caldav/{id}/books/{book}", put(calendar_caldav::set_book))
-        .route("/calendar/caldav/{id}/calendars", put(calendar_caldav::set_calendars))
-        .route("/calendar/caldav/{id}/tasks", put(calendar_caldav::set_tasks))
-        .route("/calendar/caldav/{id}/task-lists/{list}", put(calendar_caldav::set_task_list))
-        .route("/tasks", get(tasks::list_tasks).post(tasks::create_task))
-        .route("/tasks/lists", get(tasks::lists).post(tasks::create_list))
-        .route("/tasks/lists/{id}", put(tasks::update_list).delete(tasks::delete_list))
-        .route("/tasks/google/{account}", put(tasks::set_google))
-        .route("/tasks/google/{account}/lists/{list}", put(tasks::set_google_list))
-        .route("/tasks/{id}", patch(tasks::update_task).delete(tasks::delete_task))
-        .route("/tasks/{id}/mail", get(tasks::task_mail))
-        .route("/calendar/caldav/{id}/calendars/{cal}", put(calendar_caldav::update_calendar))
-        .route("/calendar/microsoft", get(calendar_graph::list))
-        .route("/calendar/microsoft/{id}", delete(calendar_graph::remove))
-        .route("/calendar/microsoft/{id}/refresh", post(calendar_graph::refresh))
-        .route("/calendar/microsoft/{id}/calendars/{cal}", put(calendar_graph::update_calendar))
-        .route(
-            "/calendar/settings",
-            get(calendar::get_calendar_settings)
-                .put(calendar::update_calendar_settings),
-        )
-        .route(
-            "/calendar/meeting-templates",
-            get(calendar::list_meeting_templates)
-                .post(calendar::create_meeting_template),
-        )
-        .route(
-            "/calendar/meeting-templates/{id}",
-            delete(calendar::delete_meeting_template),
-        )
-        .route("/filters", get(filters::list_filters_handler).post(filters::create_filter_handler))
-        .route("/filters/reorder", put(filters::reorder_filters_handler))
-        .route("/filters/apply", post(filters::apply_filters_handler))
-        .route("/filters/junk-sender", post(filters::junk_sender_handler))
-        .route("/push/key", get(push::key_handler))
-        .route("/push/subscribe", post(push::subscribe_handler))
-        .route("/push/unsubscribe", post(push::unsubscribe_handler))
-        .route("/push/test", post(push::test_handler))
-        .route("/push/devices", get(sessions::list_push_devices))
-        .route("/push/devices/{id}", delete(sessions::remove_push_device))
-        .route("/push/native", post(push::native_register_handler))
-        .route("/push/native/{device_id}", delete(push::native_remove_handler))
-        .route("/status", get(status::get_status))
-        .route("/search/rebuild", post(status::rebuild_search_index))
-        .route("/status/reclaim", post(status::reclaim_space))
-        .route("/filters/{id}", put(filters::update_filter_handler).delete(filters::delete_filter_handler))
-        .route("/settings/vacation", get(vacation::get_vacation_handler).put(vacation::update_vacation_handler))
-        .route("/fetch-accounts", get(fetch_accounts::list).post(fetch_accounts::create))
-        .route("/fetch-accounts/test", post(fetch_accounts::test_connection))
-        .route("/fetch-accounts/autoconfig", get(fetch_accounts::autoconfig))
-        .route("/fetch-accounts/oauth/{provider}/start", post(fetch_accounts::oauth_start))
-        .route("/fetch-accounts/{id}", put(fetch_accounts::update).delete(fetch_accounts::remove))
-        .route("/fetch-accounts/{id}/send", put(fetch_accounts::send))
-        .route("/fetch-accounts/{id}/fetch", post(fetch_accounts::fetch_now))
-        .route("/fetch-accounts/{id}/cleanup", post(fetch_accounts::cleanup))
-        .route("/fetch-accounts/{id}/import", get(fetch_accounts::import_status))
-        .route("/fetch-accounts/{id}/import/estimate", post(fetch_accounts::import_estimate))
-        .route("/fetch-accounts/{id}/import/start", post(fetch_accounts::import_start))
-        .route("/fetch-accounts/{id}/import/stop", post(fetch_accounts::import_stop))
-        .route("/quota", get(quota::get_quota))
-        .route("/account/export-notice", get(export_notice::get_notice))
-        .route("/account/export-notice/dismiss", post(export_notice::dismiss_notice))
-        .route("/pgp/keys", get(pgp::list_keys).post(pgp::store_key))
-        .route("/pgp/keys/{id}", get(pgp::get_key).delete(pgp::delete_key))
-        .route("/pgp/keys/{id}/identity", put(pgp::assign_identity))
-        .route("/pgp/wkd", get(pgp::wkd_lookup))
-        .route("/mfa/status", get(mfa::status))
-        .route("/mfa/passkeys", get(mfa::passkey_list))
-        .route("/mfa/second-factor/keys", get(mfa::second_factor_list))
-        .route("/tokens", get(app_tokens::list_tokens).post(app_tokens::create_token))
-        .route("/tokens/{id}", patch(app_tokens::update_token).delete(app_tokens::revoke_token))
-        .route("/mcp/audit", get(crate::mcp::audit_log))
-        .route("/webhooks", get(webhooks::list).post(webhooks::create))
-        .route("/webhooks/{id}", patch(webhooks::update).delete(webhooks::remove))
-        .route("/webhooks/{id}/secret", post(webhooks::rotate_secret))
-        .route("/webhooks/{id}/test", post(webhooks::test))
-        .route("/webhooks/{id}/deliveries", get(webhooks::deliveries))
-        .route("/webhooks/{id}/deliveries/{event_id}/redeliver", post(webhooks::redeliver))
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection));
-
-    // WebSocket route — auth is handled inside the handler via cookie,
-    // so it bypasses CSRF and auth_guard middleware.
-    let ws_route = Router::new()
-        .route("/ws", get(crate::realtime::ws::ws_handler));
-
-    #[cfg(feature = "stickers")]
-    let sticker_routes = Router::new()
-        .route("/calendar/stickers", get(stickers::list_stickers))
-        .route(
-            "/calendar/stickers/{date}",
-            put(stickers::put_sticker).delete(stickers::delete_sticker),
-        )
-        .layer(middleware::from_fn(auth_guard))
-        .layer(middleware::from_fn(csrf_protection));
-
-    let api_router = Router::new()
-        .route("/health", get(health::health_check))
-        .merge(setup_routes)
-        // Signed, cookie-less (see routes/image_proxy.rs); 404 unless IMAGE_PROXY_ENABLED.
-        .route("/img/{user}/{exp}/{sig}/{u}", get(image_proxy::serve))
-        // Signed the same way; 404 unless LINK_PROXY_ENABLED.
-        .route("/link/{user}", get(link_proxy::redirect))
-        // Google returns the browser here after login; the user comes from the signed state.
-        .route("/calendar/google/callback", get(google_calendar::callback))
-        // Microsoft returns the browser here after "Sign in with Microsoft" (Other accounts).
-        .route("/fetch-accounts/oauth/microsoft/callback", get(fetch_accounts::oauth_callback))
-        // App token (Bearer) instead of a session: no cookies, so no CSRF.
-        .route("/badge", get(badge::get_badge))
-        .route("/badge/stream", get(badge::badge_stream))
-        // AI agents (MCP, Streamable HTTP): an app token with MCP scopes; no
-        // cookies, so no CSRF. See crate::mcp.
-        .route("/mcp", post(crate::mcp::post).get(crate::mcp::other_method).delete(crate::mcp::other_method))
-        .nest("/auth", auth_router)
-        .nest("/admin", admin_router)
-        .merge(ws_route)
-        .merge(protected_data)
-        .merge(mfa_reauth)
-        .merge(mfa_changes)
-        .merge(mfa_ceremonies);
-
-    #[cfg(feature = "stickers")]
-    let api_router = api_router.merge(sticker_routes);
-
-    // Matrix chat (spike): session and CSRF as the other data routes.
-    #[cfg(feature = "matrix")]
-    let api_router = api_router.merge(
-        Router::new()
-            .route("/chat/connect/password", post(chat::connect_password))
-            .route("/chat/connect/internal", post(chat::connect_internal))
-            .route("/chat/state", get(chat::state))
-            .route("/chat/bridges", get(chat::bridges))
-            .route("/chat/bridges/{id}/login", post(chat::bridge_login_start).get(chat::bridge_login_current))
-            .route("/chat/bridges/{id}/login/{login_id}", delete(chat::bridge_login_cancel))
-            .route("/chat/bridges/{id}/login/{login_id}/input", post(chat::bridge_login_input))
-            .route("/chat/bridges/{id}/logins/{user_login_id}", delete(chat::bridge_logout))
-            .route("/chat/connect", delete(chat::disconnect))
-            .route("/chat/crypto/recover", post(chat::recover))
-            .route("/chat/crypto/state", get(chat::crypto_state))
-            .route("/chat/rooms", get(chat::rooms))
-            .route("/chat/rooms/{id}/timeline", get(chat::timeline))
-            .route("/chat/rooms/{id}/messages", post(chat::send))
-            .route("/chat/rooms/{id}/read", post(chat::read))
-            .route("/chat/rooms/{id}/typing", put(chat_typing::typing))
-            .route("/chat/rooms/{id}/members", get(chat_compose::members))
-            .route("/chat/rooms/{id}/media/{event_id}", get(chat_media::media))
-            .route("/chat/avatar", get(chat_media::avatar))
-            .route(
-                "/chat/rooms/{id}/attachments",
-                post(chat_media::send_attachment)
-                    .layer(axum::extract::DefaultBodyLimit::max(crate::matrix::media::MAX_UPLOAD + crate::matrix::media::MAX_THUMBNAIL + 256 * 1024)),
-            )
-            .route("/chat/viewing", post(chat::viewing))
-            .route("/chat/read-all", post(chat::read_all))
-            .route("/chat/connect/discover", post(chat::connect_discover))
-            .route("/chat/connect/oauth/start", post(chat::connect_oauth_start))
-            .route(
-                "/chat/connect/device-code",
-                post(chat::connect_device_code_start).get(chat::connect_device_code_status).delete(chat::connect_device_code_cancel),
-            )
-            .route("/chat/connect/external", delete(chat::disconnect_external))
-            .route("/chat/crypto/verify", get(chat::verify_state).post(chat::verify_action))
-            .route("/chat/rooms/{id}/events/{event_id}", put(chat_actions::edit).delete(chat_actions::redact))
-            .route("/chat/rooms/{id}/events/{event_id}/reactions", post(chat_actions::react).delete(chat_actions::unreact))
-            .route("/chat/rooms/{id}/events/{event_id}/forward", post(chat_actions::forward))
-            .route("/chat/rooms/{id}/events/{event_id}/follow", post(chat_actions::follow))
-            .route("/chat/rooms/{id}/events/{event_id}/source", get(chat_source::source))
-            .route("/chat/rooms/{id}/unread", post(chat_actions::unread))
-            .route("/chat/saved", get(chat_actions::saved).put(chat_actions::save).delete(chat_actions::unsave))
-            .route("/chat/rooms/{id}/join", post(chat::join))
-            .route("/chat/rooms/{id}/leave", post(chat::leave))
-            .route("/chat/search", get(chat_search::search))
-            .route("/chat/search/status", get(chat_search::status))
-            .route("/chat/keep-deleted", get(chat_kept::get).put(chat_kept::set))
-            .route("/chat/kept", delete(chat_kept::purge))
-            .route("/chat/rooms/{id}/notify", put(chat_notify::set))
-            .route("/chat/direct", post(chat_direct::direct))
-            .route("/chat/links", get(chat_links::list).put(chat_links::set))
-            .route("/chat/address", post(chat_new::address_preview))
-            .route("/chat/address/join", post(chat_new::address_join))
-            .route("/chat/people", post(chat_new::people))
-            .route("/chat/new", post(chat_new::new_chat))
-            .route("/chat/bridges/{id}/capabilities", get(chat_new::bridge_capabilities))
-            .route("/chat/bridges/{id}/people", post(chat_new::bridge_people))
-            .route("/chat/bridges/{id}/chats", post(chat_new::bridge_chat))
-            .layer(middleware::from_fn(auth_guard))
-            .layer(middleware::from_fn(csrf_protection)),
-    );
-    // The homeserver's redirect back from an external account's sign-in: no
-    // session (SameSite=Strict) and no CSRF header; the state and the nonce
-    // cookie find and check the sign-in.
-    #[cfg(feature = "matrix")]
-    let api_router = api_router.route("/chat/connect/oauth/callback", get(chat::connect_oauth_callback));
-
-    // Outermost, after every merge (stickers and chat too): bring back
-    // persisted sessions before any route looks them up. Merged after this
-    // layer, the chat routes answered "session expired" to the first request
-    // after a restart, and the web app then signed the account out.
-    let api_router = api_router.layer(middleware::from_fn(crate::auth::middleware::restore_sessions));
+    let (app, rules) = app_routes(&config).into_parts();
 
     let index_path = Path::new(&config.static_dir).join("index.html");
-    let static_service = ServeDir::new(&config.static_dir).fallback(ServeFile::new(index_path));
+    // The start page for a path that is no file of the web app (a page route
+    // the app handles itself), but a plain 404 for build files and other
+    // assets. A tab still running the previous build asks for chunks this
+    // build no longer has: answered with the HTML page (200), the browser got
+    // a script that does not parse (or a worker's importScripts failed)
+    // instead of a load error the app can see, and the answer was even kept as
+    // an immutable build file.
+    let index_page = ServeFile::new(index_path);
+    let app_page_fallback = tower::service_fn(move |req: axum::extract::Request| {
+        use axum::response::IntoResponse;
+        use tower::ServiceExt;
+        let index_page = index_page.clone();
+        async move {
+            if is_asset_path(req.uri().path()) {
+                return Ok::<_, std::convert::Infallible>(axum::http::StatusCode::NOT_FOUND.into_response());
+            }
+            Ok(index_page.oneshot(req).await?.into_response())
+        }
+    });
+    let static_service = ServeDir::new(&config.static_dir).fallback(app_page_fallback);
 
-    // The mail app is exported as mail.html next to a mail/ directory, so ServeDir would
-    // redirect /mail to /mail/ and then fall back to the start page, which redirects to
-    // /mail again on the client; serve the page itself so a reload keeps the URL (and the
-    // view in its hash) as it is.
-    let mail_page = Path::new(&config.static_dir).join("mail.html");
-    let demo_state = crate::demo::DemoState::new(&config);
-    let mut inner = Router::new()
-        .nest("/api", api_router)
+    let demo_state = crate::demo::DemoState::new(&config, crate::demo::Policy::new(rules));
+    let mut inner = app
         // Machine-to-machine surface for Iris (service token + workspace login).
         .nest("/internal", internal::router())
         // One-click sign-in from b4b (single-use Iris ticket).
         .merge(sso::router())
-        .route_service("/mail", ServeFile::new(&mail_page))
-        .route_service("/mail/", ServeFile::new(&mail_page))
-        // Android share sheet; normally answered by the service worker (sw.js).
-        .route("/share-target", get(share_target::share_get).post(share_target::share_post))
         .fallback_service(static_service)
         .layer(middleware::from_fn(static_cache_headers))
         .layer(middleware::from_fn({
+            // Only the demo may be framed: its CSP says by whom (itself, and
+            // the sites DEMO_FRAME_ANCESTORS names).
+            let framing_allowed = demo_state.is_some();
+            let csp_enabled = config.csp_enabled;
+            move |req, next| deny_framing(framing_allowed, csp_enabled, req, next)
+        }))
+        .layer(middleware::from_fn({
             let csp = crate::csp::AppCsp::load(&config)
-                .map(|c| Arc::new(c.with_frame_ancestors(demo_state.as_ref().and_then(|d| d.frame_ancestors_directive()))));
+                .map(|c| {
+                    let editor = config.office_editor();
+                    Arc::new(
+                        c.with_frame_ancestors(demo_state.as_ref().and_then(|d| d.frame_ancestors_directive()))
+                            .with_frame_src(editor.as_ref().map(|e| e.origin.as_str())),
+                    )
+                });
             move |req, next| crate::csp::apply(csp.clone(), req, next)
         }));
     // DEMO_MODE: /demo opens the app (the start page signs in by itself), and
@@ -1240,8 +816,20 @@ pub fn create_router(svc: AppServices) -> Router {
     }
 
     // If BASE_PATH is set (e.g. "/rav"), nest the entire app under that prefix.
-    let router = match config.base_path.as_deref() {
-        Some(bp) if !bp.is_empty() => Router::new().nest(bp, inner),
+    // OAuth discovery by path insertion (RFC 8414 §3.1, RFC 9728 §3.1) is
+    // at the host's root, `/.well-known/<kind>/<base>`: routed here too, for
+    // a proxy that sends those paths to Rave. So is assetlinks.json, which
+    // Android looks for only at the root of the passkeys' domain, and
+    // /.well-known/caldav, which calendar apps look for there.
+    let router = match config.base_path.as_deref().map(|bp| bp.trim_end_matches('/')) {
+        Some(bp) if !bp.is_empty() => Router::new()
+            .route("/.well-known/assetlinks.json", get(asset_links::asset_links))
+            // Calendar apps look at the host's root (RFC 6764), not below BASE_PATH.
+            .route("/.well-known/caldav", axum::routing::any(crate::caldav_server::well_known))
+            .route(&format!("/.well-known/oauth-authorization-server{bp}"), get(crate::mcp::oauth::authorization_server))
+            .route(&format!("/.well-known/openid-configuration{bp}"), get(crate::mcp::oauth::authorization_server))
+            .route(&format!("/.well-known/oauth-protected-resource{bp}/api/mcp"), get(crate::mcp::oauth::protected_resource))
+            .nest(bp, inner),
         _ => inner,
     };
 
@@ -1308,6 +896,52 @@ fn compression_layer() -> CompressionLayer<impl Predicate> {
         .compress_when(predicate)
 }
 
+/// No page of the web app may be framed by another site: `X-Frame-Options:
+/// DENY` on every answer outside the API, on top of the CSP's
+/// `frame-ancestors`. With `CSP_ENABLED=false` (which operators use to show
+/// Rave in a frame of their own, e.g. a Home Assistant panel) only a page
+/// opened with an app's OAuth request (`authorize` in the query, any path
+/// or spelling, see `crate::mcp::oauth`) gets it: a site could otherwise lay
+/// the consent dialog under its own page and get the user to click Allow.
+/// The demo (DEMO_MODE, framed where its CSP says) goes without. A page
+/// opened with an authorization request never sends it on as a Referer.
+async fn deny_framing(framing_allowed: bool, csp_enabled: bool, req: axum::extract::Request, next: middleware::Next) -> axum::response::Response {
+    let consent = req
+        .uri()
+        .query()
+        .is_some_and(|q| url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "authorize"));
+    // Everything but the API, as the CSP (crate::csp::apply): the pages,
+    // whatever their content type is said to be.
+    let page = !req.uri().path().contains("/api/");
+    let mut resp = next.run(req).await;
+    // With CSP_ENABLED=false the operator may frame Rave on purpose (a Home
+    // Assistant iframe panel): then only the consent page is refused.
+    if page && !framing_allowed && (csp_enabled || consent) {
+        resp.headers_mut().insert(header::X_FRAME_OPTIONS, axum::http::HeaderValue::from_static("DENY"));
+    }
+    if consent {
+        resp.headers_mut().insert(header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
+    }
+    resp
+}
+
+/// Whether a path (below BASE_PATH) names a build file or another asset rather
+/// than a page: anything under `/_next/`, and files with an asset extension.
+fn is_asset_path(path: &str) -> bool {
+    if path.starts_with("/_next/") || path.contains("/_next/static/") {
+        return true;
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    let Some((_, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs" | "css" | "map" | "json" | "txt" | "wasm" | "woff" | "woff2" | "ttf" | "otf" | "png" | "jpg" | "jpeg"
+            | "gif" | "webp" | "avif" | "svg" | "ico" | "webmanifest"
+    )
+}
+
 /// Cache rules for the web app's files. Hashed build output under `/_next/static/`
 /// never changes, so browsers may keep it for good; everything else (the pages,
 /// sw.js, the manifest, icons) must be revalidated, or a browser guesses a cache
@@ -1318,7 +952,10 @@ async fn static_cache_headers(req: axum::extract::Request, next: middleware::Nex
     if path.contains("/api/") || resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
         return resp;
     }
-    let value = if path.contains("/_next/static/") {
+    // Only a build file that was found may be kept for good: a 404 for one an
+    // older build asked for must not stick.
+    let found = resp.status().is_success() || resp.status() == axum::http::StatusCode::NOT_MODIFIED;
+    let value = if path.contains("/_next/static/") && found {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"

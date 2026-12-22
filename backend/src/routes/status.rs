@@ -1,5 +1,7 @@
 //! Settings → Account → Status: read-only state of the user's sync, push and
-//! storage on the server, and the Rave version.
+//! storage on the server, and the Rave version. Administrators also see
+//! which *Sign in with Google / Microsoft* the server offers, and why not
+//! (names of missing variables, never their values).
 //!
 //! - `GET /api/status`
 //! - `POST /api/search/rebuild`: rebuild the search index (from the cache,
@@ -19,7 +21,6 @@ use crate::config::AppConfig;
 use crate::db;
 use crate::error::AppError;
 use crate::realtime::idle::IdleState;
-use crate::realtime::worker::SyncWorkerManager;
 use crate::search::engine::SearchEngine;
 
 #[derive(Debug, Serialize)]
@@ -35,6 +36,12 @@ pub struct StatusResponse {
     /// The server's copy of this login's mailbox from the server it is handed
     /// on to (`rave-admin mail-backup`); `None` when there is none for it.
     pub mail_backup: Option<MailBackupStatus>,
+    /// Sign in with Google / Microsoft as set up on the server; only for
+    /// administrators (`None` for everyone else).
+    pub sign_in: Option<Vec<crate::fetch::oauth::SignInSetup>>,
+    /// Files (`FILES_ENABLED`): what the user's files take and their quota;
+    /// `None` when Files are off.
+    pub files: Option<crate::routes::files::FilesUsage>,
 }
 
 /// `DATA_DIR/mail-backup.json`, written by `rave-admin mail-backup` (as root)
@@ -76,14 +83,22 @@ pub fn read_mail_backup(data_dir: &Path, login: &str) -> Option<MailBackupStatus
 
 #[derive(Debug, Serialize)]
 pub struct SearchStatus {
-    /// The Tika server for attachment text: "off" (no TIKA_URL),
-    /// "connected" or "unreachable".
-    pub tika: &'static str,
-    /// How far attachment indexing has come; `None` when Tika is off.
+    /// Rave reads documents (PDF, Office, OpenDocument, RTF, text) itself.
+    pub builtin_text: bool,
+    /// How far attachment indexing has come; `None` when nothing reads
+    /// attachments.
     pub attachments: Option<db::attachment_index::Progress>,
-    /// Tika reads scanned pages and images (TIKA_OCR).
+    /// Files (`FILES_ENABLED`): the user's files and those whose text is
+    /// still to be read for the Files search; `None` without Files, without
+    /// readers or before the first file.
+    pub files_text: Option<crate::search::files::Progress>,
+    /// Scanned pages and images are read (the built-in OCR).
     pub ocr: bool,
-    /// After the Tika setup changed: messages checked for attachments to
+    /// The same as `ocr` (kept for clients from when Tika could do the OCR).
+    pub builtin_ocr: bool,
+    /// The built-in OCR's languages (Tesseract codes, `eng+swe`).
+    pub ocr_langs: Option<String>,
+    /// After the readers changed: messages checked for attachments to
     /// read again, while that runs.
     pub recheck: Option<db::attachment_index::RecheckProgress>,
     /// SERVER_SEARCH: "auto", "always" or "off".
@@ -116,6 +131,8 @@ pub struct SyncStatus {
     /// Connected since / failed at (Unix seconds).
     pub idle_since: Option<i64>,
     pub idle_error: Option<String>,
+    /// Failing since (Unix seconds): the first failure after the last connection.
+    pub idle_failing_since: Option<i64>,
     /// Whether the sync worker is running.
     pub worker_running: bool,
     /// Last sync that finished without error, since the server started.
@@ -187,19 +204,59 @@ fn dir_size(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// `GET /api/status`
+/// The live IMAP connection (IDLE on INBOX) of a user: what
+/// `GET /api/status/connection` answers, and part of `GET /api/status`.
+#[derive(Debug, Serialize)]
+pub struct ConnectionStatus {
+    /// "connected", "connecting", "error" or "off".
+    pub idle: &'static str,
+    /// Connected since / failed at (Unix seconds).
+    pub since: Option<i64>,
+    pub error: Option<String>,
+    /// Failing since (Unix seconds): the first failure after the last connection.
+    pub failing_since: Option<i64>,
+}
+
+fn connection_of(user: &str) -> ConnectionStatus {
+    let (idle, since, error, failing_since) = match crate::realtime::idle::idle_state(user) {
+        Some(IdleState::Connected { since }) => ("connected", Some(since), None, None),
+        Some(IdleState::Connecting) => ("connecting", None, None, None),
+        Some(IdleState::Failed { at, since, error }) => ("error", Some(at), Some(error), Some(since)),
+        None => ("off", None, None, None),
+    };
+    ConnectionStatus { idle, since, error, failing_since }
+}
+
+/// `GET /api/status/connection`: only the mail connection's state, cheap
+/// enough for the mail view to ask now and then (the full status counts
+/// storage on disk).
+pub async fn get_connection(Extension(session): Extension<SessionState>) -> Response {
+    Json(connection_of(&session.user_hash)).into_response()
+}
+
+/// `GET /api/status/sync-problems`: calendar, contacts and tasks syncs that
+/// keep failing or need a new sign-in, for the warnings in their views.
+pub async fn get_sync_problems(Extension(session): Extension<SessionState>, services: crate::routes::AppServices) -> Result<Response, AppError> {
+    let now = chrono::Utc::now().timestamp();
+    let problems = crate::db::pool::with_user_db(&services.db_pool_manager, &session.user_hash, move |c| crate::db::sync_problems::problems(c, now))
+        .await
+        .map_err(AppError::InternalError)?;
+    Ok(Json(serde_json::json!({ "problems": problems })).into_response())
+}
+
+/// `GET /api/status`; `?time_zone=` (the browser's IANA zone) sets the day
+/// the connected accounts' "fetched today" counts.
 pub async fn get_status(
     Extension(session): Extension<SessionState>,
-    Extension(config): Extension<Arc<AppConfig>>,
-    Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
-    Extension(sync_worker_manager): Extension<Arc<SyncWorkerManager>>,
-    Extension(search_engine): Extension<Arc<SearchEngine>>,
-    Extension(fetch): Extension<Option<Arc<crate::fetch::FetchService>>>,
+    services: crate::routes::AppServices,
+    axum::extract::Query(zone): axum::extract::Query<crate::routes::fetch_accounts::ZoneQuery>,
 ) -> Result<Response, AppError> {
+    let crate::routes::AppServices { config, db_pool_manager, sync_worker_manager, search_engine, fetch, server_db, .. } = services;
     let user = session.user_hash.clone();
+    let files = crate::routes::files::status_usage(&config, &server_db, &db_pool_manager, &user).await;
     let other_accounts = match fetch {
         Some(_) => Some(
-            crate::routes::fetch_accounts::list_views(&db_pool_manager, &user)
+            crate::routes::fetch_accounts::list_views(&db_pool_manager, &user, zone.time_zone)
                 .await
                 .map_err(AppError::InternalError)?
                 .into_iter()
@@ -220,12 +277,8 @@ pub async fn get_status(
         None => None,
     };
 
-    let (idle, idle_since, idle_error) = match crate::realtime::idle::idle_state(&user) {
-        Some(IdleState::Connected { since }) => ("connected", Some(since), None),
-        Some(IdleState::Connecting) => ("connecting", None, None),
-        Some(IdleState::Failed { at, error }) => ("error", Some(at), Some(error)),
-        None => ("off", None, None),
-    };
+    let connection = connection_of(&user);
+    let (idle, idle_since, idle_error, idle_failing_since) = (connection.idle, connection.since, connection.error, connection.failing_since);
     let sync = crate::realtime::worker::sync_state(&user);
     let watch = crate::realtime::background::global().and_then(|w| w.status(&user));
     let push = crate::web_push::global();
@@ -259,13 +312,8 @@ pub async fn get_status(
     };
     let indexed = search_engine.open_user_index(&user).map(|ix| ix.num_docs()).unwrap_or(0);
 
-    let tika = crate::search::tika::global();
-    let tika_state = match tika {
-        None => "off",
-        Some(t) if t.reachable().await => "connected",
-        Some(_) => "unreachable",
-    };
-    let (attachments, recheck) = match tika {
+    let extractor = crate::search::extract::global();
+    let (attachments, recheck) = match extractor {
         Some(_) => {
             let uh = user.clone();
             let (progress, recheck) = db::pool::with_user_db(&db_pool_manager, &user, move |c| {
@@ -278,10 +326,17 @@ pub async fn get_status(
         }
         None => (None, None),
     };
+    let files_text = match extractor {
+        Some(_) if config.files_enabled => crate::files::text::progress(&search_engine, &user).await,
+        _ => None,
+    };
     let search = SearchStatus {
-        tika: tika_state,
+        builtin_text: extractor.is_some_and(|x| x.builtin.is_some()),
         attachments,
-        ocr: tika.is_some_and(|t| t.ocr),
+        files_text,
+        ocr: extractor.is_some_and(|x| x.ocr_on()),
+        builtin_ocr: extractor.is_some_and(|x| x.ocr.is_some()),
+        ocr_langs: extractor.and_then(|x| x.ocr.as_ref()).map(|o| o.langs()),
         recheck,
         server_search: match config.server_search_mode() {
             crate::config::ServerSearchMode::Auto => "auto",
@@ -296,12 +351,19 @@ pub async fn get_status(
         tokio::task::spawn_blocking(move || read_mail_backup(&dir, &login)).await.unwrap_or(None)
     };
 
+    // Administrators: named in RAVE_ADMINS (or the first-run administrator)
+    // and signed in to the configured mail server.
+    let admin = config.is_admin(&session.email) && config.is_configured_server(&session.imap_host, session.imap_port, session.imap_tls);
+    let sign_in = admin.then(|| crate::fetch::oauth::sign_in_setup(&config));
+
     let status = StatusResponse {
+        files,
         version: env!("CARGO_PKG_VERSION"),
         sync: SyncStatus {
             idle,
             idle_since,
             idle_error,
+            idle_failing_since,
             worker_running: sync_worker_manager.is_running(&user),
             last_sync: sync.last_ok,
             last_error_at: sync.last_error.as_ref().map(|(at, _)| *at),
@@ -336,6 +398,7 @@ pub async fn get_status(
         other_accounts,
         search,
         mail_backup,
+        sign_in,
     };
     Ok(Json(status).into_response())
 }
@@ -372,6 +435,21 @@ pub async fn reclaim_space(
         Err(ReclaimRefused::Running) => Ok((axum::http::StatusCode::CONFLICT, Json(serde_json::json!({ "status": "running" }))).into_response()),
         Err(ReclaimRefused::NoRoom(e)) => Err(AppError::ServiceUnavailable(e)),
     }
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, post};
+
+    Routes::new()
+        .route("/status", get(get_status))
+        .route("/status/connection", get(get_connection))
+        .route("/status/sync-problems", get(get_sync_problems))
+        .route("/search/rebuild", post(rebuild_search_index))
+        .route("/status/reclaim", post(reclaim_space))
+        .authed()
 }
 
 #[cfg(test)]

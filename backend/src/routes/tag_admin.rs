@@ -162,11 +162,11 @@ async fn open_script(config: &AppConfig, session: &SessionState) -> Result<crate
     })
 }
 
-fn db_err(e: String) -> AppError {
+pub(crate) fn db_err(e: String) -> AppError {
     AppError::InternalError(format!("Database error: {e}"))
 }
 
-fn busy() -> AppError {
+pub(crate) fn busy() -> AppError {
     AppError::Status { status: StatusCode::CONFLICT, code: codes::TAG_JOB_BUSY, message: "A tag job is running already".into() }
 }
 
@@ -177,7 +177,7 @@ fn not_archivable(folder: &str) -> AppError {
 }
 
 /// What a job started from this session needs.
-fn job_ctx(services: &AppServices, session: &SessionState) -> Result<JobCtx, AppError> {
+pub(crate) fn job_ctx(services: &AppServices, session: &SessionState) -> Result<JobCtx, AppError> {
     Ok(JobCtx {
         imap: services.imap_client.clone(),
         creds: crate::routes::messages::build_creds(session),
@@ -189,7 +189,7 @@ fn job_ctx(services: &AppServices, session: &SessionState) -> Result<JobCtx, App
 }
 
 /// Record a job and start it; 409 when one runs already.
-async fn start_job(ctx: JobCtx, kind: &str, title: &str, plan: &JobPlan, total: u32) -> Result<String, AppError> {
+pub(crate) async fn start_job(ctx: JobCtx, kind: &str, title: &str, plan: &JobPlan, total: u32) -> Result<String, AppError> {
     if tag_jobs::running(&ctx.user_hash).is_some() {
         return Err(busy());
     }
@@ -381,6 +381,8 @@ pub async fn archive_preview_handler(
     let (config, db_pool_manager) = (&services.config, &services.db_pool_manager);
     let cipher = FolderCipher::new(&session.folder_key);
     let root = cipher.decrypt(&folder_id)?;
+    // Turning folders into the user's own tags: never a shared mailbox's.
+    crate::shared_mailbox::personal_only(&root)?;
     let tree = Subtree::load(db_pool_manager, &session.user_hash, root).await?;
     let (members, skipped) = tree.members();
     let names: HashSet<String> = members.iter().map(|f| f.name.clone()).collect();
@@ -488,10 +490,9 @@ async fn rewrite_filters(
     })
     .await
     .map_err(db_err)?;
-    if changed > 0 && config.sieve_host.is_some() {
+    if changed > 0 {
         // Rave's rules are also pushed to ManageSieve (as the filter routes do).
-        let (config, email, password, imap) = (Arc::clone(config), session.email.clone(), session.password.clone(), session.imap_endpoint());
-        tokio::spawn(async move { crate::sieve::push_filters(&config, &imap, &email, &password, &rules).await });
+        crate::routes::filters::push_sieve_async(config, session, db_pool_manager, rules).await;
     }
     Ok(changed)
 }
@@ -508,6 +509,8 @@ pub async fn archive_start_handler(
     let (config, db_pool_manager) = (&services.config, &services.db_pool_manager);
     let cipher = FolderCipher::new(&session.folder_key);
     let root = cipher.decrypt(&folder_id)?;
+    // Turning folders into the user's own tags: never a shared mailbox's.
+    crate::shared_mailbox::personal_only(&root)?;
     let tree = Subtree::load(db_pool_manager, &session.user_hash, root).await?;
     if tree.refused() {
         return Err(not_archivable(&tree.root.name));
@@ -704,4 +707,28 @@ pub async fn delete_job_handler(
         return Err(AppError::NotFound("No such finished job".into()));
     }
     Ok(Json(serde_json::json!({ "status": "deleted" })).into_response())
+}
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, put, delete};
+
+    Routes::new()
+        .route("/tags/sidebar", put(sidebar_handler))
+        .demo(Method::PUT, Demo::Write)
+        .route("/tags/{id}/merge", post(merge_handler))
+        .route("/tags/{id}/restore", post(restore_handler))
+        .route(
+            "/folders/{folder}/archive-as-tags",
+            get(archive_preview_handler).post(archive_start_handler),
+        )
+        .route("/tag-jobs", get(list_jobs_handler))
+        .route("/tag-jobs/{id}", delete(delete_job_handler))
+        .demo(Method::DELETE, Demo::Write)
+        .route("/tag-jobs/{id}/cancel", post(cancel_job_handler))
+        .demo(Method::POST, Demo::Write)
+        .route("/tag-jobs/{id}/resume", post(resume_job_handler))
+        .authed()
 }

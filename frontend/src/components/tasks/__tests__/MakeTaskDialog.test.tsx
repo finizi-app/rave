@@ -6,6 +6,7 @@ import { useUiStore } from "@/stores/useUiStore";
 import type { TaskList } from "@/types/task";
 import { MakeTaskDialog } from "../MakeTaskDialog";
 import { DetachChoice } from "../DetachChoice";
+import { closesOnEscape, expectFocusTrapped, expectModalDialog, expectNoAxeViolations } from "@/test/dialog";
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock("@/lib/api", () => ({ apiGet: api.get, apiPost: api.post, apiPut: vi.fn(), apiPatch: vi.fn(), apiDelete: vi.fn() }));
@@ -14,9 +15,9 @@ vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), toast) }));
 
 const all = { priority: true, due_time: true, reminders: true };
 const lists: TaskList[] = [
-  { id: 1, name: "Tasks", color: "blue", kind: "local", account_id: null, account: null, can_write: true, open: 0, detached: false, features: all },
-  { id: 2, name: "Work", color: "green", kind: "caldav", account_id: 5, account: "Office", can_write: true, open: 0, detached: false, features: all },
-  { id: 3, name: "Shared", color: "red", kind: "caldav", account_id: 5, account: "Office", can_write: false, open: 0, detached: false, features: all },
+  { id: 1, name: "Tasks", color: "blue", kind: "local", account_id: null, account: null, can_write: true, open: 0, detached: false, features: all, view: "list" },
+  { id: 2, name: "Work", color: "green", kind: "caldav", account_id: 5, account: "Office", can_write: true, open: 0, detached: false, features: all, view: "list" },
+  { id: 3, name: "Shared", color: "red", kind: "caldav", account_id: 5, account: "Office", can_write: false, open: 0, detached: false, features: all, view: "list" },
 ];
 
 function setup() {
@@ -67,6 +68,18 @@ describe("Make task from an email", () => {
     expect(toast.success).toHaveBeenCalled();
     // The list chosen is the next one's default.
     expect(localStorage.getItem("rave-last-task-list")).toBe("2");
+  });
+
+  it("is a modal dialog that starts on the title, keeps focus in and passes axe", async () => {
+    setup();
+    act(() => useUiStore.getState().setMakeTaskFor({ folder: "INBOX", uid: 1, subject: "Hi" }));
+    const dialog = await screen.findByRole("dialog", { name: "Make task" });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("Title")));
+    expectModalDialog(dialog, { name: "Make task" });
+    expectFocusTrapped(dialog);
+    await expectNoAxeViolations(dialog);
+    await closesOnEscape(dialog);
+    expect(useUiStore.getState().makeTaskFor).toBeNull();
   });
 
   it("Escape closes it", async () => {

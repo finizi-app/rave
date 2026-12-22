@@ -13,6 +13,7 @@ use crate::auth::session::{AuthMethod, ServerEndpoint, SessionState, SessionStor
 use crate::auth::user_data;
 use crate::config::AppConfig;
 use crate::db;
+use crate::error::AppError;
 use crate::mfa::crypto::MfaCrypto;
 use crate::mfa::totp;
 use crate::routes::AppServices;
@@ -20,6 +21,8 @@ use crate::routes::mfa::PasskeyCheck;
 use crate::users::login_case::{self, ResolveError, Resolution, Scope};
 
 pub const BROWSER_COOKIE: &str = "rav_browser";
+/// How long a remembered sign-in lasts (also the refreshed browser cookie).
+const REMEMBER_ME_HOURS: u64 = 30 * 24;
 
 /// JSON body expected on `POST /api/auth/login`.
 #[derive(Deserialize)]
@@ -119,23 +122,120 @@ impl EffectiveServerConfig {
                 .clone()
                 .or_else(|| config.smtp_host.clone())
                 .unwrap_or_else(|| imap_host.clone());
+            let imap_port = request.imap_port.unwrap_or(config.imap_port);
+            let imap_tls = request.imap_tls.unwrap_or(config.tls_enabled);
+            let smtp_port = request.smtp_port.unwrap_or(config.smtp_port);
+            let smtp_tls = request.smtp_tls.unwrap_or(config.tls_enabled);
+
+            // A custom server gets the same guards as an other account or
+            // identity: allowed ports, a plain hostname, and TLS on SMTP.
+            let imap_configured = config.is_configured_server(&imap_host, imap_port, imap_tls);
+            if !imap_configured {
+                check_custom_server_fields(
+                    &imap_host,
+                    imap_port,
+                    &crate::config::parse_ports(&config.fetch_allowed_ports),
+                    "IMAP",
+                )?;
+            }
+            if !config.is_configured_smtp(&smtp_host, smtp_port, smtp_tls) {
+                if !smtp_tls {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Only encrypted (TLS) connections can be used to another mail server".to_string(),
+                    ));
+                }
+                check_custom_server_fields(
+                    &smtp_host,
+                    smtp_port,
+                    crate::smtp::identity::allowed_ports(),
+                    "SMTP",
+                )?;
+            }
 
             Ok(Self {
                 imap_host,
-                imap_port: request.imap_port.unwrap_or(config.imap_port),
-                imap_tls: request.imap_tls.unwrap_or(config.tls_enabled),
+                imap_port,
+                imap_tls,
                 smtp_host,
-                smtp_port: request.smtp_port.unwrap_or(config.smtp_port),
-                smtp_tls: request.smtp_tls.unwrap_or(config.tls_enabled),
+                smtp_port,
+                smtp_tls,
             })
         }
     }
 }
 
+/// Static checks on a server supplied for a custom mail-server sign-in:
+/// a plain hostname (no URL syntax, credentials or whitespace) and an
+/// allowed port. Resolution and the private-address check happen in
+/// [`crate::net_guard::check_server_addresses`] before connecting.
+fn check_custom_server_fields(
+    host: &str,
+    port: u16,
+    allowed_ports: &[u16],
+    kind: &str,
+) -> Result<(), (StatusCode, String)> {
+    let host = host.trim();
+    if host.is_empty()
+        || host.len() > 253
+        || host.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#' | ':' | '[' | ']'))
+    {
+        return Err((StatusCode::BAD_REQUEST, format!("Invalid {kind} server host")));
+    }
+    if !allowed_ports.contains(&port) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("This {kind} port is not allowed for another mail server"),
+        ));
+    }
+    Ok(())
+}
+
+/// A custom-server check failure as an API error with the sign-in statuses.
+fn custom_server_error(e: crate::net_guard::ServerCheckError, kind: &str) -> AppError {
+    use crate::error::codes;
+    match e {
+        crate::net_guard::ServerCheckError::InvalidHost => AppError::BadRequest(format!("Invalid {kind} server host")),
+        crate::net_guard::ServerCheckError::PortNotAllowed(_) => AppError::Status {
+            status: StatusCode::FORBIDDEN,
+            code: "FORBIDDEN",
+            message: format!("This {kind} port is not allowed for another mail server"),
+        },
+        crate::net_guard::ServerCheckError::PrivateHost => AppError::Status {
+            status: StatusCode::FORBIDDEN,
+            code: "FORBIDDEN",
+            message: "Custom mail servers on private networks are not allowed".to_string(),
+        },
+        crate::net_guard::ServerCheckError::Timeout => {
+            AppError::ServiceUnavailable("Mail server lookup timed out".to_string()).with_code(codes::SERVER_TIMEOUT)
+        }
+        crate::net_guard::ServerCheckError::Unreachable => {
+            AppError::ServiceUnavailable("Mail server could not be reached".to_string()).with_code(codes::SERVER_UNREACHABLE)
+        }
+    }
+}
+
+/// Where the login probe connects: the configured server's address when the
+/// config says this is the configured server (whatever port or TLS setting the
+/// config has), else the custom server checked and resolved now.
+async fn login_imap_target(
+    transport: &crate::mail_transport::MailTransport,
+    configured: bool,
+    server: &EffectiveServerConfig,
+) -> Result<crate::imap::connection::ConnectTarget, AppError> {
+    if configured {
+        return Ok(crate::imap::connection::ConnectTarget::Host(transport.imap_connect_host.clone()));
+    }
+    transport
+        .imap_connect_target(&server.imap_host, server.imap_port, server.imap_tls)
+        .await
+        .map_err(|e| custom_server_error(e, "IMAP"))
+}
+
 pub(crate) fn browser_cookie(browser_id: &str, max_age_secs: u64, secure: bool) -> String {
     let secure_flag = if secure { " Secure;" } else { "" };
     format!(
-        "{}={};{} SameSite=Strict; Path=/; Max-Age={}",
+        "{}={};{} HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         BROWSER_COOKIE, browser_id, secure_flag, max_age_secs
     )
 }
@@ -256,19 +356,46 @@ async fn count_source_failure(db_pool_manager: &Arc<db::pool::DbPoolManager>, us
 
 pub async fn login(
     services: AppServices,
+    client: super::sessions::Client,
+    secure: super::SecureCookies,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> Response {
+    let cookie_browser_id = extract_browser_id(&headers);
+    login_with_browser(services, client, secure, cookie_browser_id, body).await
+}
+
+/// Sign-in for an HTTP request (`cookie_browser_id` from `rav_browser`) and
+/// for internal callers (demo, OIDC) that pass the id in `body`.
+pub(crate) async fn login_with_browser(
+    services: AppServices,
     super::sessions::Client { addr: client_ip, info: client }: super::sessions::Client,
     super::SecureCookies(secure): super::SecureCookies,
-    Json(mut body): Json<LoginRequest>,
+    cookie_browser_id: Option<String>,
+    mut body: LoginRequest,
 ) -> Response {
+    // The HttpOnly cookie wins; the body field stays for internal callers.
     // A browser id that is not one of ours is dropped (a new one is made):
     // it becomes a key in the session store and goes back in Set-Cookie.
-    body.browser_id = body.browser_id.filter(|id| SessionStore::valid_browser_id(id));
+    body.browser_id = cookie_browser_id
+        .filter(|id| SessionStore::valid_browser_id(id))
+        .or_else(|| body.browser_id.filter(|id| SessionStore::valid_browser_id(id)));
     let (config, transport, mfa_crypto, db_pool_manager) = (
         services.config.clone(),
         services.transport.clone(),
         services.mfa_crypto.clone(),
         services.db_pool_manager.clone(),
     );
+    if !config.demo.mode {
+        match super::oidc::policy::active(&config, &services.server_db).await {
+            Ok(true) => return super::oidc::policy::sso_required_response(),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "Sign-in refused: could not read the SSO-only policy");
+                return sign_in_unavailable();
+            }
+        }
+    }
     // The login as typed, without the spaces around it: the one sent to the
     // mail server and keyed by everywhere below.
     body.email = body.email.trim().to_string();
@@ -297,6 +424,7 @@ pub async fn login(
         return json_error(StatusCode::BAD_REQUEST, crate::error::codes::LOGIN_NOT_ADDRESS, "Sign in with your full email address");
     }
     let scope = Scope::for_server(&config, &server.imap_host, server.imap_port, server.imap_tls);
+    let configured_imap = scope == Scope::Configured;
     // The password goes to that server: not in the clear to one the
     // operator did not configure, unless allowed.
     if scope != Scope::Configured && !server.imap_tls && !config.custom_servers_allow_plain_imap {
@@ -304,6 +432,19 @@ pub async fn login(
             StatusCode::FORBIDDEN,
             "Only encrypted (TLS) connections can be used to another mail server".to_string(),
         );
+    }
+    // The custom SMTP host is checked here (and again when its connection is
+    // made) so a bad server is refused before the password is tried.
+    if !config.is_configured_smtp(&server.smtp_host, server.smtp_port, server.smtp_tls)
+        && let Err(e) = crate::net_guard::check_server_addresses(
+            &server.smtp_host,
+            server.smtp_port,
+            config.fetch_allow_private_hosts,
+            crate::smtp::identity::allowed_ports(),
+        )
+        .await
+    {
+        return custom_server_error(e, "SMTP").into_response();
     }
 
     // A user directory names who may sign in, in which spelling, and only
@@ -324,6 +465,19 @@ pub async fn login(
             }
             Err(e) => {
                 tracing::error!(error = %e, "Sign-in refused: the user directory could not be read");
+                return sign_in_unavailable();
+            }
+        }
+        // A shared mailbox is nobody's login: refused before its password
+        // is tried, with the answer a wrong password gets.
+        match is_shared_mailbox(&services, &body.email).await {
+            Ok(false) => {}
+            Ok(true) => {
+                log_failed_login(client_ip, &body.email, "shared_mailbox");
+                return unauthorized_response();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "Sign-in refused: the server database could not be read");
                 return sign_in_unavailable();
             }
         }
@@ -453,11 +607,15 @@ pub async fn login(
             return internal_error_response();
         }
         MfaGate::Ready { secret, code } => {
+            let imap_target = match login_imap_target(&transport, configured_imap, &server).await {
+                Ok(target) => target,
+                Err(e) => return e.into_response(),
+            };
             // The password first: the code is only checked (and an
             // account-wide failure counted) once it is right.
             let imap_result = imap_auth::validate_imap_credentials(
                 &server.imap_host,
-                transport.imap_connect_host_for(&server.imap_host),
+                &imap_target,
                 server.imap_port,
                 server.imap_tls,
                 &body.email,
@@ -487,20 +645,7 @@ pub async fn login(
 
             match verify_result {
                 Ok(totp::CodeCheck::Accepted) => {
-                    let established = EstablishedLogin {
-                        email: body.email,
-                        password: body.password,
-                        browser_id: body.browser_id,
-                        remember: body.remember,
-                        server,
-                        method: AuthMethod::PasswordTotp,
-                        secure,
-                        sid: None,
-                    };
-                    return create_login_session(
-                        established, &services, &client, &resolved,
-                    )
-                    .await;
+                    return create_login_session(body, server, &services, &client, &resolved, (AuthMethod::PasswordTotp, None), secure).await;
                 }
                 Ok(totp::CodeCheck::Rejected) => {
                     log_failed_login(client_ip, &body.email, "invalid_totp");
@@ -538,9 +683,13 @@ pub async fn login(
                     return unauthorized_response();
                 }
             };
+            let imap_target = match login_imap_target(&transport, configured_imap, &server).await {
+                Ok(target) => target,
+                Err(e) => return e.into_response(),
+            };
             let imap_result = imap_auth::validate_imap_credentials(
                 &server.imap_host,
-                transport.imap_connect_host_for(&server.imap_host),
+                &imap_target,
                 server.imap_port,
                 server.imap_tls,
                 &body.email,
@@ -558,22 +707,7 @@ pub async fn login(
                 }
             }
             return match crate::routes::mfa::settle_second_factor(&db_pool_manager, &user_hash, verified, &source).await {
-                Ok(true) => {
-                        let established = EstablishedLogin {
-                            email: body.email,
-                            password: body.password,
-                            browser_id: body.browser_id,
-                            remember: body.remember,
-                            server,
-                            method: AuthMethod::PasswordPasskey,
-                            secure,
-                            sid: None,
-                        };
-                        create_login_session(
-                            established, &services, &client, &resolved,
-                        )
-                        .await
-                    }
+                Ok(true) => create_login_session(body, server, &services, &client, &resolved, (AuthMethod::PasswordPasskey, None), secure).await,
                 Ok(false) => {
                     log_failed_login(client_ip, &body.email, "invalid_passkey");
                     unauthorized_response()
@@ -587,9 +721,13 @@ pub async fn login(
         MfaGate::Skip => {}
     }
 
+    let imap_target = match login_imap_target(&transport, configured_imap, &server).await {
+        Ok(target) => target,
+        Err(e) => return e.into_response(),
+    };
     let result = imap_auth::validate_imap_credentials(
         &server.imap_host,
-        transport.imap_connect_host_for(&server.imap_host),
+        &imap_target,
         server.imap_port,
         server.imap_tls,
         &body.email,
@@ -599,22 +737,7 @@ pub async fn login(
     .await;
 
     match result {
-        AuthResult::Success => {
-                    let established = EstablishedLogin {
-                        email: body.email,
-                        password: body.password,
-                        browser_id: body.browser_id,
-                        remember: body.remember,
-                        server,
-                        method: AuthMethod::Password,
-                        secure,
-                        sid: None,
-                    };
-                    create_login_session(
-                        established, &services, &client, &resolved,
-                    )
-                    .await
-                }
+        AuthResult::Success => create_login_session(body, server, &services, &client, &resolved, (AuthMethod::Password, None), secure).await,
         AuthResult::InvalidCredentials => {
             log_failed_login(client_ip, &body.email, "invalid_credentials");
             unauthorized_response()
@@ -630,11 +753,20 @@ pub(crate) fn load_totp_secret(conn: &rusqlite::Connection, mfa_crypto: &MfaCryp
     String::from_utf8(plaintext).ok()
 }
 
+/// Whether `login` is a shared mailbox's (`crate::shared_mailbox`), which
+/// nobody signs in as.
+pub(super) async fn is_shared_mailbox(services: &AppServices, login: &str) -> Result<bool, String> {
+    let l = login.trim().to_lowercase();
+    crate::db::server::with_server_db_as(&services.server_db, move |c| crate::db::shared_mailboxes::is_owner(c, &l))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Log a rejected login with the client IP, so tools like fail2ban can ban
 /// brute-force sources. `client_ip` must come first after the message: with
 /// JSON logging that gives a stable `"message":"Login failed","client_ip":"…"`
 /// prefix to match on.
-fn log_failed_login(client_ip: IpAddr, email: &str, reason: &str) {
+pub(super) fn log_failed_login(client_ip: IpAddr, email: &str, reason: &str) {
     tracing::warn!(client_ip = %client_ip, email = %email, reason = reason, "Login failed");
 }
 
@@ -699,50 +831,80 @@ fn server_config_error(status: StatusCode, msg: String) -> Response {
 /// Creates a session and returns the login response with cookies.
 /// Called after all auth factors have been verified. Provisions the user data
 /// directory here (not before auth) to avoid pre-auth disk writes.
-/// Inputs for [`create_login_session`] after all auth factors passed.
-pub(crate) struct EstablishedLogin {
-    pub email: String,
-    pub password: String,
-    pub browser_id: Option<String>,
-    pub remember: bool,
-    pub server: EffectiveServerConfig,
-    pub method: AuthMethod,
-    pub secure: bool,
-    /// The b4b-api session this sign-in came from (SSO, routes/sso.rs); a
-    /// direct password sign-in passes `None`. See
-    /// [`SessionStore::set_sid`].
-    pub sid: Option<String>,
-}
-
-pub(crate) async fn create_login_session(
-    login: EstablishedLogin,
+pub(super) async fn create_login_session(
+    body: LoginRequest,
+    server: EffectiveServerConfig,
     services: &AppServices,
     client: &super::sessions::ClientInfo,
     resolved: &Resolution,
+    auth: (AuthMethod, Option<String>),
+    secure: bool,
 ) -> Response {
-    let EstablishedLogin {
-        email,
-        password,
-        browser_id,
-        remember,
-        server,
-        method,
-        secure,
-        sid,
-    } = login;
+    let (method, oauth_session_secret) = auth;
+    let sign_in = SignIn { method, oauth_session_secret, sid: None };
+    create_login_session_bound(body, server, services, client, resolved, sign_in, secure).await
+}
 
+/// How a sign-in was verified, and which b4b-api session (if any) it came from.
+pub(crate) struct SignIn {
+    /// The method the sign-in went through.
+    pub method: AuthMethod,
+    /// The OIDC mail secret of an SSO sign-in (`None` for every other way in).
+    pub oauth_session_secret: Option<String>,
+    /// The b4b-api session an Iris ticket was minted for (SSO, routes/sso.rs):
+    /// the session it opens is bound to it, so signing out (or revoking) that
+    /// b4b session ends this one too (see [`SessionStore::set_sid`]). `None`
+    /// for a direct sign-in.
+    pub sid: Option<String>,
+}
+
+/// [`create_login_session`] with the b4b-api session binding of [`SignIn`].
+pub(crate) async fn create_login_session_bound(
+    body: LoginRequest,
+    server: EffectiveServerConfig,
+    services: &AppServices,
+    client: &super::sessions::ClientInfo,
+    resolved: &Resolution,
+    sign_in: SignIn,
+    secure: bool,
+) -> Response {
+    let SignIn { method, oauth_session_secret, sid } = sign_in;
     let AppServices { store, config, db_pool_manager, server_db, .. } = services;
+    // Re-check the SSO-only policy under the policy lock (shared with other
+    // sign-ins) right before creating a local session: an in-flight login that
+    // passed the initial check before the policy was enabled must not survive
+    // the enable/revoke.
+    let _policy_guard = if method != AuthMethod::Oidc {
+        let guard = super::oidc::policy::shared(&services.admin).await;
+        match super::oidc::policy::active(config, server_db).await {
+            Ok(true) => return super::oidc::policy::sso_required_response(),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "Sign-in refused: could not read the SSO-only policy");
+                return sign_in_unavailable();
+            }
+        }
+        Some(guard)
+    } else {
+        None
+    };
     // Disabled by an administrator (the server database decides, also when
     // the mail server would let them in). Checked only after the password,
     // so this answer does not tell a guesser that the login exists.
-    if db_pool_manager.flags().is_disabled(&email) {
-        tracing::warn!(email = %email, "Login refused: account disabled");
+    if db_pool_manager.flags().is_disabled(&body.email) {
+        tracing::warn!(email = %body.email, "Login refused: account disabled");
         return json_error(StatusCode::FORBIDDEN, crate::error::codes::ACCOUNT_DISABLED, "This account is disabled");
+    }
+    // Every way in (password, single sign-on, passkey) ends here: a shared
+    // mailbox's login never gets a session.
+    if !matches!(is_shared_mailbox(services, &body.email).await, Ok(false)) {
+        tracing::warn!(email = %body.email, "Login refused: a shared mailbox");
+        return unauthorized_response();
     }
     // The person's data directory (`users::login_case`), with LOGIN_CASE=lower
     // one found under another spelling moved into place first.
     let ctx = crate::users::shutdown::UserServices::from_app(services);
-    let user_hash = match login_case::settle(&ctx, config, &email, resolved).await {
+    let user_hash = match login_case::settle(&ctx, config, &body.email, resolved).await {
         Ok(h) => h,
         Err(e) => {
             tracing::error!(error = %e, "Could not move the user's data directory to the lower-case login");
@@ -769,16 +931,22 @@ pub(crate) async fn create_login_session(
         tracing::error!(error = %e, "failed to provision user data directory");
         return internal_error_response();
     }
+    // Shared mailboxes: identities to send as them, nothing left of one the
+    // user was removed from (in the background; sign-in does not wait).
+    if config.user_directory_command.is_some() {
+        let (ctx, login, hash) = (crate::shared_mailbox::Ctx::from_app(services), body.email.clone(), user_hash.clone());
+        tokio::spawn(async move { crate::shared_mailbox::sync_member(&ctx, &login, &hash).await });
+    }
 
-    if let Some(ref browser_id) = browser_id {
+    if let Some(ref browser_id) = body.browser_id {
         let existing_accounts = store.get_browser_accounts(browser_id);
         let duplicate = existing_accounts
             .iter()
-            .find(|a| (a.email == email || a.user_hash == user_hash) && a.imap_host == server.imap_host);
+            .find(|a| (a.email == body.email || a.user_hash == user_hash) && a.imap_host == server.imap_host);
 
         if let Some(dup) = duplicate {
             tracing::debug!(
-                email = %email,
+                email = %body.email,
                 imap_host = %server.imap_host,
                 existing_account_id = %dup.account_id,
                 "login: duplicate account detected"
@@ -800,7 +968,7 @@ pub(crate) async fn create_login_session(
     }
 
     let _ = db::pool::with_user_db(db_pool_manager, &user_hash, {
-        let email = email.clone();
+        let email = body.email.clone();
         // DEMO_MODE: the demo identity's name (visitors cannot change it).
         let display_name = if config.demo.mode { config.demo.name.clone().unwrap_or_default() } else { String::new() };
         // DEMO_MODE: the example connected accounts (DEMO_ACCOUNTS, set while seeding).
@@ -833,17 +1001,26 @@ pub(crate) async fn create_login_session(
     })
     .await;
 
-    const REMEMBER_ME_HOURS: u64 = 30 * 24;
-    let session_hours = if remember {
+    let session_hours = if body.remember {
         REMEMBER_ME_HOURS
     } else {
         config.session_timeout_hours
     };
 
-    let provided_browser_id = browser_id.clone();
-    let browser_id = browser_id.unwrap_or_else(|| store.create_browser());
+    let session_secret = match oauth_session_secret {
+        Some(secret) => secret,
+        None => body.password.clone(),
+    };
+    let must_change = method != AuthMethod::Oidc && db_pool_manager.flags().must_change(&body.email);
+    let sso_provider = (method == AuthMethod::Oidc)
+        .then(|| crate::auth::oidc::mail_provider(&session_secret))
+        .flatten();
+    let provided_browser_id = body.browser_id.clone();
+    let browser_id = body
+        .browser_id
+        .unwrap_or_else(|| store.create_browser());
     tracing::debug!(
-        email = %email,
+        email = %body.email,
         provided_browser_id = ?provided_browser_id,
         effective_browser_id = %browser_id,
         "login: creating session"
@@ -852,18 +1029,18 @@ pub(crate) async fn create_login_session(
     // Sync now: mail that came while signed out is in the list the client
     // asks for next (or reaches it as an event), not only at the next 30 s
     // round. Not before a forced password change (nothing syncs until then).
-    if !db_pool_manager.flags().must_change(&email) {
+    if !must_change {
         let creds = crate::imap::client::ImapCredentials {
             host: server.imap_host.clone(),
             port: server.imap_port,
             tls: server.imap_tls,
-            email: email.clone(),
-            password: password.clone(),
+            email: body.email.clone(),
+            password: session_secret.clone(),
         };
         services.sync_worker_manager.ensure_worker(user_hash.clone(), creds).notify_one();
     }
 
-    let (token, account_id) = store.add_account_to_browser(&browser_id, email.clone(), password, user_hash.clone(), ServerEndpoint { host: server.imap_host.clone(), port: server.imap_port, tls: server.imap_tls }, ServerEndpoint { host: server.smtp_host.clone(), port: server.smtp_port, tls: server.smtp_tls });
+    let (token, account_id) = store.add_account_to_browser(&browser_id, body.email.clone(), session_secret, user_hash.clone(), ServerEndpoint { host: server.imap_host.clone(), port: server.imap_port, tls: server.imap_tls }, ServerEndpoint { host: server.smtp_host.clone(), port: server.smtp_port, tls: server.smtp_tls });
     store.set_auth_method(&account_id, method);
     // SSO (routes/sso.rs) passes the b4b-api session its ticket came from;
     // a direct sign-in passes none. Binding after the sign-in also drops what
@@ -871,7 +1048,7 @@ pub(crate) async fn create_login_session(
     // sits on disk.
     store.set_sid(&account_id, sid);
     super::sessions::record_sign_in(store, db_pool_manager, &user_hash, &token, client).await;
-    login_case::record(server_db, config, &email, &resolved.scope, &user_hash).await;
+    login_case::record(server_db, config, &body.email, &resolved.scope, &user_hash).await;
 
     let max_age = session_hours * 3600;
     let browser_cookie_header = browser_cookie(&browser_id, max_age, secure);
@@ -883,11 +1060,12 @@ pub(crate) async fn create_login_session(
         serde_json::json!({
             "account": {
                 "id": account_id,
-                "email": email,
+                "email": body.email,
                 "imapHost": server.imap_host,
                 "smtpHost": server.smtp_host,
-                "isAdmin": is_admin(config, &email, &server.imap_host, server.imap_port, server.imap_tls),
-                "mustChangePassword": db_pool_manager.flags().must_change(&email),
+                "isAdmin": is_admin(config, &body.email, &server.imap_host, server.imap_port, server.imap_tls),
+                "mustChangePassword": must_change,
+                "ssoProvider": sso_provider,
             }
         })
         .to_string(),
@@ -913,9 +1091,9 @@ pub(crate) async fn create_login_session(
 pub async fn get_session(
     Extension(session): Extension<SessionState>,
     Extension(config): Extension<Arc<AppConfig>>,
-    Extension(outbox_worker_manager): Extension<Arc<crate::realtime::outbox_worker::OutboxWorkerManager>>,
     Extension(store): Extension<Arc<SessionStore>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
+    services: super::AppServices,
     super::ClientIp(client_ip): super::ClientIp,
     headers: axum::http::HeaderMap,
 ) -> Response {
@@ -923,17 +1101,19 @@ pub async fn get_session(
     let client = super::sessions::ClientInfo::new(&headers, client_ip);
     super::sessions::record_seen(&store, &db_pool_manager, &session, &headers, &client).await;
 
+    let must_change = session.auth_method != AuthMethod::Oidc && db_pool_manager.flags().must_change(&session.email);
     // The frontend calls this right after establishing auth, so it's a
     // reliable point to resume any outbox entries left scheduled from
     // before a server restart (credentials are never persisted, so a
     // restarted worker needs a live session to pick them back up).
-    if !db_pool_manager.flags().must_change(&session.email) {
-        outbox_worker_manager
+    if !must_change {
+        services.outbox_worker_manager
             .ensure_worker(crate::routes::send::SendCredentials::for_session(&session))
             .notify_one();
+        // Invitations a phone's meetings left waiting for a sign-in go now.
+        crate::calendar::scheduling::held::settle_soon(&services, &session);
     }
 
-    let must_change = db_pool_manager.flags().must_change(&session.email);
     (
         StatusCode::OK,
         [("content-type", "application/json")],
@@ -941,6 +1121,9 @@ pub async fn get_session(
             "email": session.email,
             "isAdmin": is_admin(&config, &session.email, &session.imap_host, session.imap_port, session.imap_tls),
             "mustChangePassword": must_change,
+            "ssoProvider": (session.auth_method == AuthMethod::Oidc)
+                .then(|| crate::auth::oidc::mail_provider(&session.password))
+                .flatten(),
         } })
         .to_string(),
     )
@@ -1003,22 +1186,24 @@ pub async fn list_accounts(
     let mut clear_cookies: Vec<String> = Vec::new();
     
     for session in &browser_accounts {
-        if let Some(token) = session_map.get(&session.account_id) {
-            if let Some(valid_session) = store.get(token) {
-                valid_accounts.push(serde_json::json!({
-                    "id": valid_session.account_id,
-                    "email": valid_session.email,
-                    "imapHost": valid_session.imap_host,
-                    "smtpHost": valid_session.smtp_host,
-                    "isAdmin": is_admin(&config, &valid_session.email, &valid_session.imap_host, valid_session.imap_port, valid_session.imap_tls),
-                    "mustChangePassword": db_pool_manager.flags().must_change(&valid_session.email),
-                }));
-            } else {
-                store.remove_account(&session.account_id);
-                clear_cookies.push(clearing_account_cookie(&session.account_id, secure));
-            }
+        if let Some(token) = session_map.get(&session.account_id)
+            && let Some(valid_session) = store.get_account_session(&browser_id, &session.account_id, token)
+        {
+            valid_accounts.push(serde_json::json!({
+                "id": valid_session.account_id,
+                "email": valid_session.email,
+                "imapHost": valid_session.imap_host,
+                "smtpHost": valid_session.smtp_host,
+                "isAdmin": is_admin(&config, &valid_session.email, &valid_session.imap_host, valid_session.imap_port, valid_session.imap_tls),
+                "mustChangePassword": valid_session.auth_method != AuthMethod::Oidc && db_pool_manager.flags().must_change(&valid_session.email),
+                "ssoProvider": (valid_session.auth_method == AuthMethod::Oidc)
+                    .then(|| crate::auth::oidc::mail_provider(&valid_session.password))
+                    .flatten(),
+            }));
         } else {
-            store.remove_account(&session.account_id);
+            // Clear the stale cookie; a missing or another browser's token must
+            // not sign the account out on the server.
+            clear_cookies.push(clearing_account_cookie(&session.account_id, secure));
         }
     }
     
@@ -1069,6 +1254,12 @@ pub async fn list_accounts(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
     );
+    // Re-issue the browser cookie HttpOnly for browsers that signed in before
+    // it was set there.
+    let reissue = browser_cookie(&browser_id, REMEMBER_ME_HOURS * 3600, secure);
+    if let Ok(header_value) = reissue.parse() {
+        response.headers_mut().append(axum::http::header::SET_COOKIE, header_value);
+    }
     for cookie in clear_cookies {
         response.headers_mut().append(
             axum::http::header::SET_COOKIE,
@@ -1322,9 +1513,16 @@ pub(crate) async fn verify_password(
     transport: &crate::mail_transport::MailTransport,
     password: &str,
 ) -> AuthResult {
+    let target = match transport.imap_connect_target(&session.imap_host, session.imap_port, session.imap_tls).await {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::warn!(error = %e, host = session.imap_host, "IMAP server refused by policy");
+            return AuthResult::ServerUnreachable(crate::error::ConnectError::Unreachable);
+        }
+    };
     imap_auth::validate_imap_credentials(
         &session.imap_host,
-        transport.imap_connect_host_for(&session.imap_host),
+        &target,
         session.imap_port,
         session.imap_tls,
         &session.email,
@@ -1357,6 +1555,14 @@ pub async fn change_password(
         server_db,
         ..
     } = services;
+
+    if session.auth_method == AuthMethod::Oidc {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            crate::error::codes::SSO_SESSION,
+            "Changing the password is not available while signed in with single sign-on. Sign in with your password to change it.",
+        );
+    }
 
     let Some(command) = config.password_helper() else {
         return json_error(
@@ -1477,11 +1683,12 @@ pub async fn change_password(
         watch.update_password(&session.user_hash, &body.new_password).await;
     }
     outbox_worker_manager.update_password(&session.user_hash, &body.new_password);
-    // MCP tokens read mail: a new password cuts AI agents off too (badge
+    // MCP tokens read mail and WebDAV app passwords read and change files:
+    // a new password cuts AI agents and mounted drives off too (badge
     // tokens, which only read the unread count, stay; see routes::app_tokens).
     let hash = session.user_hash.clone();
     match db::server::with_server_db(&server_db, move |c| db::app_tokens::revoke_user_mcp(c, &hash)).await {
-        Ok(ids) if !ids.is_empty() => tracing::info!(tokens = ids.len(), "Password changed: MCP tokens revoked"),
+        Ok(ids) if !ids.is_empty() => tracing::info!(tokens = ids.len(), "Password changed: agent tokens and app passwords revoked"),
         Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "Password changed: could not revoke MCP tokens"),
     }
@@ -1542,6 +1749,89 @@ pub async fn change_password(
         .to_string(),
     )
         .into_response()
+}
+
+
+/// The routes below `/api/auth` (`routes::registry`; `create_router` nests
+/// them there): signing in, the browser's accounts, the session, sessions
+/// and SSO links, and the password change.
+pub(crate) fn routes(limits: &crate::routes::RateLimits) -> crate::routes::Routes {
+    use std::time::Duration;
+
+    use axum::http::Method;
+    use axum::middleware;
+    use axum::routing::{delete, get, post};
+    use tower_governor::GovernorLayer;
+
+    use super::{admin, mfa, oidc, sessions};
+    use crate::auth::csrf::csrf_protection;
+    use crate::auth::middleware::auth_guard_allow_password_change;
+    use crate::routes::{Demo, Routes};
+
+    // Public passkey login routes (rate-limited + CSRF, no auth_guard):
+    // replenish 1 token every 12 s, burst of 5.
+    let public_passkey = Routes::new()
+        .route("/mfa/passkey/login/begin", post(mfa::passkey_login_begin))
+        .route("/mfa/passkey/login/complete", post(mfa::passkey_login_complete))
+        .layer(middleware::from_fn(csrf_protection))
+        .layer(GovernorLayer::new(limits.config(Duration::from_secs(12), 5)));
+
+    // Public auth route: GovernorLayer (outermost) -> CSRF -> handler.
+    let public_auth = Routes::new()
+        .route("/login", post(login))
+        // DEMO_MODE: sign in to the shared demo account (404 otherwise).
+        .route("/demo", post(crate::demo::demo_login))
+        .demo(Method::POST, Demo::Write)
+        .layer(middleware::from_fn(csrf_protection))
+        .layer(GovernorLayer::new(limits.config(Duration::from_secs(12), 5)));
+
+    // Browser-bound routes (no auth_guard, no rate limit).
+    // These routes only need the browser cookie, not full auth.
+    let browser_routes = Routes::new()
+        .route("/accounts", get(list_accounts))
+        .route("/accounts/{id}", delete(remove_account).layer(middleware::from_fn(csrf_protection)))
+        .demo(Method::DELETE, Demo::Write);
+
+    // What a user who must choose a new password may still use: the session
+    // (the app shell asks for it) and signing out. The password route below.
+    let password_change_allowed = Routes::new()
+        .route("/session", get(get_session))
+        .route("/logout", post(logout))
+        .demo(Method::POST, Demo::Write)
+        .layer(middleware::from_fn(auth_guard_allow_password_change))
+        .layer(middleware::from_fn(csrf_protection));
+
+    // Protected auth routes (auth_guard + CSRF).
+    let protected_auth = Routes::new()
+        .route("/sso/status", get(oidc::status))
+        .demo_hidden()
+        .route("/oidc/{provider}/link", post(oidc::link).layer(middleware::from_fn(admin::require_recent_auth)))
+        .route("/oidc/{provider}/unlink", post(oidc::unlink).layer(middleware::from_fn(admin::require_recent_auth)))
+        .route("/oidc/{provider}/reauth", post(oidc::reauth_start))
+        .route("/sessions", get(sessions::list_sessions))
+        .demo_hidden()
+        .route("/sessions/sign-out-others", post(sessions::revoke_other_sessions))
+        .demo_hidden()
+        .route("/sessions/{id}", delete(sessions::revoke_session))
+        .demo_hidden()
+        .authed();
+
+    // Password change: GovernorLayer (outermost) -> CSRF -> auth_guard -> handler.
+    // It verifies the current password over IMAP, so it gets the same
+    // per-IP limit as login against guessing with a stolen session.
+    let password_auth = Routes::new()
+        .route("/password", post(change_password))
+        .layer(middleware::from_fn(auth_guard_allow_password_change))
+        .layer(middleware::from_fn(csrf_protection))
+        .layer(GovernorLayer::new(limits.config(Duration::from_secs(12), 5)));
+
+    Routes::new()
+        .merge(public_passkey)
+        .merge(public_auth)
+        .merge(browser_routes)
+        .merge(password_change_allowed)
+        .merge(protected_auth)
+        .merge(password_auth)
 }
 
 #[cfg(test)]
@@ -1637,11 +1927,62 @@ mod tests {
     #[test]
     fn custom_mode_request_override_wins() {
         let config = custom_config(Some("default.example.com"));
-        let req = login_request(Some(("override.example.com", 143, false)));
+        let mut req = login_request(Some(("override.example.com", 993, false)));
+        req.smtp_port = Some(587);
+        req.smtp_tls = Some(true);
         let server = EffectiveServerConfig::build(&req, &config).unwrap();
         assert_eq!(server.imap_host, "override.example.com");
-        assert_eq!(server.imap_port, 143);
+        assert_eq!(server.imap_port, 993);
         assert!(!server.imap_tls);
+        assert!(server.smtp_tls);
+    }
+
+    #[test]
+    fn custom_mode_rejects_plain_smtp_disallowed_ports_and_bad_hosts() {
+        let config = custom_config(Some("default.example.com"));
+        // Plain SMTP to a custom server sends the password in the clear.
+        let mut req = login_request(Some(("override.example.com", 993, false)));
+        req.smtp_port = Some(587);
+        req.smtp_tls = Some(false);
+        assert_eq!(EffectiveServerConfig::build(&req, &config).unwrap_err().0, StatusCode::FORBIDDEN);
+        // A port outside the configured allowed lists is refused.
+        let mut req = login_request(Some(("override.example.com", 1143, false)));
+        req.smtp_port = Some(587);
+        req.smtp_tls = Some(true);
+        assert_eq!(EffectiveServerConfig::build(&req, &config).unwrap_err().0, StatusCode::FORBIDDEN);
+        let mut req = login_request(Some(("override.example.com", 993, false)));
+        req.smtp_port = Some(25);
+        req.smtp_tls = Some(true);
+        assert_eq!(EffectiveServerConfig::build(&req, &config).unwrap_err().0, StatusCode::FORBIDDEN);
+        // URL syntax and credentials in a host are not hostnames.
+        for bad in ["https://evil.example", "evil.example/path", "user@evil.example", "evil.example:993", "evil example"] {
+            let mut req = login_request(Some((bad, 993, false)));
+            req.smtp_port = Some(587);
+            req.smtp_tls = Some(true);
+            assert_eq!(EffectiveServerConfig::build(&req, &config).unwrap_err().0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_custom_imap_still_uses_the_configured_smtp_server_unguarded() {
+        // Configured SMTP uses port 25 (not a custom-server SMTP port) and no TLS.
+        let config: AppConfig = figment::Figment::new()
+            .merge(("allow_custom_mail_servers", true))
+            .merge(("imap_host", "imap.example.com"))
+            .merge(("imap_port", 993u16))
+            .merge(("smtp_host", "smtp.example.com"))
+            .merge(("smtp_port", 25u16))
+            .merge(("tls_enabled", false))
+            .extract()
+            .unwrap();
+        let mut req = login_request(Some(("override.example.com", 993, false)));
+        req.smtp_host = Some("smtp.example.com".to_string());
+        req.smtp_port = Some(25);
+        req.smtp_tls = Some(false);
+        let server = EffectiveServerConfig::build(&req, &config).unwrap();
+        assert_eq!(server.smtp_host, "smtp.example.com");
+        assert_eq!(server.smtp_port, 25);
+        assert!(!server.smtp_tls);
     }
 
     #[test]
@@ -1666,6 +2007,14 @@ mod tests {
         let req = login_request(None);
         let server = EffectiveServerConfig::build(&req, &config).unwrap();
         assert_eq!(server.smtp_host, "mail.example.com");
+    }
+
+    #[test]
+    fn browser_cookie_is_httponly() {
+        let c = browser_cookie("browser-id", 60, true);
+        assert!(c.contains("rav_browser=browser-id;"));
+        assert!(c.contains("Secure;"));
+        assert!(c.contains("HttpOnly;"));
     }
 
     #[test]

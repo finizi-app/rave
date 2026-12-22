@@ -21,6 +21,7 @@ interface AccountsResponse {
     smtpHost: string;
     isAdmin?: boolean;
     mustChangePassword?: boolean;
+    ssoProvider?: string | null;
   }>;
   browserSessionExpired?: boolean;
 }
@@ -158,13 +159,18 @@ export async function apiGet<T>(path: string, signal?: AbortSignal, extraHeaders
 export async function apiPatch<T>(
   path: string,
   body: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+  /** `keepalive`: the request outlives the page (a save as the tab closes; bodies up to 64 KiB). */
+  init: Pick<RequestInit, "keepalive"> = {},
 ): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
     method: "PATCH",
     headers: {
       "Content-Type": "application/json",
       "X-Requested-With": "XMLHttpRequest",
       ...getActiveAccountHeader(),
+      ...extraHeaders,
     },
     credentials: "same-origin",
     body: JSON.stringify(body),
@@ -298,6 +304,67 @@ export async function apiFile(path: string): Promise<File> {
   const blob = await res.blob();
   const name = dispositionFilename(res.headers.get("Content-Disposition")) ?? "download";
   return new File([blob], name, { type: blob.type || res.headers.get("Content-Type") || "" });
+}
+
+/** A GET resource's bytes and its `ETag` (Files: the version an editor opens). */
+export async function apiBytes(path: string): Promise<{ bytes: ArrayBuffer; etag: string | null }> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: {
+      "X-Requested-With": "XMLHttpRequest",
+      ...getActiveAccountHeader(),
+    },
+    credentials: "same-origin",
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  return { bytes: await res.arrayBuffer(), etag: res.headers.get("ETag") };
+}
+
+/**
+ * `PUT` raw bytes (Files: a new version) with extra headers (`If-Match`).
+ * The statuses in `answered` come back with their JSON body instead of
+ * being thrown (a 412 says which version is current); others throw.
+ */
+export async function apiPutBytes<T>(
+  path: string,
+  body: Blob,
+  extraHeaders: Record<string, string> = {},
+  answered: number[] = [],
+): Promise<{ status: number; data: T }> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-Requested-With": "XMLHttpRequest",
+      ...getActiveAccountHeader(),
+      ...extraHeaders,
+    },
+    credentials: "same-origin",
+    body,
+  });
+  if (!res.ok && !answered.includes(res.status)) {
+    throw await parseErrorResponse(res);
+  }
+  return { status: res.status, data: await res.json() };
+}
+
+/** `POST` raw bytes (a file as the body, its type as `Content-Type`); the JSON answer. */
+export async function apiPostBytes<T>(path: string, body: Blob, contentType?: string): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": contentType || body.type || "application/octet-stream",
+      "X-Requested-With": "XMLHttpRequest",
+      ...getActiveAccountHeader(),
+    },
+    credentials: "same-origin",
+    body,
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  return res.json();
 }
 
 export async function apiDelete<T>(

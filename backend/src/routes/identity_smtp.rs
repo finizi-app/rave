@@ -37,15 +37,22 @@ async fn load(
     user: &str,
     id: i64,
 ) -> Result<(String, Option<Settings>), AppError> {
-    db::pool::with_user_db(dbm, user, move |c| {
-        let email = db::identities::get_identity(c, id)?.map(|i| i.email);
-        Ok(email.map(|e| (e, identity::get(c, id))))
+    let found = db::pool::with_user_db(dbm, user, move |c| {
+        let identity = db::identities::get_identity(c, id)?;
+        Ok(identity.map(|i| (i.email, i.shared_mailbox_id, identity::get(c, id))))
     })
     .await
     .map_err(AppError::InternalError)?
-    .map(|(e, s)| s.map(|s| (e, s)))
-    .ok_or_else(|| AppError::NotFound("Identity not found".into()))?
-    .map_err(AppError::InternalError)
+    .ok_or_else(|| AppError::NotFound("Identity not found".into()))?;
+    let (email, shared, settings) = found;
+    // A shared mailbox's address is only sent through its own account
+    // (`shared_mailbox::send_credentials`): no route of the member's own,
+    // and no test message as it.
+    if shared.is_some() {
+        return Err(AppError::BadRequest("A shared mailbox's address goes with the membership".into())
+            .with_code(crate::error::codes::IDENTITY_SHARED_MAILBOX));
+    }
+    settings.map(|s| (email, s)).map_err(AppError::InternalError)
 }
 
 /// The connected account a form sends through (account mode), if the user has it.
@@ -72,9 +79,9 @@ async fn try_settings(
     fetch: Option<&crate::fetch::FetchService>,
     smtp: &Arc<dyn SmtpClient>,
 ) -> Result<(), AppError> {
-    let ip = identity::check_server(&s.host, s.port, config.fetch_allow_private_hosts).await?;
+    let addrs = identity::check_server(&s.host, s.port, config.fetch_allow_private_hosts).await?;
     let mut creds = identity::credentials_from(s, &session.user_hash, fetch).await?;
-    identity::pin(&mut creds, ip)?;
+    identity::pin(&mut creds, addrs.as_deref())?;
     match send_to {
         None => smtp.test_login(&creds).await.map_err(super::send::send_error),
         Some(to) => {
@@ -173,4 +180,19 @@ pub fn with_smtp(identities: Vec<db::identities::Identity>, smtp: &std::collecti
             v
         })
         .collect()
+}
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{post, put};
+
+    Routes::new()
+        .route(
+            "/identities/smtp/test",
+            post(test),
+        )
+        .demo_hidden()
+        .route("/identities/{id}/smtp", put(save))
+        .authed()
 }

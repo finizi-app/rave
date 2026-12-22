@@ -24,9 +24,13 @@
 //!   per hour; requests in flight), and mail content in results and in
 //!   handler errors is wrapped as untrusted data.
 //! - Off with `MCP_ENABLED=false` (404) and always in DEMO_MODE (403).
+//! - Clients may also sign in with OAuth 2.1 ([`oauth`]): the user approves
+//!   them in the web app, and the connection is an app token like the
+//!   others. A 401 then names where to sign in (`resource_metadata`).
 
 pub mod free_time;
 pub mod reply_identity;
+pub mod oauth;
 mod tools;
 
 use std::collections::{HashMap, VecDeque};
@@ -61,7 +65,8 @@ pub type CredsSource = Arc<dyn Fn(&str) -> Option<ImapCredentials> + Send + Sync
 #[derive(Debug, Clone, Copy)]
 pub struct McpLimits {
     pub calls_per_minute: usize,
-    /// Sends: `send_draft`, and invitation answers that go by mail.
+    /// Sends: `send_draft`, invitation answers that go by mail, and event
+    /// changes whose guests a calendar mails (Google, Outlook, CalDAV).
     pub sends_per_hour: usize,
     /// Requests of one token being handled at the same time.
     pub concurrent: usize,
@@ -131,6 +136,23 @@ impl Default for McpState {
 }
 
 impl McpState {
+    /// The session an app password acts as when it must send mail (a CalDAV
+    /// client's meeting, `caldav_server::sched`): the user's kept login, as
+    /// agents use it; `None` when there is none for the configured server.
+    pub fn kept_session(&self, token: &VerifiedToken, config: &crate::config::AppConfig) -> Option<SessionState> {
+        match kept_login((self.creds)(&token.user_hash), (config.imap_host.as_deref(), config.imap_port, config.tls_enabled)) {
+            KeptLogin::Usable(c) => Some(session_for(token, Some(&c), config)),
+            KeptLogin::None | KeptLogin::OtherServer => None,
+        }
+    }
+
+    /// The session a CalDAV client's meeting is planned with when there is
+    /// no kept login: the user and their login, no password. It never sends:
+    /// its messages are held for the next sign-in (`scheduling::held`).
+    pub fn login_less_session(&self, token: &VerifiedToken, config: &crate::config::AppConfig) -> SessionState {
+        session_for(token, None, config)
+    }
+
     pub fn new(creds: CredsSource) -> Self {
         Self {
             creds,
@@ -171,7 +193,8 @@ impl McpState {
         }
     }
 
-    /// Count a send of `token` (`send_draft`, an invitation answered by mail).
+    /// Count a send of `token` (`send_draft`, an invitation answered by mail,
+    /// an event change a calendar mails to its guests).
     pub(crate) fn take_send(&self, token: &str) -> Result<(), String> {
         self.take(token, "send", self.limits.sends_per_hour, SEND_WINDOW)
             .map_err(|wait| format!("Send limit for this token reached; try again in {} s.", wait.as_secs().max(1)))
@@ -233,20 +256,29 @@ impl McpState {
     }
 }
 
-fn unauthorized(scope_error: bool) -> Response {
-    let (status, code, msg, www) = if scope_error {
-        (
-            StatusCode::FORBIDDEN,
-            "INSUFFICIENT_SCOPE",
-            "This token is not an MCP token; create one under Settings → AI agents",
-            r#"Bearer realm="rave", error="insufficient_scope""#,
-        )
+fn unauthorized(scope_error: bool, metadata: Option<&str>) -> Response {
+    let (status, code, msg) = if scope_error {
+        (StatusCode::FORBIDDEN, "INSUFFICIENT_SCOPE", "This token is not an MCP token; create one under Settings → AI agents")
     } else {
-        (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid or revoked token", r#"Bearer realm="rave""#)
+        (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid or revoked token")
     };
+    let www = if scope_error { r#"Bearer realm="rave", error="insufficient_scope""# } else { r#"Bearer realm="rave""# };
     let mut resp = json_error(status, code, msg);
-    resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(www));
+    insert_www_authenticate(&mut resp, www, metadata);
     resp
+}
+
+/// `WWW-Authenticate`, naming the protected resource metadata (RFC 9728)
+/// when OAuth is on, so MCP clients find where to sign in.
+fn insert_www_authenticate(resp: &mut Response, value: &str, metadata: Option<&str>) {
+    let value = match metadata {
+        // The URL comes from the configured public origin (`oauth::issuer`).
+        Some(url) if !url.contains('"') => format!(r#"{value}, resource_metadata="{url}""#),
+        _ => value.to_string(),
+    };
+    if let Ok(v) = HeaderValue::from_str(&value) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+    }
 }
 
 /// Refusals before any token is looked at: DEMO_MODE, MCP_ENABLED.
@@ -327,25 +359,40 @@ pub async fn post(
     {
         return json_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Unsupported MCP-Protocol-Version");
     }
+    let oauth = oauth::enabled(&services.config);
+    let base = oauth.then(|| oauth::issuer(&services.config)).flatten();
+    let metadata = base.as_deref().map(oauth::resource_metadata_url);
+    let metadata = metadata.as_deref();
+    let invalid_token = |code: &str, msg: &str| {
+        let mut resp = json_error(StatusCode::UNAUTHORIZED, code, msg);
+        insert_www_authenticate(&mut resp, r#"Bearer realm="rave", error="invalid_token""#, metadata);
+        resp
+    };
     let token = match app_tokens::verify_bearer(&headers, ip, &token_state, &services.server_db, &services.db_pool_manager).await {
         Ok(t) => t,
         Err(BearerRefusal::RateLimited) => {
             return json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", "Too many failed attempts; wait a few minutes");
         }
-        Err(BearerRefusal::Invalid) => return unauthorized(false),
+        Err(BearerRefusal::Invalid) => return unauthorized(false, metadata),
         Err(BearerRefusal::Expired) => {
-            let mut resp = json_error(
-                StatusCode::UNAUTHORIZED,
+            return invalid_token(
                 "TOKEN_EXPIRED",
                 "This agent token expired after 90 days without use; the user can create a new one in Rave under Settings → AI agents",
             );
-            resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(r#"Bearer realm="rave", error="invalid_token""#));
-            return resp;
         }
+        Err(BearerRefusal::AccessExpired) => return invalid_token("TOKEN_EXPIRED", "The access token expired; refresh it"),
     };
+    // An OAuth access token: only while OAuth is on, and only here, at the
+    // MCP URL it was issued for (RFC 8707).
+    if let Some(resource) = &token.resource {
+        let here = base.as_deref().map(oauth::mcp_url);
+        if !here.is_some_and(|mcp| oauth::same_resource(resource, &mcp)) {
+            return invalid_token("UNAUTHORIZED", "This access token is not for this server's MCP endpoint");
+        }
+    }
     // A badge token is genuine but does not reach MCP (not a guess: not counted).
     if !app_tokens::is_mcp(&token.scope) {
-        return unauthorized(true);
+        return unauthorized(true, metadata);
     }
     // Never create a database for a user directory that is not there (a
     // token outliving its user's data): opening one would make an empty one.
@@ -392,7 +439,7 @@ pub async fn post(
             )
         }
         "ping" => rpc_result(&id, json!({})),
-        "tools/list" => rpc_result(&id, json!({ "tools": tools::list(&token.scope) })),
+        "tools/list" => rpc_result(&id, json!({ "tools": tools::list(&token.scope, &services.config) })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return rpc_error(StatusCode::OK, &id, -32602, "Missing tool name");
@@ -425,6 +472,12 @@ pub fn tool_count() -> usize {
     tools::TOOLS.len()
 }
 
+/// The largest file `get_attachment` returns (not a picture).
+#[cfg(test)]
+pub fn max_attachment_file_bytes() -> usize {
+    tools::max_attachment_file_bytes()
+}
+
 #[cfg(test)]
 pub fn tool_scope(name: &str) -> Option<&'static str> {
     tools::find(name).map(|t| t.scope)
@@ -443,6 +496,20 @@ pub struct ToolOutput {
     pub count: Option<i64>,
     /// For the audit log: what a send or an invitation answer went to.
     pub detail: Option<Value>,
+}
+
+/// A tool's answer as the agent gets it: its text first, then any content
+/// that is not text (a picture, a file: `tools/call`'s `image` and
+/// `resource` blocks), which only `get_attachment` gives.
+pub struct ToolReply {
+    pub out: ToolOutput,
+    pub blocks: Vec<Value>,
+}
+
+impl From<ToolOutput> for ToolReply {
+    fn from(out: ToolOutput) -> Self {
+        ToolReply { out, blocks: Vec::new() }
+    }
 }
 
 /// A tool's refusal or failure, shown to the agent (`isError`): `message`
@@ -518,7 +585,7 @@ fn session_for(token: &VerifiedToken, creds: Option<&ImapCredentials>, config: &
     let mut folder_key = [0u8; 32];
     rand::rng().fill_bytes(&mut folder_key);
     SessionState {
-        account_id: format!("mcp-{}", token.id),
+        account_id: format!("{}{}", crate::auth::session::AGENT_ACCOUNT_PREFIX, token.id),
         email: creds.map_or_else(|| token.login.clone(), |c| c.email.clone()),
         password: creds.map(|c| c.password.clone()).unwrap_or_default(),
         user_hash: token.user_hash.clone(),
@@ -530,6 +597,7 @@ fn session_for(token: &VerifiedToken, creds: Option<&ImapCredentials>, config: &
         smtp_host: config.smtp_host.clone().unwrap_or_default(),
         smtp_port: config.smtp_port,
         smtp_tls: config.tls_enabled,
+        created_at: chrono::Utc::now().timestamp_millis(),
         last_accessed: Instant::now(),
         timeout_override: None,
         folder_key,
@@ -537,6 +605,7 @@ fn session_for(token: &VerifiedToken, creds: Option<&ImapCredentials>, config: &
         auth_method: crate::auth::session::AuthMethod::Password,
         // An app token session belongs to no b4b session.
         sid: None,
+        local_step_up: None,
     }
 }
 
@@ -549,12 +618,19 @@ fn cut(s: &str, max: usize) -> String {
     out
 }
 
-/// The arguments for the audit log: strings cut short, `body` only as its
-/// length, nothing nested deeper than two levels.
+/// Arguments the audit log keeps only as their length: a mail's text
+/// (`body`, `html`), an inline file's `base64`, a text file's, comment's or
+/// note's `text`, `content`, an event's or task's `description`, and what an
+/// agent adds to a note (`append`).
+const LENGTH_ONLY: &[&str] = &["body", "html", "base64", "text", "content", "description", "append"];
+
+/// The arguments for the audit log: strings cut short, texts
+/// ([`LENGTH_ONLY`]) only as their length, nothing nested deeper than two
+/// levels.
 pub fn summarize_args(args: &Value) -> String {
     fn walk(v: &Value, key: Option<&str>, depth: u8) -> Value {
         match v {
-            Value::String(s) if key == Some("body") => json!(format!("[{} chars]", s.chars().count())),
+            Value::String(s) if key.is_some_and(|k| LENGTH_ONLY.contains(&k)) => json!(format!("[{} chars]", s.chars().count())),
             Value::String(s) => json!(cut(s, 80)),
             Value::Array(a) if depth < 2 => {
                 let mut out: Vec<Value> = a.iter().take(20).map(|x| walk(x, None, depth + 1)).collect();
@@ -662,24 +738,31 @@ async fn call(services: &AppServices, token: &VerifiedToken, name: &str, args: V
         Some(def) => run_checked(services, token, def, &args).await,
     };
     let row = match &outcome {
-        Ok(out) => AuditRow { tool: name, args: &args, outcome: "ok", count: out.count, error: None, detail: out.detail.as_ref().map(Value::to_string) },
+        Ok(r) => AuditRow { tool: name, args: &args, outcome: "ok", count: r.out.count, error: None, detail: r.out.detail.as_ref().map(Value::to_string) },
         Err(e) => AuditRow { tool: name, args: &args, outcome: "error", count: None, error: Some(e.audit_text()), detail: None },
     };
     audit(services, token, row, started).await;
     def?;
     Some(match outcome {
-        Ok(out) => json!({ "content": [{ "type": "text", "text": tools::cap_text(out.text) }], "isError": false }),
+        Ok(r) => {
+            let mut content = vec![json!({ "type": "text", "text": tools::cap_text(r.out.text) })];
+            content.extend(r.blocks);
+            json!({ "content": content, "isError": false })
+        }
         Err(e) => json!({ "content": [{ "type": "text", "text": tools::cap_text(e.text()) }], "isError": true }),
     })
 }
 
-async fn run_checked(services: &AppServices, token: &VerifiedToken, def: &'static tools::ToolDef, args: &Value) -> Result<ToolOutput, ToolError> {
+async fn run_checked(services: &AppServices, token: &VerifiedToken, def: &'static tools::ToolDef, args: &Value) -> Result<ToolReply, ToolError> {
     if !app_tokens::has_scope(&token.scope, def.scope) {
         return Err(format!(
             "This token does not have the scope {}. The user can create a token with it in Rave under Settings → AI agents.",
             def.scope
         )
         .into());
+    }
+    if !tools::offered(def, &services.config) {
+        return Err(if def.scope.starts_with("notes.") { tools::NOT_OFFERED_NOTES } else { tools::NOT_OFFERED_FILES }.into());
     }
     if suspended(services, &token.user_hash).await {
         return Err(SUSPENDED.into());
@@ -700,7 +783,8 @@ async fn run_checked(services: &AppServices, token: &VerifiedToken, def: &'stati
         KeptLogin::None | KeptLogin::OtherServer => None,
     };
     let ctx = ToolCtx { services: services.clone(), session: session_for(token, login.as_ref(), &services.config), token: token.clone() };
-    let outcome = tools::run(def, &ctx, args).await;
+    // Card changes on shared boards are marked as an agent's (`db::pool::as_agent`).
+    let outcome = crate::db::pool::as_agent(tools::run(def, &ctx, args)).await;
     // The agent counts as a client while it uses the mail login: the kept
     // login is not dropped as unused. Pings and index-only tools do not
     // keep the password alive.
@@ -734,6 +818,51 @@ pub async fn audit_log(
 #[derive(serde::Deserialize)]
 pub struct AuditQuery {
     limit: Option<u32>,
+}
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::get;
+
+    Routes::new()
+        .route("/mcp/audit", get(audit_log))
+        // The consent dialog for an app connecting with OAuth (crate::mcp::oauth).
+        .route("/oauth/consent", get(oauth::consent_info).post(oauth::consent))
+        .authed()
+}
+
+
+/// AI agents' own routes (`routes::registry`): MCP over Streamable HTTP
+/// with an app token with MCP scopes, and OAuth for MCP clients
+/// (`oauth`). No session and no cookies (the authorization endpoint only
+/// checks the request and sends the browser on to the web app), so no CSRF.
+/// Clients register themselves without any authentication, so few
+/// registrations per address (a burst of 5, then one every 10 minutes; an
+/// MCP client registers once per connection); the authorization, token and
+/// revocation endpoints more.
+pub(crate) fn public_routes(limits: &crate::routes::RateLimits) -> crate::routes::Routes {
+    use std::time::Duration;
+
+    use axum::routing::{get, post};
+    use tower_governor::GovernorLayer;
+
+    use crate::routes::Routes;
+
+    Routes::new()
+        .route("/mcp", post(self::post).get(other_method).delete(other_method))
+        .merge(
+            Routes::new()
+                .route("/oauth/register", post(oauth::register))
+                .layer(GovernorLayer::new(limits.config(Duration::from_secs(600), 5))),
+        )
+        .merge(
+            Routes::new()
+                .route("/oauth/authorize", get(oauth::authorize))
+                .route("/oauth/token", post(oauth::token))
+                .route("/oauth/revoke", post(oauth::revoke))
+                .layer(GovernorLayer::new(limits.config(Duration::from_secs(2), 30))),
+        )
 }
 
 #[cfg(test)]
@@ -796,6 +925,13 @@ mod unit_tests {
         assert!(s.contains("[22 chars]"));
         assert!(s.len() < 200, "{s}");
         assert!(s.contains("[1,2,3]"));
+        // A text file's or comment's text, and a description, likewise.
+        let s = summarize_args(&json!({ "name": "notes.md", "text": "Private notes", "description": "Doctor at 9", "content": "x" }));
+        assert!(!s.contains("Private") && !s.contains("Doctor"), "{s}");
+        assert!(s.contains("[13 chars]") && s.contains("[11 chars]") && s.contains("notes.md"), "{s}");
+        // What an agent adds to a note.
+        let s = summarize_args(&json!({ "note_id": "abc123DEF456", "append": "Private diary entry" }));
+        assert!(!s.contains("diary") && s.contains("[19 chars]") && s.contains("abc123DEF456"), "{s}");
     }
 
     #[test]

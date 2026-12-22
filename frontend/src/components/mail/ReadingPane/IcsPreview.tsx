@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { parseIcs, type IcsEvent } from "@/lib/ics-parser";
 import { useCreateEvent } from "@/hooks/useCalendar";
+import { CalendarChoice, calendarChoiceBody } from "@/components/calendar/CalendarChoice";
 import type { CreateEventRequest } from "@/types/calendar";
 
 interface IcsPreviewProps {
@@ -138,6 +139,7 @@ export function IcsPreview({ url, filename }: IcsPreviewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [added, setAdded] = useState(false);
+  const [calendar, setCalendar] = useState("");
   const createEvent = useCreateEvent();
   const t = useTranslations("reader.ics");
   const tc = useTranslations("common");
@@ -172,7 +174,7 @@ export function IcsPreview({ url, filename }: IcsPreviewProps) {
   async function handleAddToCalendar() {
     try {
       for (const event of events) {
-        await createEvent.mutateAsync(icsEventToRequest(event));
+        await createEvent.mutateAsync({ ...icsEventToRequest(event), ...calendarChoiceBody(calendar) });
       }
       setAdded(true);
     } catch {
@@ -219,6 +221,8 @@ export function IcsPreview({ url, filename }: IcsPreviewProps) {
           {t("added")}
         </span>
       ) : (
+        <div className="flex flex-wrap items-center justify-center gap-2">
+        <CalendarChoice value={calendar} onChange={setCalendar} shared className="py-2 text-sm" testId="ics-calendar-choice" />
         <button
           onClick={handleAddToCalendar}
           disabled={createEvent.isPending}
@@ -231,6 +235,7 @@ export function IcsPreview({ url, filename }: IcsPreviewProps) {
           )}
           {createEvent.isPending ? t("adding") : t("addToCalendar")}
         </button>
+        </div>
       )}
       {createEvent.error && (
         <p className="text-sm text-destructive">

@@ -5,7 +5,7 @@ import { apiGet } from "@/lib/api";
 import { useAuthStore } from "@/stores/useAuthStore";
 import AuthLayout from "../layout";
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), push: vi.fn() }) }));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), push: vi.fn() }), useSearchParams: () => new URLSearchParams(window.location.search) }));
 vi.mock("@/components/shared/LazyPanels", () => ({ ComposeDialog: () => null }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 

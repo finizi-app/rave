@@ -356,26 +356,38 @@ pub fn get_folder(conn: &Connection, name: &str) -> Result<Option<CachedFolder>,
 
 /// Delete a folder and all its cached messages.
 pub fn delete_folder_and_messages(conn: &Connection, folder_name: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM messages WHERE folder = ?1", params![folder_name])
-        .map_err(|e| format!("Failed to delete folder messages: {e}"))?;
-    conn.execute("DELETE FROM folders WHERE name = ?1", params![folder_name])
-        .map_err(|e| format!("Failed to delete folder: {e}"))?;
-    Ok(())
+    super::write_atomic(conn, |conn| {
+        conn.execute("DELETE FROM messages WHERE folder = ?1", params![folder_name])
+            .map_err(|e| format!("Failed to delete folder messages: {e}"))?;
+        conn.execute("DELETE FROM folders WHERE name = ?1", params![folder_name])
+            .map_err(|e| format!("Failed to delete folder: {e}"))?;
+        super::display_preferences::delete_folder_pin(conn, folder_name)
+    })
 }
 
 /// Rename a folder in the cache, updating both folders and messages tables.
 pub fn rename_folder_in_cache(conn: &Connection, old_name: &str, new_name: &str) -> Result<(), String> {
-    conn.execute(
-        "UPDATE messages SET folder = ?1 WHERE folder = ?2",
-        params![new_name, old_name],
-    )
-    .map_err(|e| format!("Failed to rename messages folder: {e}"))?;
-    conn.execute(
-        "UPDATE folders SET name = ?1 WHERE name = ?2",
-        params![new_name, old_name],
-    )
-    .map_err(|e| format!("Failed to rename folder: {e}"))?;
-    Ok(())
+    super::write_atomic(conn, |conn| {
+        let delimiter = get_folder(conn, old_name)?.and_then(|f| f.delimiter).filter(|d| !d.is_empty());
+        let prefix = delimiter.as_ref().map(|d| format!("{old_name}{d}"));
+        // Folder names are foreign keys of messages, and message keys of tags.
+        // Check those relationships after all three tables have their new names.
+        conn.execute_batch("PRAGMA defer_foreign_keys = ON").map_err(|e| e.to_string())?;
+        for folder in get_all_folders(conn)? {
+            if folder.name != old_name && !prefix.as_ref().is_some_and(|p| folder.name.starts_with(p)) {
+                continue;
+            }
+            let path = format!("{new_name}{}", &folder.name[old_name.len()..]);
+            let parent = delimiter.as_deref().and_then(|d| path.rsplit_once(d)).map(|(p, _)| p);
+            conn.execute("UPDATE folders SET name = ?1, parent = ?3 WHERE name = ?2",
+                params![path, folder.name, parent]).map_err(|e| format!("Failed to rename folder: {e}"))?;
+            conn.execute("UPDATE messages SET folder = ?1 WHERE folder = ?2",
+                params![path, folder.name]).map_err(|e| format!("Failed to rename messages folder: {e}"))?;
+            conn.execute("UPDATE message_tags SET message_folder = ?1 WHERE message_folder = ?2",
+                params![path, folder.name]).map_err(|e| format!("Failed to rename tagged folder: {e}"))?;
+        }
+        super::display_preferences::rename_folder_pins(conn, old_name, new_name, delimiter.as_deref())
+    })
 }
 
 /// Find a folder whose `flags` column contains the given attribute (e.g. `\Drafts`, `\Sent`).
@@ -392,8 +404,13 @@ pub fn find_folder_by_attribute(conn: &Connection, attribute: &str) -> Result<Op
 
 /// Whether mail in this folder was sent by the user, received, or is junk/trash
 /// (special-use flags from the cached folder list, else the folder's name).
+/// A shared mailbox's mail is neither: its correspondents are not the
+/// member's own (nor for agents' contact lookups, nor kept after removal).
 pub fn mail_direction(conn: &Connection, folder: &str) -> crate::db::contacts::MailDirection {
     use crate::db::contacts::MailDirection;
+    if crate::shared_mailbox::is_shared(folder) {
+        return MailDirection::Ignored;
+    }
     let flags: String = conn
         .query_row("SELECT flags FROM folders WHERE name = ?1", [folder], |r| r.get(0))
         .unwrap_or_default();
@@ -434,6 +451,18 @@ mod tests {
 
         assert_eq!(folders[1].name, "Sent");
         assert_eq!(folders[1].highest_modseq, 300);
+    }
+
+    #[test]
+    fn a_shared_mailbox_teaches_no_addresses() {
+        use crate::db::contacts::MailDirection;
+        let conn = open_test_db();
+        crate::shared_mailbox::names::note_owner("dir-team@example.com", 9701, "Team");
+        assert!(mail_direction(&conn, "INBOX") == MailDirection::Received, "INBOX");
+        assert!(mail_direction(&conn, "Sent") == MailDirection::Sent, "Sent");
+        assert!(mail_direction(&conn, "shared/dir-team@example.com") == MailDirection::Ignored, "shared/dir-team@example.com");
+        assert!(mail_direction(&conn, "shared/dir-team@example.com/Sent") == MailDirection::Ignored, "shared/dir-team@example.com/Sent");
+        crate::shared_mailbox::names::forget_owner("dir-team@example.com");
     }
 
     #[test]

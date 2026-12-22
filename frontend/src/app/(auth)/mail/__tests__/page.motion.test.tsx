@@ -18,6 +18,8 @@ vi.mock("@/stores/useUiStore", () => ({
   useUiStore: (selector: (state: typeof mockUiState) => unknown) => selector(mockUiState),
 }));
 
+vi.mock("@/components/mail/BulkJobProgress", () => ({ BulkJobProgress: () => null }));
+vi.mock("@/components/mail/FilterSuggestionPrompt", () => ({ FilterSuggestionPrompt: () => null }));
 vi.mock("@/hooks/useKeyboardShortcuts", () => ({
   useKeyboardShortcuts: vi.fn(),
 }));
@@ -36,7 +38,7 @@ vi.mock("@/hooks/useFolders", () => ({
 
 vi.mock("@/hooks/useChatBadge", () => ({
   useChatUnread: () => 0,
-  useOpenNextUnreadChat: () => () => false,
+  useOpenNextUnreadChat: () => () => false, showChatList: vi.fn(),
 }));
 
 vi.mock("@/hooks/useWebSocket", () => ({

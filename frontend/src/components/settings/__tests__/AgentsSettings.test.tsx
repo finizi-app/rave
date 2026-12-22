@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithIntl } from "@/test/intl";
 import { AgentsSettings, mcpEndpoint, offeredScopes, setupSnippets } from "../AgentsSettings";
+import { answerConfirm } from "@/test/confirm";
 
 const h = vi.hoisted(() => ({
   create: vi.fn(),
@@ -10,7 +11,9 @@ const h = vi.hoisted(() => ({
   tokens: [] as unknown[],
   audit: [] as unknown[],
   demo: false,
+  oauth: false,
   chat: false,
+  files: false,
   enabled: [] as boolean[],
 }));
 
@@ -29,9 +32,10 @@ vi.mock("@/hooks/useAppTokens", async (importOriginal) => {
   };
 });
 
-vi.mock("@/hooks/usePgp", () => ({ useServerCapability: (cap: string) => cap === "demo" && h.demo }));
+vi.mock("@/hooks/usePgp", () => ({ useServerCapability: (cap: string) => (cap === "demo" && h.demo) || (cap === "mcp_oauth" && h.oauth) }));
 vi.mock("@/hooks/useMfa", () => ({ useMfaStatus: () => ({ data: { totp_enabled: false, passkey_count: 0, second_factor_count: 0 } }) }));
 vi.mock("@/hooks/useChat", () => ({ useChatAvailable: () => h.chat }));
+vi.mock("@/hooks/useFiles", () => ({ useFilesEnabled: () => h.files }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const now = Math.floor(Date.now() / 1000);
@@ -44,7 +48,9 @@ describe("AgentsSettings", () => {
     h.revoke.mockReset();
     h.update.mockReset();
     h.demo = false;
+    h.oauth = false;
     h.chat = false;
+    h.files = false;
     h.enabled = [];
     h.tokens = [
       { id: "aa", name: "Claude laptop", scope: "mail.read mail.draft calendar.read", created_at: now - 86400, last_used_at: now - 600 },
@@ -73,6 +79,26 @@ describe("AgentsSettings", () => {
     expect(screen.queryByText("Badge script")).toBeNull();
     expect(screen.getByTestId("mcp-endpoint").textContent).toBe(mcpEndpoint());
     expect(mcpEndpoint("https://mail.example.com")).toBe("https://mail.example.com/api/mcp");
+  });
+
+  it("marks OAuth connections and says how to add Rave as a connector", async () => {
+    h.oauth = true;
+    h.tokens = [{ id: "cc", name: "Claude", scope: "mail.read", created_at: now - 60, last_used_at: null, oauth: true }, ...h.tokens];
+    render(<AgentsSettings />);
+    const rows = screen.getAllByTestId("mcp-token-row");
+    expect(within(rows[0]).getByTestId("mcp-token-oauth").textContent).toBe("Connected app");
+    expect(within(rows[1]).queryByTestId("mcp-token-oauth")).toBeNull();
+    const connector = screen.getByTestId("mcp-connector");
+    expect(connector.textContent).toContain(mcpEndpoint());
+    expect(connector.textContent).toMatch(/Add custom connector/);
+    fireEvent.click(within(rows[0]).getByRole("button", { name: "Revoke Claude" }));
+    expect(await answerConfirm("Revoke")).toMatch(/Disconnect “Claude”/);
+    expect(h.revoke).toHaveBeenCalledWith("cc", expect.anything());
+  });
+
+  it("shows no connector hint where OAuth is off", () => {
+    render(<AgentsSettings />);
+    expect(screen.queryByTestId("mcp-connector")).toBeNull();
   });
 
   it("creates a token with the default scopes ticked and send unticked, warning when send is ticked", () => {
@@ -135,6 +161,19 @@ describe("AgentsSettings", () => {
     expect(screen.getByText("Tick at least one permission.")).toBeDefined();
   });
 
+  it("offers changing filters, unticked, saying it only files and tags", () => {
+    render(<AgentsSettings />);
+    fireEvent.click(screen.getByRole("button", { name: /New agent token/ }));
+    const form = screen.getByTestId("mcp-token-form");
+    const box = within(form).getByRole("checkbox", { name: /Change filters/ });
+    expect(box.getAttribute("aria-checked")).toBe("false");
+    expect(within(form).getByText(/never forwarding, replies or deleting, and never your own filters/)).toBeDefined();
+    fireEvent.click(box);
+    fireEvent.change(screen.getByLabelText("Token name"), { target: { value: "Sorter" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Create" }));
+    expect(h.create.mock.calls[0][0].scopes).toEqual(["mail.read", "mail.draft", "calendar.read", "tasks.read", "contacts.read", "settings.read", "filters.write"]);
+  });
+
   it("offers the contact and settings permissions, explained, and lists them on tokens", () => {
     h.tokens = [{ id: "ee", name: "Address helper", scope: "contacts.read contacts.write settings.read", created_at: now - 60, last_used_at: null }];
     render(<AgentsSettings />);
@@ -146,7 +185,7 @@ describe("AgentsSettings", () => {
     expect(within(form).getByText(/by name, company, address or phone/)).toBeDefined();
     expect(within(form).getByText(/not read-only ones/)).toBeDefined();
     expect(within(form).getByText(/vacation reply, filters and tags; never changes them/)).toBeDefined();
-    expect(within(form).getByText(/change and delete your own events \(not meetings with guests\)/)).toBeDefined();
+    expect(within(form).getByText(/change and delete events in your calendars, meetings you organize included/)).toBeDefined();
     // Changing contacts is never ticked to start with.
     fireEvent.click(within(form).getByRole("checkbox", { name: /Change contacts/ }));
     fireEvent.change(screen.getByLabelText("Token name"), { target: { value: "Helper" } });
@@ -154,10 +193,10 @@ describe("AgentsSettings", () => {
     expect(h.create.mock.calls[0][0].scopes).toEqual(["mail.read", "mail.draft", "calendar.read", "tasks.read", "contacts.read", "contacts.write", "settings.read"]);
   });
 
-  it("has every permission's label and explanation in all eleven languages", () => {
+  it("has every permission's label and explanation in all twelve languages", () => {
     const all = import.meta.glob("@/messages/*.json", { eager: true, import: "default" }) as Record<string, { settings: { agents: { scopes: Record<string, string> } } }>;
-    const keys = ["contactsRead", "contactsWrite", "settingsRead", "mailRead", "tasksWrite", "calendarWrite", "chatRead", "chatSend"];
-    expect(Object.keys(all)).toHaveLength(11);
+    const keys = ["contactsRead", "contactsWrite", "settingsRead", "filtersWrite", "mailRead", "tasksWrite", "calendarWrite", "chatRead", "chatSend", "filesRead", "filesWrite"];
+    expect(Object.keys(all)).toHaveLength(12);
     for (const [file, m] of Object.entries(all)) {
       for (const k of keys) {
         expect(m.settings.agents.scopes[k], `${file} ${k}`).toBeTruthy();
@@ -173,6 +212,32 @@ describe("AgentsSettings", () => {
     render(<AgentsSettings />);
     fireEvent.click(screen.getByRole("button", { name: /New agent token/ }));
     expect(screen.queryByRole("checkbox", { name: /Read chats/ })).toBeNull();
+  });
+
+  it("offers reading files only when the server has Files, never ticked", () => {
+    expect(offeredScopes(true).some((s) => s.startsWith("files."))).toBe(false);
+    expect(offeredScopes(false, true)).toContain("files.read");
+    render(<AgentsSettings />);
+    fireEvent.click(screen.getByRole("button", { name: /New agent token/ }));
+    expect(screen.queryByRole("checkbox", { name: /Read files/ })).toBeNull();
+  });
+
+  it("creates a token that may read files", () => {
+    h.files = true;
+    h.tokens = [{ id: "gg", name: "File helper", scope: "files.read", created_at: now - 60, last_used_at: null }];
+    render(<AgentsSettings />);
+    expect(within(screen.getByTestId("mcp-token-row")).getByText("Read files")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: /New agent token/ }));
+    const form = screen.getByTestId("mcp-token-form");
+    const box = within(form).getByRole("checkbox", { name: /Read files/ });
+    expect(box.getAttribute("aria-checked")).toBe("false");
+    expect(within(form).getByText(/download small ones; never changes them/)).toBeDefined();
+    expect(within(form).getByRole("checkbox", { name: /Change files/ }).getAttribute("aria-checked")).toBe("false");
+    expect(within(form).getByText(/never deletes, trashes or overwrites them/)).toBeDefined();
+    fireEvent.click(box);
+    fireEvent.change(screen.getByLabelText("Token name"), { target: { value: "File helper" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Create" }));
+    expect(h.create.mock.calls[0][0].scopes).toEqual(["mail.read", "mail.draft", "calendar.read", "tasks.read", "contacts.read", "settings.read", "files.read"]);
   });
 
   it("creates a token that may read and send chat messages", () => {
@@ -197,14 +262,14 @@ describe("AgentsSettings", () => {
     expect(h.create.mock.calls[0][0].scopes).toEqual(["mail.read", "mail.draft", "calendar.read", "tasks.read", "contacts.read", "settings.read", "chat.read", "chat.send"]);
   });
 
-  it("revokes a token after confirming", () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  it("revokes a token after confirming", async () => {
     render(<AgentsSettings />);
     const button = screen.getByRole("button", { name: "Revoke Claude laptop" });
     fireEvent.click(button);
+    expect(await answerConfirm("Cancel")).toMatch(/Revoke the token “Claude laptop”/);
     expect(h.revoke).not.toHaveBeenCalled();
     fireEvent.click(button);
-    expect(confirm).toHaveBeenCalledTimes(2);
+    await answerConfirm("Revoke");
     expect(h.revoke).toHaveBeenCalledWith("aa", expect.anything());
   });
 
@@ -264,7 +329,7 @@ describe("AgentsSettings", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("has the editing texts in all eleven languages", () => {
+  it("has the editing texts in all twelve languages", () => {
     const all = import.meta.glob("@/messages/*.json", { eager: true, import: "default" }) as Record<string, { settings: { agents: Record<string, unknown> } }>;
     for (const [file, m] of Object.entries(all)) {
       for (const k of ["edit", "editNamed", "updated", "updateFailed", "widenNote", "reauthTitle", "reauthDescription"]) {

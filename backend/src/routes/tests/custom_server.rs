@@ -14,43 +14,34 @@ struct Env {
     imap: Arc<MockImapClient>,
     smtp: Arc<MockSmtpClient>,
     headers: Vec<(&'static str, String)>,
-    _static: TempDir,
-    _data: TempDir,
+    _t: TestEnv,
 }
 
 /// A router on the configured server imap.example.com / smtp.example.com,
 /// with one session signed in to `imap` and `smtp`.
 fn env(imap: ServerEndpoint, smtp: ServerEndpoint) -> Env {
-    let static_dir = setup_static_dir();
-    let data = TempDir::new().unwrap();
-    let dd = data.path().to_str().unwrap();
-    let mut config = (*test_config_with_smtp(static_dir.path().to_str().unwrap(), dd)).clone();
-    config.allow_custom_mail_servers = true;
-    let config = Arc::new(config);
-    let store = test_store();
-    let browser = store.create_browser();
-    let user_hash = crate::auth::user_data::hash_email(LOGIN);
-    let (token, account) =
-        store.add_account_to_browser(&browser, LOGIN.to_string(), PASSWORD.to_string(), user_hash.clone(), imap, smtp);
-    provision_user_db(dd, &user_hash);
     let mock = Arc::new(MockImapClient::new().with_folders(vec![ImapFolder {
         name: "INBOX".to_string(),
         delimiter: Some("/".to_string()),
         attributes: vec![],
     }]));
+    let mut t = TestEnv::builder(LOGIN)
+        .config(|c| {
+            c.smtp_host = Some("smtp.example.com".to_string());
+            c.allow_custom_mail_servers = true;
+            // Fake hosts in this test; real DNS checks are covered elsewhere.
+            c.fetch_allow_private_hosts = true;
+        })
+        .imap(mock.clone())
+        .build();
     let smtp_mock = Arc::new(MockSmtpClient::new());
-    let imap_client: Arc<dyn ImapClient> = mock.clone();
-    let smtp_client: Arc<dyn SmtpClient> = smtp_mock.clone();
-    let app = create_router(AppServices {
-        config,
-        store,
-        imap_client,
-        smtp_client,
-        search_engine: test_search_engine(dd),
-        db_pool_manager: test_db_pool_manager(dd),
-        ..test_services("/tmp")
-    });
-    Env { app, imap: mock, smtp: smtp_mock, headers: auth_headers(&browser, &account, &token), _static: static_dir, _data: data }
+    t.services.smtp_client = smtp_mock.clone();
+    // The session of this test: its own password and servers.
+    let store = &t.services.store;
+    let browser = store.create_browser();
+    let (token, account) = store.add_account_to_browser(&browser, LOGIN.to_string(), PASSWORD.to_string(), t.hash.clone(), imap, smtp);
+    let app = create_router(t.services.clone());
+    Env { app, imap: mock, smtp: smtp_mock, headers: auth_headers(&browser, &account, &token), _t: t }
 }
 
 async fn call(e: &Env, method: &str, path: &str, body: Option<serde_json::Value>) -> StatusCode {

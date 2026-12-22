@@ -11,7 +11,7 @@ use crate::error::AppError;
 use crate::imap::client::{ImapClient, ImapCredentials};
 use crate::mail_transport::MailTransport;
 use crate::smtp::client::{AttachmentData, SendableMessage, SmtpClient};
-use crate::smtp::types::{PgpMode, PgpSendParams};
+use crate::smtp::types::{PgpInlineFile, PgpMode, PgpSendParams};
 
 use super::draft_paths;
 
@@ -105,13 +105,77 @@ pub(crate) fn resolve_pgp_params(pgp_req: PgpSendRequest) -> Result<PgpSendParam
         }
         _ => None,
     };
-    Ok(PgpSendParams {
+    let params = PgpSendParams {
         mode,
         signature: pgp_req.signature,
         ciphertext: pgp_req.ciphertext,
         micalg,
         signed_part,
-    })
+        inline: pgp_req.inline,
+        files: pgp_req.files,
+    };
+    if params.inline {
+        // Checked now, so a bad one is a 400 and not a failed send later.
+        inline_pgp_parts(&params).map_err(AppError::BadRequest)?;
+    } else if !params.files.is_empty() {
+        return Err(AppError::BadRequest("Files are only sent with inline PGP".to_string()));
+    }
+    Ok(params)
+}
+
+/// A message with inline PGP as it is sent: a plain message whose text and
+/// files are the client's (`inline_pgp_parts`), no PGP/MIME around it. Any
+/// other message is returned as it is.
+pub(crate) fn inline_pgp_message(message: SendableMessage) -> Result<SendableMessage, String> {
+    let Some(pgp) = message.pgp.as_ref().filter(|p| p.inline) else {
+        return Ok(message);
+    };
+    let (text_body, attachments) = inline_pgp_parts(pgp)?;
+    Ok(SendableMessage { text_body, html_body: None, attachments, pgp: None, ..message })
+}
+
+const BEGIN_PGP_MESSAGE: &str = "-----BEGIN PGP MESSAGE-----";
+const BEGIN_PGP_SIGNED: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
+
+/// An inline-PGP message's text and attachments, from what the client made:
+/// the text is the armored message (encrypt) or the cleartext-signed text
+/// (sign), sent as plain text; the files are its attachments, as they are
+/// (each encrypted as `name.pgp`, or a file and its detached `name.sig`).
+/// Nothing of the draft goes along (no HTML, no inline images, not the
+/// draft's own attachments): the client put in what is to be sent.
+pub(crate) fn inline_pgp_parts(pgp: &PgpSendParams) -> Result<(String, Vec<AttachmentData>), String> {
+    use base64::Engine;
+    let (text, begin) = match pgp.mode {
+        PgpMode::Encrypt => (pgp.ciphertext.as_deref(), BEGIN_PGP_MESSAGE),
+        PgpMode::Sign => (pgp.signature.as_deref(), BEGIN_PGP_SIGNED),
+    };
+    let text = text.ok_or("inline PGP needs the armored text")?;
+    if !text.trim_start().starts_with(begin) {
+        return Err(format!("inline PGP text must start with {begin}"));
+    }
+    if matches!(pgp.mode, PgpMode::Encrypt) && !text.is_ascii() {
+        return Err("an armored message is ASCII".to_string());
+    }
+    let mut attachments = Vec::with_capacity(pgp.files.len());
+    for file in &pgp.files {
+        let name = file.filename.trim();
+        if name.is_empty() || name.chars().any(|c| c.is_control()) {
+            return Err("an inline PGP file needs a name".to_string());
+        }
+        if file.content_type.parse::<lettre::message::header::ContentType>().is_err() {
+            return Err(format!("bad content type for {name}"));
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(file.data.as_bytes())
+            .map_err(|_| format!("{name} is not base64"))?;
+        attachments.push(AttachmentData {
+            filename: name.to_string(),
+            content_type: file.content_type.clone(),
+            data,
+            content_id: None,
+        });
+    }
+    Ok((text.to_string(), attachments))
 }
 
 /// A send request with a signed or encrypted body: the message's
@@ -173,34 +237,81 @@ pub(crate) async fn perform_send(
     creds: &SendCredentials,
     job: SendJob,
 ) -> Result<String, AppError> {
-    // The transport of the From identity (Settings → Identities → Send
-    // through), else the configured server with the user's own login.
-    let identity_creds = crate::smtp::identity::credentials(
-        db_pool_manager,
-        &creds.user_hash,
-        job.from_identity_id,
-        &creds.email,
-        config,
-        crate::fetch::global().map(|f| f.as_ref()),
-    )
-    .await?;
-    let smtp_creds = match identity_creds {
-        Some(c) => c,
-        // Never the configured server for a login to another one.
-        None => transport
-            .smtp_login(config, &creds.imap, creds.smtp.as_ref(), &creds.email, &creds.password)
-            .ok_or_else(|| AppError::ServiceUnavailable("SMTP server not configured".to_string()))?,
+    send_and_keep(config, transport, smtp_client, imap_client, db_pool_manager, creds, job).await.map(|s| s.message_id)
+}
+
+/// An AI agent (MCP) never sends as a shared mailbox's address: refused
+/// (403 `SHARED_MAILBOX_READ_ONLY`) before anything is sent or queued.
+pub(crate) async fn refuse_shared_for_agent(session: &SessionState, db_pool_manager: &db::pool::DbPoolManager, identity_id: Option<i64>) -> Result<(), AppError> {
+    let Some(id) = identity_id.filter(|_| session.is_agent()) else { return Ok(()) };
+    let identity = db::pool::with_user_db(db_pool_manager, &session.user_hash, move |conn| db::identities::get_identity(conn, id))
+        .await
+        .map_err(AppError::InternalError)?;
+    if identity.is_some_and(|i| i.shared_mailbox_id.is_some()) {
+        return Err(crate::shared_mailbox::forbidden(
+            crate::error::codes::SHARED_MAILBOX_READ_ONLY,
+            "AI agents cannot send as a shared mailbox",
+        ));
+    }
+    Ok(())
+}
+
+/// A message sent: its Message-ID, and where its copy in the Sent folder
+/// went when the server said (APPENDUID).
+pub(crate) struct Sent {
+    pub message_id: String,
+    pub copy: Option<db::follow_up::SentCopy>,
+}
+
+/// [`perform_send`], also telling where the Sent copy went.
+pub(crate) async fn send_and_keep(
+    config: &AppConfig,
+    transport: &MailTransport,
+    smtp_client: &Arc<dyn SmtpClient>,
+    imap_client: &Arc<dyn ImapClient>,
+    db_pool_manager: &db::pool::DbPoolManager,
+    creds: &SendCredentials,
+    job: SendJob,
+) -> Result<Sent, AppError> {
+    let identity = match job.from_identity_id {
+        Some(identity_id) => Some(
+            db::pool::with_user_db(db_pool_manager, &creds.user_hash, move |conn| db::identities::get_identity(conn, identity_id))
+                .await
+                .map_err(AppError::InternalError)?
+                .ok_or_else(|| AppError::NotFound("Identity not found".to_string()))?,
+        ),
+        None => None,
+    };
+    // A shared mailbox's address: only for a member who may send now,
+    // through the mailbox's own account (never the member's login).
+    let shared = identity.as_ref().and_then(|i| i.shared_mailbox_id.map(|id| (id, i.email.clone())));
+    let smtp_creds = if let Some((mailbox_id, email)) = &shared {
+        crate::shared_mailbox::send_credentials_now(db_pool_manager, config, *mailbox_id, &creds.email, email).await?
+    } else {
+        // The transport of the From identity (Settings → Identities → Send
+        // through), else the configured server with the user's own login.
+        let identity_creds = crate::smtp::identity::credentials(
+            db_pool_manager,
+            &creds.user_hash,
+            job.from_identity_id,
+            &creds.email,
+            config,
+            crate::fetch::global().map(|f| f.as_ref()),
+        )
+        .await?;
+        match identity_creds {
+            Some(c) => c,
+            // Never the configured server for a login to another one.
+            None => transport
+                .smtp_login(config, &creds.imap, creds.smtp.as_ref(), &creds.email, &creds.password)
+                .await?
+                .ok_or_else(|| AppError::ServiceUnavailable("SMTP server not configured".to_string()))?,
+        }
     };
 
     // Resolve the From address: use identity if specified, else session email.
     let mut reply_to = None;
-    let from_address = if let Some(identity_id) = job.from_identity_id {
-        let identity = db::pool::with_user_db(db_pool_manager, &creds.user_hash, move |conn| {
-            db::identities::get_identity(conn, identity_id)
-        })
-        .await
-        .map_err(AppError::InternalError)?
-        .ok_or_else(|| AppError::NotFound("Identity not found".to_string()))?;
+    let from_address = if let Some(identity) = identity {
         reply_to = Some(identity.reply_to.trim().to_string()).filter(|r| !r.is_empty());
         if identity.display_name.is_empty() {
             identity.email
@@ -212,7 +323,8 @@ pub(crate) async fn perform_send(
     };
 
     // OpenPGP: the client's signed or encrypted body already holds the HTML,
-    // inline images and attachments, so they are not read into memory again.
+    // inline images and attachments, so they are not read into memory again
+    // (inline PGP: its text and files are in the request too).
     let (html_body, attachments) = if job.pgp.is_some() {
         (None, vec![])
     } else {
@@ -236,16 +348,24 @@ pub(crate) async fn perform_send(
         pgp: job.pgp,
         calendar: job.calendar,
     };
+    let message = inline_pgp_message(message).map_err(AppError::BadRequest)?;
 
     // Send via SMTP.
     let message_id = smtp_client
         .send_message(&smtp_creds, &message)
         .await
         .map_err(send_error)?;
+    db_pool_manager.stats().sent_message(&creds.user_hash, &message);
+    if let Some((mailbox_id, _)) = &shared {
+        crate::shared_mailbox::record_send_now(db_pool_manager, *mailbox_id, &creds.email, &message.subject).await;
+    }
 
     // Best-effort: append a copy to the Sent folder via IMAP.
-    // Don't fail the send if this fails.
-    {
+    // Don't fail the send if this fails. Invitations, updates and
+    // cancellations Rave sends for the user's calendar get none (calendar
+    // programs keep none either; the event shows what was sent).
+    let mut copy = None;
+    if !crate::calendar::scheduling::is_organizer_message(message.calendar.as_deref()) {
         let imap_creds = creds.imap_login();
 
         match build_rfc822_bytes(&message, &message_id) {
@@ -255,22 +375,31 @@ pub(crate) async fn perform_send(
             Ok(rfc822_bytes) => {
                 // Look up the actual Sent folder name from the cached folder list.
                 // Hardcoding "Sent" fails when the server uses a different name.
-                let sent_folder = db::pool::with_user_db(db_pool_manager, &creds.user_hash, |conn| {
-                    Ok(db::folders::find_folder_by_attribute(conn, "\\Sent").ok().flatten())
-                })
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "Sent".to_string());
+                // A shared mailbox's send: its own Sent.
+                let shared_sent = shared
+                    .as_ref()
+                    .and_then(|(id, _)| crate::shared_mailbox::names::root_by_id(*id))
+                    .map(|root| root.special(crate::shared_mailbox::Kind::Sent));
+                let sent_folder = match shared_sent {
+                    Some(folder) => folder,
+                    None => db::pool::with_user_db(db_pool_manager, &creds.user_hash, |conn| {
+                        Ok(db::folders::find_folder_by_attribute(conn, "\\Sent").ok().flatten())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "Sent".to_string()),
+                };
 
                 match imap_client
-                    .append_message(&imap_creds, &sent_folder, &rfc822_bytes, &["\\Seen"], None)
+                    .append_located(&imap_creds, &sent_folder, &rfc822_bytes, &["\\Seen"])
                     .await
                 {
                     Err(e) => {
                         tracing::warn!(error = %e, folder = %sent_folder, "Failed to append sent message to IMAP Sent folder");
                     }
-                    Ok(_) => {
+                    Ok(at) => {
+                        copy = at.map(|(uid_validity, uid)| db::follow_up::SentCopy { folder: sent_folder.clone(), uid, uid_validity });
                         // Invalidate the Sent folder cache so the next list_messages
                         // is forced to re-check IMAP rather than returning stale 0.
                         let _ = db::pool::with_user_db(db_pool_manager, &creds.user_hash, {
@@ -278,6 +407,9 @@ pub(crate) async fn perform_send(
                             move |conn| db::folders::invalidate_folder_freshness(conn, &sent_folder)
                         })
                         .await;
+                        // Have the sync cache the copy now (and announce
+                        // Sent), so Sent lists it as soon as the send is done.
+                        crate::realtime::worker::ring_after_append(&creds.user_hash);
                     }
                 }
             }
@@ -289,7 +421,7 @@ pub(crate) async fn perform_send(
         cleanup_draft(config, db_pool_manager, creds, draft_id, imap_client).await;
     }
 
-    Ok(message_id)
+    Ok(Sent { message_id, copy })
 }
 
 /// A failed SMTP submission, with a code for the client to translate.
@@ -335,6 +467,15 @@ pub struct PgpSendRequest {
     /// Sign: the first MIME part exactly as signed (RFC 3156), sent as it is.
     #[serde(default)]
     pub signed_part: Option<String>,
+    /// Inline PGP instead of PGP/MIME: the message is sent as plain text,
+    /// `ciphertext` (encrypt) or `signature` (sign: the whole
+    /// cleartext-signed text) as its text, `files` as its attachments.
+    #[serde(default)]
+    pub inline: bool,
+    /// Inline PGP: the attachments as they go (`name.pgp`, or files and
+    /// their `name.sig`), in place of the draft's.
+    #[serde(default)]
+    pub files: Vec<PgpInlineFile>,
 }
 
 /// Shared request body for both `POST /api/messages/send` (immediate) and
@@ -367,6 +508,19 @@ pub struct SendRequest {
     /// absent or null means the usual undo-send delay.
     #[serde(default)]
     pub send_at: Option<String>,
+    /// "Remind me if no reply in N days" (1 to `follow_up::MAX_DAYS`): the
+    /// message comes back to the inbox when nobody has replied by then.
+    #[serde(default)]
+    pub follow_up_days: Option<i64>,
+}
+
+/// The follow-up reminder's days, checked.
+pub(crate) fn follow_up_days(days: Option<i64>) -> Result<Option<i64>, AppError> {
+    match days {
+        None => Ok(None),
+        Some(d) if (1..=crate::follow_up::MAX_DAYS).contains(&d) => Ok(Some(d)),
+        Some(_) => Err(AppError::BadRequest(format!("follow_up_days must be 1 to {}", crate::follow_up::MAX_DAYS))),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -393,9 +547,11 @@ pub async fn send_message_handler(
 ) -> Result<Response, AppError> {
     clean_recipients(&mut req);
     validate_send_request(&req)?;
+    refuse_shared_for_agent(&session, &db_pool_manager, req.from_identity_id).await?;
     let draft_id = normalize_optional_draft_id(req.draft_id.as_deref())?;
 
     let pgp = req.pgp.take().map(resolve_pgp_params).transpose()?;
+    let follow_up_days = follow_up_days(req.follow_up_days)?;
 
     // A draft also queued in the Outbox ("Send later") goes only once.
     if let Some(d) = draft_id.clone() {
@@ -415,6 +571,7 @@ pub async fn send_message_handler(
     }
 
     let creds = SendCredentials::for_session(&session);
+    let follow_up = follow_up_days.map(|days| (days, req.subject.clone(), req.in_reply_to.clone(), req.references.clone()));
     let job = SendJob {
         to: req.to,
         cc: req.cc,
@@ -430,7 +587,21 @@ pub async fn send_message_handler(
         calendar: None,
     };
 
-    let message_id = perform_send(&config, &transport, &smtp_client, &imap_client, &db_pool_manager, &creds, job).await?;
+    let Sent { message_id, copy } = send_and_keep(&config, &transport, &smtp_client, &imap_client, &db_pool_manager, &creds, job).await?;
+
+    if let Some((days, subject, in_reply_to, references)) = follow_up {
+        let mid = message_id.clone();
+        let saved = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+            let now = chrono::Utc::now().timestamp();
+            let thread = db::messages::compute_thread_id(Some(&mid), in_reply_to.as_deref(), references.as_deref());
+            db::follow_up::add_sent(conn, &db::follow_up::SentFollowUp { message_id: &mid, thread_id: thread.as_deref(), subject: &subject, days, sent_at: now, remind_at: now + days * db::follow_up::DAY, copy: copy.as_ref() }, now).map(|_| ())
+        })
+        .await;
+        match saved {
+            Ok(()) => db_pool_manager.stats().bump(&session.user_hash, crate::internal_stats::Key::FollowUps),
+            Err(e) => tracing::warn!(error = %e, "Follow-up: could not save the reminder"),
+        }
+    }
 
     Ok(Json(SendResponse {
         status: "sent".to_string(),
@@ -843,6 +1014,24 @@ pub(crate) fn build_rfc822_bytes(message: &SendableMessage, message_id: &str) ->
     Ok(email.formatted())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::post;
+
+    Routes::new()
+        // A signed or encrypted message carries its attachments in the request.
+        .route(
+            "/messages/send",
+            post(send_message_handler).layer(axum::extract::DefaultBodyLimit::max(PGP_REQUEST_LIMIT)),
+        )
+        .demo(Method::POST, Demo::Send)
+        .route("/messages/pgp-body", post(pgp_body_handler))
+        .authed()
+}
+
 #[cfg(test)]
 mod signed_part_tests {
     use super::*;
@@ -920,6 +1109,8 @@ mod signed_part_tests {
             ciphertext: None,
             micalg: Some("pgp-sha512".into()),
             signed_part: part.map(str::to_string),
+            inline: false,
+            files: vec![],
         })
     }
 
@@ -941,6 +1132,8 @@ mod signed_part_tests {
             ciphertext: Some("-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n".into()),
             micalg: None,
             signed_part: None,
+            inline: false,
+            files: vec![],
         })
         .unwrap();
         for pgp in [encrypt, sign(Some(PART)).unwrap()] {
@@ -965,7 +1158,162 @@ mod signed_part_tests {
         assert_eq!(parsed.body_text(0).unwrap().trim_end(), message.text_body.trim_end());
     }
 
+    #[test]
+    fn a_signature_of_an_older_client_keeps_the_text_after_a_line_starting_with_dashes() {
+        for text in [
+            "Hello Bob\n\n-----Original Message-----\nFrom: alice@example.com\n\nHi\n-- \nAlice",
+            "Grüße, Bob\n-- \nAlice\n--\nexample.com",
+        ] {
+            let message = SendableMessage { text_body: text.into(), ..with_recipients(sign(None).unwrap()) };
+            let out = build_rfc822_bytes(&message, "<id@example.com>").unwrap();
+            let parsed = mail_parser::MessageParser::default().parse(&out).unwrap();
+            let got = parsed.body_text(0).unwrap().replace("\r\n", "\n");
+            assert_eq!(got.trim_end(), text, "{}", String::from_utf8_lossy(&out));
+        }
+    }
+
     const PART: &str = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20\r\nworld";
+
+    const ARMORED: &str = "-----BEGIN PGP MESSAGE-----\n\nwV4DAAAAAAAAAAASAQdAabc=\n=AbCd\n-----END PGP MESSAGE-----\n";
+    const CLEARTEXT: &str = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nGrüße aus Köln\n- From here on\n- -- \nAnna\n-----BEGIN PGP SIGNATURE-----\n\nwnUEARYKAB0WIQ=\n=XyZ1\n-----END PGP SIGNATURE-----\n";
+
+    fn b64(data: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    fn inline(mode: &str, text: &str, files: Vec<PgpInlineFile>) -> Result<PgpSendParams, AppError> {
+        resolve_pgp_params(PgpSendRequest {
+            mode: mode.into(),
+            signature: (mode == "sign").then(|| text.to_string()),
+            ciphertext: (mode == "encrypt").then(|| text.to_string()),
+            micalg: None,
+            signed_part: None,
+            inline: true,
+            files,
+        })
+    }
+
+    fn file(name: &str, content_type: &str, data: &[u8]) -> PgpInlineFile {
+        PgpInlineFile { filename: name.into(), content_type: content_type.into(), data: b64(data) }
+    }
+
+    /// The message as it goes: converted, built and read back as a receiver would.
+    fn sent(pgp: PgpSendParams) -> (String, Vec<(String, String, Vec<u8>)>) {
+        let message = inline_pgp_message(with_recipients(pgp)).unwrap();
+        assert!(message.pgp.is_none(), "inline PGP is a plain message");
+        let raw = build_rfc822_bytes(&message, "<id@provider.example>").unwrap();
+        let out = String::from_utf8_lossy(&raw).to_string();
+        for not_there in ["multipart/encrypted", "multipart/signed", "text/html", "logo.png", "notes.txt", "Weiter.eml"] {
+            assert!(!out.contains(not_there), "{not_there}: {out}");
+        }
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let text = parsed.body_text(0).unwrap().replace("\r\n", "\n");
+        let files = parsed
+            .attachments()
+            .map(|a| {
+                use mail_parser::MimeHeaders;
+                let ct = a.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or(""))).unwrap_or_default();
+                (a.attachment_name().unwrap_or("").to_string(), ct, a.contents().to_vec())
+            })
+            .collect();
+        (text, files)
+    }
+
+    #[test]
+    fn inline_encryption_sends_the_armored_text_as_plain_text_and_each_file_as_pgp() {
+        let encrypted = [0x85, 0x01, 0x0c, 0x03, 0xff, 0x00, 0x7f];
+        let pgp = inline("encrypt", ARMORED, vec![file("Bericht.pdf.pgp", "application/octet-stream", &encrypted)]).unwrap();
+        let (text, files) = sent(pgp);
+        assert_eq!(text.trim_end(), ARMORED.trim_end());
+        assert_eq!(files, vec![("Bericht.pdf.pgp".to_string(), "application/octet-stream".to_string(), encrypted.to_vec())]);
+    }
+
+    #[test]
+    fn inline_signing_sends_the_cleartext_unchanged_with_the_files_and_their_signatures() {
+        let pdf = b"%PDF-1.4\n\xff\x00".to_vec();
+        let sig = b"-----BEGIN PGP SIGNATURE-----\n\nwnUE\n-----END PGP SIGNATURE-----\n".to_vec();
+        let pgp = inline(
+            "sign",
+            CLEARTEXT,
+            vec![file("Bericht.pdf", "application/pdf", &pdf), file("Bericht.pdf.sig", "application/pgp-signature", &sig)],
+        )
+        .unwrap();
+        let (text, files) = sent(pgp);
+        // Byte for byte (UTF-8, the dash-escaped lines): what the signature covers.
+        assert_eq!(text.trim_end(), CLEARTEXT.trim_end());
+        assert_eq!(
+            files,
+            vec![
+                ("Bericht.pdf".to_string(), "application/pdf".to_string(), pdf),
+                ("Bericht.pdf.sig".to_string(), "application/pgp-signature".to_string(), sig),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_text_part_of_inline_pgp_is_text_plain_in_utf8() {
+        let message = inline_pgp_message(with_recipients(inline("sign", CLEARTEXT, vec![]).unwrap())).unwrap();
+        let out = String::from_utf8(build_rfc822_bytes(&message, "<id@provider.example>").unwrap()).unwrap();
+        let ct = out.lines().find(|l| l.to_ascii_lowercase().starts_with("content-type: text/plain")).unwrap_or("");
+        assert!(ct.to_ascii_lowercase().contains("charset=utf-8"), "{out}");
+    }
+
+    #[test]
+    fn inline_pgp_needs_armored_text_and_good_files() {
+        assert!(inline("encrypt", "Hello in the clear", vec![]).is_err());
+        assert!(inline("sign", ARMORED, vec![]).is_err(), "sign takes a cleartext signature");
+        assert!(inline("encrypt", CLEARTEXT, vec![]).is_err());
+        assert!(inline("encrypt", ARMORED, vec![PgpInlineFile { filename: "a.pgp".into(), content_type: "application/octet-stream".into(), data: "not base64!".into() }]).is_err());
+        assert!(inline("encrypt", ARMORED, vec![file("", "application/octet-stream", b"x")]).is_err());
+        assert!(inline("encrypt", ARMORED, vec![file("a\r\nb.pgp", "application/octet-stream", b"x")]).is_err());
+        assert!(inline("encrypt", ARMORED, vec![file("a.pgp", "not a type", b"x")]).is_err());
+        // Files belong to inline PGP only (PGP/MIME has them in its body).
+        let mime = resolve_pgp_params(PgpSendRequest {
+            mode: "encrypt".into(),
+            signature: None,
+            ciphertext: Some(ARMORED.into()),
+            micalg: None,
+            signed_part: None,
+            inline: false,
+            files: vec![file("a.pgp", "application/octet-stream", b"x")],
+        });
+        assert!(mime.is_err());
+    }
+
+    #[test]
+    fn pgp_mime_is_not_touched_by_the_inline_conversion() {
+        let encrypt = resolve_pgp_params(PgpSendRequest {
+            mode: "encrypt".into(),
+            signature: None,
+            ciphertext: Some(ARMORED.into()),
+            micalg: None,
+            signed_part: None,
+            inline: false,
+            files: vec![],
+        })
+        .unwrap();
+        for pgp in [encrypt, sign(Some(PART)).unwrap()] {
+            let message = inline_pgp_message(with_recipients(pgp)).unwrap();
+            assert!(message.pgp.is_some());
+            assert_eq!(message.attachments.len(), 4);
+            let after = String::from_utf8(build_rfc822_bytes(&message, "<id@provider.example>").unwrap()).unwrap();
+            assert!(after.contains("multipart/encrypted") || after.contains("multipart/signed"), "{after}");
+        }
+    }
+
+    #[test]
+    fn queued_inline_pgp_reads_back_from_the_outbox() {
+        let pgp = inline("encrypt", ARMORED, vec![file("a.txt.pgp", "application/octet-stream", b"\x85\x01")]).unwrap();
+        let json = serde_json::to_string(&pgp).unwrap();
+        let back: PgpSendParams = serde_json::from_str(&json).unwrap();
+        assert!(back.inline);
+        assert_eq!(back.files.len(), 1);
+        // Queued before inline PGP: PGP/MIME, as it was.
+        let old: PgpSendParams =
+            serde_json::from_str(r#"{"mode":"encrypt","signature":null,"ciphertext":"x","micalg":"pgp-sha256"}"#).unwrap();
+        assert!(!old.inline && old.files.is_empty());
+    }
 
     #[test]
     fn a_signed_part_is_kept_as_it_is() {
@@ -1027,6 +1375,8 @@ mod signed_part_tests {
             ciphertext: Some("ct".into()),
             micalg: None,
             signed_part: Some("anything".into()),
+            inline: false,
+            files: vec![],
         })
         .unwrap();
         assert_eq!(p.signed_part, None);

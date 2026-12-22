@@ -40,6 +40,12 @@ const DEFAULT_MAX_SERVE_MB: u64 = 200;
 pub const MAX_UPLOAD: usize = 50 * 1024 * 1024;
 /// The largest thumbnail the web app may send with a file.
 pub const MAX_THUMBNAIL: usize = 1024 * 1024;
+/// A list's thumbnail asked of the homeserver: this square, cropped (a
+/// 32 px slot, twice for sharp screens).
+pub const LIST_THUMB: u32 = 64;
+/// The homeserver's crop for a tile of Files' grid (the tiles are up to
+/// about 160 CSS px wide).
+pub const GRID_THUMB: u32 = 320;
 /// The largest sender's thumbnail (`info.thumbnail_url`) fetched.
 const MAX_THUMB_FILE: u64 = 5 * 1024 * 1024;
 /// Files whose served size was checked, kept for [`SIZE_CHECKED_TTL`] (at
@@ -433,6 +439,46 @@ pub async fn fetch(client: &Client, msgtype: &str, content: &Value, thumbnail: b
     let src = source(content).ok_or(FetchError::NotFound)?;
     let data = file_capped(client, src, max_serve_bytes()).await?;
     Ok((data, declared))
+}
+
+/// A small thumbnail of a picture or video for a list (Files' *Chat
+/// files*): the sender's thumbnail (decrypted in an encrypted room), else for
+/// a plain picture the homeserver's `side` px crop ([`LIST_THUMB`] for a
+/// row, [`GRID_THUMB`] for a tile of the grid). Never the
+/// original, and only a raster image ([`sniff_image`]); with `jpeg_only`
+/// (a HEIC original) only a JPEG. Else [`FetchError::NotFound`], and the
+/// list shows the file's icon.
+pub async fn fetch_list_thumbnail(client: &Client, msgtype: &str, content: &Value, jpeg_only: bool, side: u32) -> Result<(Vec<u8>, &'static str), FetchError> {
+    use matrix_sdk::ruma::api::client::media::get_content_thumbnail::v3::Method;
+    let fit = |data: &[u8]| sniff_image(data).filter(|t| !jpeg_only || *t == "image/jpeg");
+    if !matches!(msgtype, "m.image" | "m.video") {
+        return Err(FetchError::NotFound);
+    }
+    if let Some(src) = thumbnail_source(content) {
+        match file_capped(client, src, MAX_THUMB_FILE).await {
+            Ok(data) => {
+                if let Some(t) = fit(&data) {
+                    return Ok((data, t));
+                }
+            }
+            Err(e) => tracing::debug!(error = ?e, "Matrix: list thumbnail"),
+        }
+    }
+    if msgtype == "m.image"
+        && let Some(src @ MediaSource::Plain(_)) = source(content)
+    {
+        let settings = MediaThumbnailSettings::with_method(Method::Crop, UInt::from(side), UInt::from(side));
+        let req = MediaRequestParameters { source: src, format: MediaFormat::Thumbnail(settings) };
+        match client.media().get_media_content(&req, true).await {
+            Ok(data) => {
+                if let Some(t) = fit(&data) {
+                    return Ok((data, t));
+                }
+            }
+            Err(e) => tracing::debug!(error = %e, "Matrix: list server thumbnail"),
+        }
+    }
+    Err(FetchError::NotFound)
 }
 
 /// An avatar (`mxc://` URI, plain media) as a `size`×`size` thumbnail,

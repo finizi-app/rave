@@ -173,3 +173,34 @@ pub async fn remove_member_handler(
         Err(AppError::NotFound("Member not found in group".to_string()))
     }
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, put, delete};
+
+    Routes::new()
+        .route(
+            "/contact-groups",
+            get(list_groups_handler).post(create_group_handler),
+        )
+        .demo_capped(Method::POST, Demo::Write, "contact_groups", 20)
+        .route(
+            "/contact-groups/{id}",
+            put(update_group_handler).delete(delete_group_handler),
+        )
+        .demo(Method::PUT, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        .route(
+            "/contact-groups/{id}/members",
+            get(list_members_handler).post(add_member_handler),
+        )
+        .demo_capped(Method::POST, Demo::Write, "contact_group_members", 300)
+        .route(
+            "/contact-groups/{id}/members/{contact_id}",
+            delete(remove_member_handler),
+        )
+        .demo(Method::DELETE, Demo::Write)
+        .authed()
+}

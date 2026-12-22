@@ -60,6 +60,8 @@ pub const CHAT_OWNER_FILE: &str = "matrix-owner";
 #[derive(Clone)]
 pub struct UserServices {
     pub data_dir: String,
+    /// `FILES_DIR`, when set: the user's files are in `FILES_DIR/<user>`.
+    pub files_dir: Option<String>,
     pub store: Arc<SessionStore>,
     pub db_pool_manager: Arc<DbPoolManager>,
     pub search_engine: Arc<SearchEngine>,
@@ -76,6 +78,7 @@ impl UserServices {
     pub fn from_app(svc: &crate::routes::AppServices) -> Self {
         Self {
             data_dir: svc.config.data_dir.clone(),
+            files_dir: svc.config.files_dir().map(str::to_string),
             store: svc.store.clone(),
             db_pool_manager: svc.db_pool_manager.clone(),
             search_engine: svc.search_engine.clone(),
@@ -151,6 +154,11 @@ pub async fn shutdown_user(ctx: &UserServices, user_hash: &str) -> ShutdownRepor
         Ok(n) => report.app_tokens = n,
         Err(e) => tracing::warn!(error = %e, "Shutdown: could not revoke the app tokens"),
     }
+    // Files' links and shares, and calendar shares, stay: a reset, a disable
+    // or a LOGIN_CASE move is not the user gone (a disabled owner's links do
+    // not answer and their shared calendars show as unavailable, see
+    // `files::sharing::owner_active`). They go with the data, in
+    // `delete_user_data`.
 
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
     tasks.extend(ctx.sync_worker_manager.stop(user_hash));
@@ -239,7 +247,9 @@ pub(super) async fn close_pool(db_pool_manager: &DbPoolManager, user_hash: &str)
 }
 
 /// Shut the user down and delete `DATA_DIR/<user_hash>`: their database,
-/// search index, cached images and attachments. Their mail on the mail
+/// search index, cached images and attachments, and their files in
+/// `FILES_DIR/<user_hash>` when that is set ([`remove_user_dirs`]: whole
+/// or not at all). Their mail on the mail
 /// server and their row in the server database are not touched. The user's
 /// files stay off limits until they sign in again (a new, empty Rave).
 #[allow(dead_code)] // for the administration routes
@@ -263,16 +273,17 @@ pub async fn delete_user_data(ctx: &UserServices, user_hash: &str) -> Result<Shu
     if !gate.begin_delete(user_hash) {
         return Err("This user's data is already being deleted".to_string());
     }
+    ctx.db_pool_manager.stats().forget(user_hash);
     // Opened again between the shutdown and the gate (a timer, a request
     // that was under way): close it once more, now for good.
     close_search_index(ctx, user_hash).await;
     close_pool(&ctx.db_pool_manager, user_hash).await;
 
-    let (data_dir, user) = (ctx.data_dir.clone(), user_hash.to_string());
-    let removed = tokio::task::spawn_blocking(move || remove_user_dir(Path::new(&data_dir), &user))
-        .await
-        .map_err(|e| format!("Removing the data failed: {e}"))
-        .and_then(|r| r);
+    let (data_dir, files_dir, user) = (ctx.data_dir.clone(), ctx.files_dir.clone(), user_hash.to_string());
+    let removed = tokio::task::spawn_blocking(move || remove_user_dirs(Path::new(&data_dir), files_dir.as_deref().map(Path::new), &user))
+    .await
+    .map_err(|e| format!("Removing the data failed: {e}"))
+    .and_then(|r| r);
     if removed.is_err() && std::fs::symlink_metadata(Path::new(&ctx.data_dir).join(user_hash)).is_ok() {
         // Still there under the user's name: back to closed, so signing in
         // works (a deleted mark over it would refuse that).
@@ -281,40 +292,136 @@ pub async fn delete_user_data(ctx: &UserServices, user_hash: &str) -> Result<Shu
         gate.end_delete(user_hash);
     }
     removed?;
+    // The data is gone for good: the user's public links, the shares they
+    // made and those made with them go with it.
+    let hash = user_hash.to_string();
+    if let Err(e) = db::server::with_server_db(&ctx.server_db, move |c| crate::files::sharing::forget_user(c, &hash)).await {
+        tracing::warn!(error = %e, "Could not remove a deleted user's file links and shares");
+    }
+    // The calendars they shared go for their members (no transfer yet), and
+    // they leave the calendars shared with them (logged for those owners).
+    let hash = user_hash.to_string();
+    let now = chrono::Utc::now().timestamp();
+    if let Err(e) = db::server::with_server_db(&ctx.server_db, move |c| crate::calendar::sharing::forget_user(c, &hash, now)).await {
+        tracing::warn!(error = %e, "Could not remove a deleted user's calendar shares");
+    }
     crate::routes::relay_senders::forget(user_hash);
     tracing::info!("User data deleted");
     Ok(report)
 }
 
-/// Remove `data_dir/<user_hash>`: renamed out of the way first (one step,
-/// so no half-deleted directory is left under the user's name), then
-/// deleted. A symlink is refused, never followed.
-fn remove_user_dir(data_dir: &Path, user_hash: &str) -> Result<(), String> {
+/// The prefix of a user's directory renamed aside to be deleted
+/// (`.`-prefixed: not a user directory to anything that scans the parent).
+const DELETING: &str = ".deleting-";
+
+/// Remove `DATA_DIR/<user_hash>` and, with `FILES_DIR`, `FILES_DIR/<user_hash>`:
+/// both are renamed out of the way first (the files first, moved back if
+/// the second rename fails), so the user is either whole or gone under
+/// their name, never left with rows and no files; then both are deleted.
+/// What a failed deletion leaves (`.deleting-*`) goes at the next start
+/// ([`sweep_leftovers`]). A `FILES_DIR` that is not there while this
+/// `DATA_DIR` keeps files in one (the share not mounted) stops the delete:
+/// the user's files there would otherwise stay with no record of them.
+fn remove_user_dirs(data_dir: &Path, files_dir: Option<&Path>, user_hash: &str) -> Result<(), String> {
+    let files = match files_dir {
+        Some(f) => {
+            let aside = move_aside(f, user_hash).map_err(|e| format!("{e} (in FILES_DIR)"))?;
+            if aside.is_none()
+                && crate::files::marker::data_dir_marked(data_dir)
+                && let Err(p) = crate::files::marker::status(data_dir, Some(f))
+            {
+                // Nothing under the user's name: fine when FILES_DIR is
+                // there and this DATA_DIR's, not when the share is away.
+                return Err(format!("The user's files in FILES_DIR cannot be reached, so nothing was deleted: {}", p.log_message()));
+            }
+            aside
+        }
+        None => None,
+    };
+    let data = match move_aside(data_dir, user_hash) {
+        Ok(d) => d,
+        Err(e) => {
+            if let (Some(aside), Some(f)) = (&files, files_dir)
+                && let Err(back) = std::fs::rename(aside, f.join(user_hash))
+            {
+                tracing::error!(error = %back, "Could not move the user's files in FILES_DIR back after a failed delete");
+            }
+            return Err(e);
+        }
+    };
+    // remove_dir_all removes symlinks inside without following them.
+    let mut result = Ok(());
+    for (doomed, what) in [(files, " (in FILES_DIR)"), (data, "")] {
+        if let Some(d) = doomed
+            && let Err(e) = std::fs::remove_dir_all(&d)
+        {
+            tracing::warn!(error = %e, dir = %d.display(), "A deleted user's data could not be removed entirely; it goes at the next start");
+            result = Err(format!("Cannot delete the user's data{what}: {e}"));
+        }
+    }
+    result
+}
+
+/// Rename `dir/<user_hash>` aside (`.deleting-<user>-<nonce>`); `None` when
+/// it is not there. A symlink is refused, never followed.
+fn move_aside(dir: &Path, user_hash: &str) -> Result<Option<std::path::PathBuf>, String> {
     if !db::pool::valid_user_hash(user_hash) {
         return Err("Not a user".to_string());
     }
-    let dir = data_dir.join(user_hash);
-    let meta = match std::fs::symlink_metadata(&dir) {
+    let src = dir.join(user_hash);
+    let meta = match std::fs::symlink_metadata(&src) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("Cannot read the user's directory: {e}")),
     };
     if !meta.file_type().is_dir() {
         return Err("The user's data is not a plain directory; left as it is".to_string());
     }
-    // `.`-prefixed: not a user directory to anything that scans DATA_DIR.
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let doomed = data_dir.join(format!(".deleting-{user_hash}-{nonce}"));
-    std::fs::rename(&dir, &doomed).map_err(|e| format!("Cannot move the user's directory aside: {e}"))?;
-    // remove_dir_all removes symlinks inside without following them.
-    std::fs::remove_dir_all(&doomed).map_err(|e| format!("Cannot delete the user's data: {e}"))
+    let doomed = dir.join(format!("{DELETING}{user_hash}-{nonce}"));
+    std::fs::rename(&src, &doomed).map_err(|e| format!("Cannot move the user's directory aside: {e}"))?;
+    Ok(Some(doomed))
+}
+
+/// At start: remove what deletions that failed half-way left
+/// (`.deleting-*` in `DATA_DIR` and `FILES_DIR`) and what a `files-move`
+/// that stopped left in `FILES_DIR` (`.moving-*`; the old copy is whole).
+/// Only while this process holds `DATA_DIR/rave.lock` (no `files-move`
+/// beside it), and in `FILES_DIR` only when it is this `DATA_DIR`'s.
+/// Returns how many.
+pub fn sweep_leftovers(data_dir: &Path, files_dir: Option<&Path>) -> usize {
+    let sweep = |dir: &Path, prefixes: &[&str]| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|e| e.file_name().to_str().is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p))))
+            .filter(|e| match std::fs::remove_dir_all(e.path()) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(error = %err, dir = %e.path().display(), "Could not remove a leftover");
+                    false
+                }
+            })
+            .count()
+    };
+    let mut n = sweep(data_dir, &[DELETING]);
+    if let Some(f) = files_dir
+        && matches!(crate::files::marker::status(data_dir, Some(f)), Ok(crate::files::marker::State::Matched))
+    {
+        n += sweep(f, &[DELETING, ".moving-"]);
+    }
+    n
 }
 
 /// Move `data_dir/<from>` to `data_dir/<to>` (LOGIN_CASE=lower: an older
-/// directory named by the login as typed becomes the lower-case one). Both
-/// must be user hashes; `from` a plain directory (a symlink is refused, never
-/// followed) and `to` absent. One rename, so nothing is half moved.
-pub(crate) fn rename_user_dir(data_dir: &Path, from: &str, to: &str) -> Result<(), String> {
+/// directory named by the login as typed becomes the lower-case one), and
+/// `files_dir/<from>` with it when `FILES_DIR` is set (first, and moved back
+/// if the data directory cannot follow). Both must be user hashes; `from` a
+/// plain directory (a symlink is refused, never followed) and `to` absent.
+/// One rename each, so nothing is half moved.
+pub(crate) fn rename_user_dir(data_dir: &Path, files_dir: Option<&Path>, from: &str, to: &str) -> Result<(), String> {
     if !db::pool::valid_user_hash(from) || !db::pool::valid_user_hash(to) || from == to {
         return Err("Not a user".to_string());
     }
@@ -328,7 +435,25 @@ pub(crate) fn rename_user_dir(data_dir: &Path, from: &str, to: &str) -> Result<(
     if std::fs::symlink_metadata(&dst).is_ok() {
         return Err("The new directory exists already".to_string());
     }
-    std::fs::rename(&src, &dst).map_err(|e| format!("Cannot move the user's directory: {e}"))?;
+    // The files in FILES_DIR (none yet: nothing to move).
+    let files = files_dir.map(|f| (f.join(from), f.join(to))).filter(|(s, _)| std::fs::symlink_metadata(s).is_ok());
+    if let Some((fsrc, fdst)) = &files {
+        if !std::fs::symlink_metadata(fsrc).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err("The user's files in FILES_DIR are not a plain directory; left as they are".to_string());
+        }
+        if std::fs::symlink_metadata(fdst).is_ok() {
+            return Err("The new directory exists already in FILES_DIR".to_string());
+        }
+        std::fs::rename(fsrc, fdst).map_err(|e| format!("Cannot move the user's files in FILES_DIR: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&src, &dst) {
+        if let Some((fsrc, fdst)) = &files
+            && let Err(back) = std::fs::rename(fdst, fsrc)
+        {
+            tracing::error!(error = %back, "Could not move the user's files in FILES_DIR back after a failed move");
+        }
+        return Err(format!("Cannot move the user's directory: {e}"));
+    }
     note_chat_owner(&dst, from);
     Ok(())
 }
@@ -388,6 +513,7 @@ pub(crate) mod tests {
         let fetch = crate::fetch::fake::service(db_pool_manager.clone(), Default::default(), None);
         let ctx = UserServices {
             data_dir,
+            files_dir: None,
             store: Arc::new(store),
             search_engine: search_engine.clone(),
             sync_worker_manager: Arc::new(SyncWorkerManager::new(
@@ -471,6 +597,7 @@ pub(crate) mod tests {
             backfill_days: None,
             local_login: login.into(),
             deliver_folder: None,
+            mirror_deletes: None,
         };
         db::pool::with_user_db(&ctx.db_pool_manager, &user_hash, move |c| {
             crate::db::fetch_accounts::insert_account_sealed(c, &fields, |id| seal(id, b"secret"), 0)
@@ -561,6 +688,10 @@ pub(crate) mod tests {
         sign_in(&ctx, &store, ANNA).await;
         sign_in(&ctx, &store, BOB).await;
         start_everything(&ctx, ANNA).await;
+        // Her Files (blobs) go with the directory.
+        let blob = Path::new(&ctx.data_dir).join(&anna).join(crate::files::store::DIR).join("blobs/ab").join("ab".repeat(32));
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"x").unwrap();
 
         let report = delete_user_data(&ctx, &anna).await.unwrap();
         assert_eq!(report.sessions, 1);
@@ -582,6 +713,101 @@ pub(crate) mod tests {
         assert!(ctx.db_pool_manager.gate().reopen(&anna));
         provision_user_data(&ctx.data_dir, &anna).unwrap();
         db::pool::with_user_db(&ctx.db_pool_manager, &anna, |_| Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_users_files_in_files_dir_too() {
+        let Env { _tmp, mut ctx, anna, bob } = env();
+        let share = tempfile::tempdir().unwrap();
+        ctx.files_dir = Some(share.path().to_string_lossy().into_owned());
+        for u in [&anna, &bob] {
+            let blob = share.path().join(u).join("blobs/ab").join("ab".repeat(32));
+            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+            std::fs::write(&blob, b"x").unwrap();
+        }
+        delete_user_data(&ctx, &anna).await.unwrap();
+        assert!(!share.path().join(&anna).exists());
+        assert!(!Path::new(&ctx.data_dir).join(&anna).exists());
+        assert!(share.path().join(&bob).join("blobs").is_dir(), "Bob's stay");
+        assert!(std::fs::read_dir(share.path()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".deleting")));
+        // FILES_DIR in the way (a symlink in the user's place): nothing is
+        // deleted, the user stays whole.
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), share.path().join(&anna)).unwrap();
+        provision_user_data(&ctx.data_dir, &anna).unwrap();
+        assert!(ctx.db_pool_manager.gate().reopen(&anna));
+        assert!(delete_user_data(&ctx, &anna).await.unwrap_err().contains("FILES_DIR"));
+        assert!(Path::new(&ctx.data_dir).join(&anna).join("db.sqlite").exists());
+    }
+
+    /// Both directories go aside before either is deleted: a failure on the
+    /// second puts the first back (never rows without files). A share that
+    /// is away stops the delete rather than leave the files on it.
+    #[test]
+    fn a_delete_is_whole_or_not_at_all() {
+        let (data, share) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let u = hash_email("anna@example.com");
+        crate::files::marker::adopt(data.path(), share.path()).unwrap();
+        std::fs::create_dir_all(share.path().join(&u).join("blobs")).unwrap();
+        // DATA_DIR/<user> cannot be moved (not a plain directory).
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), data.path().join(&u)).unwrap();
+        assert!(remove_user_dirs(data.path(), Some(share.path()), &u).is_err());
+        assert!(share.path().join(&u).join("blobs").is_dir(), "the files are back under the user's name");
+        std::fs::remove_file(data.path().join(&u)).unwrap();
+        std::fs::create_dir(data.path().join(&u)).unwrap();
+
+        // The share not mounted (an empty mount point): refused, nothing deleted.
+        let empty = tempfile::tempdir().unwrap();
+        let err = remove_user_dirs(data.path(), Some(empty.path()), &u).unwrap_err();
+        assert!(err.contains("cannot be reached"), "{err}");
+        assert!(data.path().join(&u).is_dir());
+        // FILES_DIR never used by this DATA_DIR (no record): nothing to look for.
+        let other = tempfile::tempdir().unwrap();
+        let v = hash_email("bob@example.com");
+        std::fs::create_dir(other.path().join(&v)).unwrap();
+        remove_user_dirs(other.path(), Some(empty.path()), &v).unwrap();
+        assert!(!other.path().join(&v).exists());
+
+        remove_user_dirs(data.path(), Some(share.path()), &u).unwrap();
+        assert!(!data.path().join(&u).exists() && !share.path().join(&u).exists());
+    }
+
+    #[test]
+    fn leftovers_of_half_done_deletes_and_moves_go_at_start() {
+        let (data, share) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for d in [data.path().join(".deleting-ab-1/x"), share.path().join(".deleting-ab-2/blobs"), share.path().join(".moving-cd/blobs"), share.path().join("ef/blobs")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // Not this DATA_DIR's FILES_DIR (yet): only DATA_DIR's own.
+        assert_eq!(sweep_leftovers(data.path(), Some(share.path())), 1);
+        assert!(share.path().join(".moving-cd").exists());
+        crate::files::marker::adopt(data.path(), share.path()).unwrap();
+        assert_eq!(sweep_leftovers(data.path(), Some(share.path())), 2);
+        let left: Vec<_> = std::fs::read_dir(share.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert!(left.contains(&"ef".to_string()) && left.len() == 2, "{left:?}");
+    }
+
+    #[test]
+    fn a_move_takes_the_files_in_files_dir_along() {
+        let (data, share) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b, c) = (hash_email("Erik@example.com"), hash_email("erik@example.com"), hash_email("erik3@example.com"));
+        std::fs::create_dir_all(data.path().join(&a)).unwrap();
+        std::fs::create_dir_all(share.path().join(&a).join("blobs")).unwrap();
+        rename_user_dir(data.path(), Some(share.path()), &a, &b).unwrap();
+        assert!(data.path().join(&b).is_dir() && share.path().join(&b).join("blobs").is_dir());
+        assert!(!share.path().join(&a).exists());
+        // No files yet: only the data directory moves.
+        std::fs::remove_dir_all(share.path().join(&b)).unwrap();
+        rename_user_dir(data.path(), Some(share.path()), &b, &c).unwrap();
+        assert!(data.path().join(&c).is_dir() && !share.path().join(&c).exists());
+        // The data directory cannot follow: the files go back.
+        let (d, e) = (hash_email("Dora@example.com"), hash_email("dora@example.com"));
+        std::fs::create_dir_all(data.path().join(&d)).unwrap();
+        std::fs::create_dir_all(share.path().join(&d)).unwrap();
+        std::fs::write(data.path().join(&e), b"in the way").unwrap();
+        assert!(rename_user_dir(data.path(), Some(share.path()), &d, &e).is_err());
+        assert!(share.path().join(&d).is_dir() && !share.path().join(&e).exists());
     }
 
     #[tokio::test]
@@ -608,15 +834,15 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (a, b, c) = (hash_email("Erik@example.com"), hash_email("erik@example.com"), hash_email("erik2@example.com"));
         std::fs::create_dir_all(tmp.path().join(&a).join("matrix")).unwrap();
-        rename_user_dir(tmp.path(), &a, &b).unwrap();
+        rename_user_dir(tmp.path(), None, &a, &b).unwrap();
         assert_eq!(std::fs::read_to_string(tmp.path().join(&b).join(CHAT_OWNER_FILE)).unwrap(), a);
         // Moved again: still the first name.
-        rename_user_dir(tmp.path(), &b, &c).unwrap();
+        rename_user_dir(tmp.path(), None, &b, &c).unwrap();
         assert_eq!(std::fs::read_to_string(tmp.path().join(&c).join(CHAT_OWNER_FILE)).unwrap(), a);
         // Without chat data no file is written.
         let (d, e) = (hash_email("Dora@example.com"), hash_email("dora@example.com"));
         std::fs::create_dir_all(tmp.path().join(&d)).unwrap();
-        rename_user_dir(tmp.path(), &d, &e).unwrap();
+        rename_user_dir(tmp.path(), None, &d, &e).unwrap();
         assert!(!tmp.path().join(&e).join(CHAT_OWNER_FILE).exists());
     }
 }

@@ -54,7 +54,7 @@ export function SavedFilterChip({
       onTouchEnd={cancel}
       onTouchMove={cancel}
       className={cn(
-        "max-w-[12rem] rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
+        "max-w-[12rem] shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
         active ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:bg-accent hover:text-foreground",
       )}
     >

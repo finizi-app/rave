@@ -28,6 +28,7 @@ vi.mock("@/stores/useCalendarStore", () => ({
 vi.mock("@/stores/useUiStore", () => ({
   useUiStore: (selector: (s: { effectiveAnimationMode: string }) => unknown) => selector({ effectiveAnimationMode: "off" }),
 }));
+vi.mock("@/hooks/useOwnCalendars", () => ({ useOwnCalendarList: () => [], useSharedCalendarList: () => [] }));
 vi.mock("@/hooks/useGraphCalendars", () => ({ useGraphCalendars: () => ({ data: undefined }), graphOrigin: () => null }));
 vi.mock("@/hooks/useCalDavAccounts", () => ({ useCalDavAccounts: () => caldav }));
 vi.mock("@/hooks/useCalendar", () => ({

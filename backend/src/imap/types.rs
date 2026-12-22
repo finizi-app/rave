@@ -63,6 +63,10 @@ pub struct ImapMessageHeader {
     /// connected account mail was addressed to, `fetch::source`).
     #[serde(skip)]
     pub delivered_to: Vec<String>,
+    /// When the message arrived on the server (INTERNALDATE, Unix seconds),
+    /// `None` when not fetched.
+    #[serde(skip)]
+    pub arrived: Option<i64>,
 }
 
 /// Whether a message is PGP encrypted, signed, or both.
@@ -129,13 +133,25 @@ pub struct ImapAttachment {
 
 /// Parameters needed to establish an IMAP connection.
 /// Passed explicitly to every trait method so the trait stays stateless.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ImapCredentials {
     pub host: String,
     pub port: u16,
     pub tls: bool,
     pub email: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for ImapCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImapCredentials")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("email", &self.email)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Lightweight result of an IMAP `SELECT` command.

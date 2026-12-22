@@ -15,16 +15,19 @@ import {
 } from "@/hooks/useChatActions";
 import { useQueryClient } from "@tanstack/react-query";
 import { defaultTaskList, useCreateTask } from "@/hooks/useTasks";
-import { apiGet } from "@/lib/api";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
+import { apiPost, apiGet } from "@/lib/api";
 import type { TaskList } from "@/types/task";
 import { errorMessage } from "@/lib/apiErrors";
 import {
   canDelete,
   canEdit,
+  inParts,
   matrixToLink,
   raveMessageLink,
   reactionAllowed,
   reactionLimit,
+  removeInParts,
   roomTakes,
   sharesMatrixLinks,
   taskDue,
@@ -42,8 +45,14 @@ import { useUiStore } from "@/stores/useUiStore";
 import type { ChatMessage, ChatRoom } from "@/types/chat";
 import type { MessageHandlers } from "./MessageToolbar";
 import { DeleteMessageDialog, ForwardDialog, TaskDialog, type ChatTaskDraft } from "./MessageDialogs";
+import { SaveToFilesDialog, type ChatFileRef } from "@/components/files/SaveToFilesDialog";
+import { useFilesEnabled } from "@/hooks/useFiles";
+import { canCopyImages, copyImageWithToast, saveUrlAs } from "@/lib/bodyImage";
+import { chatDownloadName, chatMediaUrl, isInlineImage } from "@/lib/chatMedia";
+import { networkName } from "@/lib/chat";
 import { MessageSourceDialog } from "./ChatSpecial";
 import { useShownLabel } from "./useShownLabel";
+import { useNoteFromChat } from "./useNoteFromChat";
 
 /** The plain text a message stands for (copy, mail, task): its body, or its label (a photo, a file). */
 function useMessageText() {
@@ -80,6 +89,8 @@ export function useMessageActions({
   onThread: ((m: ChatMessage) => void) | null;
 }) {
   const t = useTranslations("chat");
+  const ti = useTranslations("imageMenu");
+  const filesOn = useFilesEnabled();
   const textOf = useMessageText();
   const { data: state } = useChatState();
   const features = room.features;
@@ -93,11 +104,13 @@ export function useMessageActions({
   const toggleSaved = useToggleSaved();
   const createTask = useCreateTask();
   const qc = useQueryClient();
+  const toNote = useNoteFromChat(room, textOf);
   const [editing, setEditing] = useState<string | null>(null);
   const [forwardFor, setForwardFor] = useState<ChatMessage | null>(null);
   const [taskFor, setTaskFor] = useState<ChatMessage | null>(null);
   const [deleteFor, setDeleteFor] = useState<ChatMessage | null>(null);
   const [sourceFor, setSourceFor] = useState<string | null>(null);
+  const [saveFor, setSaveFor] = useState<ChatFileRef | null>(null);
   const [sheetFor, setSheetFor] = useState<string | null>(null);
   /** The message under the pointer or focus: the shortcuts act on it. */
   const current = useRef<ChatMessage | null>(null);
@@ -116,10 +129,11 @@ export function useMessageActions({
     ui.setViewMode("tasks");
   };
 
-  const makeTask = (m: ChatMessage, d: ChatTaskDraft) => {
+  const makeTask = (m: ChatMessage, d: ChatTaskDraft, reminder = false) => {
     createTask.mutate(
       {
         list_id: d.listId,
+        ...(reminder ? { chat_reminder: true } : {}),
         title: d.title,
         notes: taskNotes(m),
         ...(d.due ? { due: taskDue(d.due), due_all_day: false, reminder_minutes: 0 } : {}),
@@ -144,7 +158,7 @@ export function useMessageActions({
           toast.error(t("noTaskList"));
           return;
         }
-        makeTask(m, { title: taskTitle(textOf(m)) || t("chatMessage"), due: at, listId: list.id });
+        makeTask(m, { title: taskTitle(textOf(m)) || t("chatMessage"), due: at, listId: list.id }, true);
       })
       .catch((e: unknown) => toast.error(errorMessage(e)));
   };
@@ -158,11 +172,70 @@ export function useMessageActions({
     useComposeStore.setState({ subject: taskTitle(textOf(m), 78), body: isHtml ? textToHtml(body) : body });
   };
 
+  const [selected, setSelected] = useState<Set<string> | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const toggleSelection = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const removeSelected = async () => {
+    if (!selected?.size || removing) return;
+    setRemoving(true);
+    try {
+      const path = "/chat/messages/remove";
+      const ids = Array.from(selected);
+      const tasks: { id: string; title: string; reminder: boolean }[] = [];
+      for (const part of inParts(ids)) {
+        const preview = await apiPost<{ tasks: typeof tasks }>(path, { room: room.id, event_ids: part, preview: true });
+        tasks.push(...preview.tasks);
+      }
+      const review: string[] = [];
+      for (const task of tasks) {
+        if (!task.reminder && await confirmDialog({
+          message: t("removeLinkedTask", { title: task.title }), confirmLabel: t("removeLocal"), destructive: true,
+        })) review.push(task.id);
+      }
+      if (!await confirmDialog({
+        message: t("confirmLocal", { count: selected.size }), confirmLabel: t("removeLocal"), destructive: true,
+      })) return;
+      const { left, error } = await removeInParts(ids, (part) =>
+        apiPost<{ failed: string[] }>(path, { room: room.id, event_ids: part, tasks: review }));
+      setSelected(left.length ? new Set(left) : null);
+      await qc.invalidateQueries({ predicate: ({ queryKey }) => /chat|task|board|search/i.test(String(queryKey[0])) });
+      if (error) throw error;
+      if (left.length) toast.error(t("removeFailedCount", { count: left.length }));
+    } catch (err) {
+      toast.error(t("deleteFailed", { error: errorMessage(err) }));
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  /** A file or picture message's: Save to Files, Save as and (a picture) Copy image. */
+  const fileHandlers = (m: ChatMessage): Pick<MessageHandlers, "saveToFiles" | "saveAs" | "copyImage"> => {
+    const media = (m.kind === "media" || m.kind === "sticker") && m.event_id ? m.media : null;
+    if (!media) return { saveToFiles: null, saveAs: null, copyImage: null };
+    const name = chatDownloadName(m.filename, media.msgtype, media.mimetype, m.ts, room.network ? networkName(room.network) : null);
+    const picture = (media.msgtype === "m.image" || media.msgtype === "m.sticker") && isInlineImage(media.mimetype ?? "image/");
+    return {
+      saveToFiles: filesOn ? () => setSaveFor({ roomId: room.id, eventId: m.event_id, filename: name }) : null,
+      saveAs: () => saveUrlAs(chatMediaUrl(room.id, m.event_id, { download: true, name }), name),
+      copyImage: picture && canCopyImages() ? () => void copyImageWithToast(chatMediaUrl(room.id, m.event_id), ti("copied"), ti("copyFailed")) : null,
+    };
+  };
+
   const handlersFor = (m: ChatMessage): MessageHandlers => {
     const shown = m.kind !== "redacted" && !m.kind.startsWith("utd");
     const key = `${room.id} ${m.event_id}`;
     const saved = !!savedIds.data?.has(key);
     return {
+      ...(shown ? fileHandlers(m) : {}),
+      select: () => setSelected(new Set([m.event_id])),
       react: shown && roomTakes(features, "reaction") ? (k) => toggleReaction(m, k) : null,
       thread: shown && onThread ? () => onThread(m) : null,
       reply: shown && onReply ? () => onReply(m) : null,
@@ -186,6 +259,8 @@ export function useMessageActions({
       copyLink: () => void copy(link(m), t("linkCopied"), t("copyFailed")),
       copyMatrixLink: sharesMatrixLinks(room) ? () => void copy(matrixToLink(room.id, m.event_id), t("linkCopied"), t("copyFailed")) : null,
       copyText: shown ? () => void copy(textOf(m), t("textCopied"), t("copyFailed")) : null,
+      saveAsNote: shown && toNote.save && m.event_id ? () => toNote.save?.(m) : null,
+      addToNote: shown && toNote.add && m.event_id ? () => toNote.add?.(m) : null,
       viewSource: () => setSourceFor(m.event_id),
     };
   };
@@ -217,7 +292,7 @@ export function useMessageActions({
   useEffect(() => {
     handlersRef.current = handlersFor;
   });
-  const busy = !!forwardFor || !!taskFor || !!deleteFor || !!editing || !!sourceFor;
+  const busy = !!selected || !!forwardFor || !!taskFor || !!deleteFor || !!editing || !!sourceFor || !!saveFor || toNote.picking;
   useEffect(() => {
     if (busy) return;
     const onKey = (e: KeyboardEvent) => {
@@ -295,11 +370,25 @@ export function useMessageActions({
         />
       )}
       {sourceFor && <MessageSourceDialog room={room.id} eventId={sourceFor} onClose={() => setSourceFor(null)} />}
+      {saveFor && <SaveToFilesDialog chatFile={saveFor} onClose={() => setSaveFor(null)} />}
+      {toNote.dialog}
     </>
   );
 
   return {
     handlersFor,
+    selected,
+    toggleSelection,
+    selectionBar: selected && (
+      <div className="flex flex-wrap items-center justify-center gap-3 border-t bg-background p-2 text-sm">
+        <span aria-live="polite">{t("selectionCount", { count: selected.size })}</span>
+        <button disabled={removing} onClick={() => setSelected(null)}>{t("cancel")}</button>
+        <button className="rounded-md bg-destructive px-3 py-2 text-white disabled:opacity-50" disabled={!selected.size || removing} onClick={() => void removeSelected()}>
+          {t("removeLocal")}
+        </button>
+      </div>
+    ),
+    removing,
     toggleReaction,
     editing,
     startEdit: setEditing,

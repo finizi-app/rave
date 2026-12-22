@@ -13,7 +13,7 @@
  *
  * Operators are syntax (always English); the help lists them (CHAT_FILTER_TIPS).
  */
-import { filterRooms, networkName, roomNetwork, roomTitle, type ChatFilter } from "@/lib/chat";
+import { filterRooms, foldName, networkName, roomNetwork, roomTitle, type ChatFilter } from "@/lib/chat";
 import { roomNotify } from "@/lib/chatBadge";
 import type { ChatRoom } from "@/types/chat";
 
@@ -156,10 +156,22 @@ function matchesTerm(room: ChatRoom, t: ChatFilterTerm, logins: LoginNames, now:
   }
 }
 
+/**
+ * The names a room is found by when typed: its title (look-alike letters as the letter they look like,
+ * so `ʇoɯɐs` is found as "tomas"), and for the user's own chat on a network (Slack's chat with
+ * yourself, WhatsApp's "Message yourself") the names of the login it belongs to too: the title is
+ * then the user's own name on that network, which may be spelled any way.
+ */
+function roomNames(room: ChatRoom, logins: LoginNames): string[] {
+  const names = [roomTitle(room)];
+  if (room.own_chat) for (const l of room.logins ?? []) names.push(logins.get(l.toLowerCase()) ?? "");
+  return names.filter(Boolean).map(foldName);
+}
+
 /** Whether a room is kept by the typed filter (all operators; the same one twice: either). */
 export function matchesChatFilter(room: ChatRoom, p: ParsedChatFilter, logins: LoginNames = new Map(), now = Date.now()): boolean {
-  const q = fold(p.words.trim());
-  if (q && !fold(roomTitle(room)).includes(q)) return false;
+  const q = foldName(p.words.trim());
+  if (q && !roomNames(room, logins).some((n) => n.includes(q))) return false;
   const byOp = new Map<string, ChatFilterTerm[]>();
   for (const t of p.terms) {
     if (t.negated) {

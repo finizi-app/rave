@@ -17,6 +17,7 @@ vi.mock("framer-motion", async () => {
 
 const { mockUiState } = vi.hoisted(() => ({
   mockUiState: {
+    shortcutOverrides: {},
     shortcutsOpen: true,
     effectiveAnimationMode: "medium" as "rich" | "medium" | "subtle" | "off",
     setShortcutsOpen: vi.fn(),
@@ -34,7 +35,7 @@ describe("KeyboardShortcuts motion transitions", () => {
     mockUiState.effectiveAnimationMode = "medium";
     render(<KeyboardShortcuts />);
 
-    expect(screen.getByTestId("keyboard-shortcuts-overlay-transition")).toBeTruthy();
+    expect(screen.getByTestId("dialog-overlay-transition")).toBeTruthy();
     expect(screen.getByTestId("keyboard-shortcuts-content-transition")).toBeTruthy();
   });
 
@@ -42,7 +43,7 @@ describe("KeyboardShortcuts motion transitions", () => {
     mockUiState.effectiveAnimationMode = "off";
     render(<KeyboardShortcuts />);
 
-    expect(screen.queryByTestId("keyboard-shortcuts-overlay-transition")).toBeNull();
+    expect(screen.queryByTestId("dialog-overlay-transition")).toBeNull();
     expect(screen.queryByTestId("keyboard-shortcuts-content-transition")).toBeNull();
     expect(screen.getByText("Keyboard Shortcuts")).toBeTruthy();
   });

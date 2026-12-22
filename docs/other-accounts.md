@@ -8,6 +8,50 @@ Thunderbird do: one account, several services.
   <img src="screenshots/desktop-accounts.webp" alt="Settings, Accounts: the addresses, the mailbox card, and two connected accounts below, Gmail and Lumen &amp; Pine" width="80%">
 </p>
 
+## What it does
+
+- Fetch from any IMAP account: *Sign in with Google* or *Microsoft* (your own OAuth app), or a password.
+- Spam both ways: the source's spam folder is fetched into Junk, and marking junk (or not junk)
+  is reported back to the account the message came from.
+- Fetched mail goes through your Sieve filters (in the stack, or with `LMTP_HOST`), or into a
+  folder per account.
+- The inbox per account: under Inbox in the folder list, your mailbox's own address and each
+  account that delivers into the inbox, with their unread counts; each opens the inbox showing
+  only that account's mail. A message belongs to the account it was sent to: its address or one of
+  its identities' in To or Cc (the first that matches, in header order), else in `Delivered-To` /
+  `X-Original-To` (Bcc, lists); when the account that fetched it is among them, that one. So mail a
+  work address forwards to Gmail counts as the work account's. Without a matching address it is the
+  fetching account's, and the rest is your own address's (case-insensitive; Gmail addresses also
+  without dots and `+suffix`). *Settings → Reading → Show the inbox by account* switches the
+  entries off.
+- With those entries switched off, each message in the inbox shows the account it belongs to
+  instead (by the same rule): its icon beside the date in the message list, with the account's
+  name in the tooltip, and *via* and the account at the right end of the From line in the reading
+  pane. So does mail in a folder an account delivers into ("Deliver to folder"), which counts as
+  that account's even when no address matches. Mail of your own address, and mail in other
+  folders, shows none; only a connected account is ever named (an `X-Rave-Fetched-From` header in
+  mail delivered directly is ignored unless it names one).
+- A colour per account: where a list mixes mail of several accounts (the inbox showing more than
+  one account's mail, or a folder accounts deliver into), each row has a small coloured dot in
+  its left margin, so you see at a glance which account the mail came to; the account is named in
+  the dot's tooltip and to screen readers. The dot takes no width of its own and is the same in
+  the compact, comfortable and phone layouts. A list of one account's mail (its entry under
+  Inbox, or a mailbox without connected accounts) shows none. Each account's card has *Colour in
+  the inbox* (under *Receive*): *Automatic* (the default: a colour no other account has, the
+  same each time), one of eight colours, or no dot; the *Mailbox* card has the same for mail to
+  the mailbox's own addresses. *Settings → Reading → Account colours* switches all dots off and
+  keeps the colours. The colour is `colour` in `GET /api/fetch-accounts` (`auto`, `none`, or
+  `blue`, `green`, `purple`, `teal`, `pink`, `yellow`, `red`, `orange`) and is set with
+  `PUT /api/fetch-accounts/{id}/colour` (`{"colour": "teal"}`); the mailbox's is the display
+  setting `mailbox_colour`, the switch `account_dots` (`PUT /api/settings/display`).
+- Each address sends through its own account's SMTP server, or one you choose.
+- Import a whole account once: Gmail's All Mail with labels as tags, or every folder of any
+  other IMAP account (you pick the folders; Trash and Junk only when ticked), in the background
+  within a daily download limit, with an estimate first, progress on the card, Stop and Resume.
+- Optional cleanup at the source after N days, off by default and with a preview first.
+
+## The Accounts page
+
 Settings → My account → **Accounts** is one page:
 
 - **Addresses** (on top): the one place addresses are managed. Every address you send from, with
@@ -42,7 +86,9 @@ Settings → My account → **Accounts** is one page:
     one is chosen.
   - **Calendar**, **Tasks** and **Contacts**: for Google accounts, the account's calendars,
     Google Tasks (*Sync tasks*) and My Contacts (*Sync contacts*), with the same Google sign-in
-    (see [google-calendar.md](google-calendar.md) and [tasks.md](tasks.md)); for Microsoft
+    (see [Google calendars](calendar.md#google-calendars), [Google Contacts](contacts.md#google-contacts) and [tasks.md](tasks.md)), and, with Files on,
+    *Google Drive* to import the account's Drive into Files (see
+    [Files](files.md#working-with-files)); for Microsoft
     accounts the calendars. Calendars, task lists and address books of other providers come
     through a calendar & contacts account (CalDAV/CardDAV), a card of its own (see
     [calendar.md](calendar.md#calendar--contacts-accounts-caldavcarddav-nextcloud-icloud-fastmail-radicale)).
@@ -76,6 +122,12 @@ its address, and Google calendar connections with an account's address. A Google
 connection without a mail account is a card of its own; turning *Receive* on there signs in to
 Google for the mail too.
 
+The dot colours are in `user_meta`, no column of their own: `display.account_colours` is a JSON
+map from account id to its colour or `none` (an account left out is automatic, worked out in the
+browser so it stays clear of the colours picked for the others; removing an account drops its
+entry), `display.mailbox_colour` the mailbox's own, and `display.account_dots` the *Account
+colours* switch.
+
 ## Other accounts
 
 ### Adding an account
@@ -101,7 +153,7 @@ password for IMAP:
 
 | Provider | Login |
 |---|---|
-| Gmail / Google Workspace | An [app password](https://myaccount.google.com/apppasswords) (needs 2-step verification), or *Sign in with Google* |
+| Gmail / Google Workspace | An [app password](https://myaccount.google.com/apppasswords) (needs [2-Step Verification](https://myaccount.google.com/signinoptions/twosv) on; the normal password is refused), or *Sign in with Google* |
 | Outlook.com / Hotmail / Microsoft 365 | Only *Sign in with Microsoft* (OAuth); passwords are refused |
 | iCloud | An app-specific password (appleid.apple.com → Sign-In and Security) |
 | Yahoo | An app password (Account security → Generate app password) |
@@ -115,10 +167,12 @@ Options:
   any incoming mail. Without LMTP, mail goes straight into Inbox (spam into Junk), and server-side
   filters do not run on it.
 - **Existing mail**: *Only new mail* (the default: only mail that arrives from now on is fetched),
-  *The last N days* (mail of the last N days is fetched once, skipping what this mailbox already
-  has, matched by Message-ID; what you want when moving from another fetching setup), or, for
-  Gmail, *The whole account* (see [Importing a whole Gmail account](#importing-a-whole-gmail-account);
-  it is never preselected, and starts only after its estimate on the account's card).
+  *The last N days* (the inbox's mail of the last N days is fetched once, skipping what this
+  mailbox already has, matched by Message-ID; what you want when moving from another fetching
+  setup), or *The whole account* (every folder, see [Importing a whole Gmail
+  account](#importing-a-whole-gmail-account) and [Importing a whole account from another
+  server](#importing-a-whole-account-from-another-server); it is never preselected, and starts only
+  after its estimate on the account's card).
 - **Clean up at the source, keep N days**: see below. Off by default; 7 days is suggested.
 - **Deliver to folder**: fetched mail goes into this folder here (e.g. "Work") instead of the
   Inbox, by IMAP APPEND; the folder is made if it is missing. Spam from the source still goes to
@@ -136,7 +190,7 @@ showing it, or disconnect it). It lists the addresses that send through the acco
 *Choose another route* for each: unless one is chosen they lose their route, which means this
 server's SMTP, or *cannot send yet* on a server without one (no `SMTP_HOST`). The answer of
 `DELETE /api/fetch-accounts/{id}` names them (`unrouted`). Mail already fetched stays in the
-mailbox; only the account, its fetch state and its ledger are removed.
+mailbox; only the account, its fetch state, its ledger and its [Activity log](#activity-log) entries are removed.
 
 The password, or the OAuth refresh token, is stored AES-256-GCM encrypted with a key derived (HKDF)
 from `DATA_DIR/fetch_account.key` for this purpose alone, bound to the user and the account, and is
@@ -147,8 +201,12 @@ entered for: change the server, port, security or username and it must be typed 
 
 - For each fetched folder (INBOX, and the spam folder if chosen), a server task keeps an IMAP IDLE
   connection to the source. It also checks every 5 minutes, in case IDLE misses something or the
-  server has no IDLE. Dropped connections are retried with backoff (5 s up to 10 min). A rejected
-  login waits 30 minutes, so the provider does not lock the account.
+  server has no IDLE; `FETCH_POLL_MINUTES` changes that (for example `30` for a server that limits
+  how often a client may connect, or `0` for no such check while IDLE works; servers without IDLE
+  are then still checked every 5 minutes). IDLE is renewed every 25 minutes at the latest whatever
+  the setting, so the source does not drop the connection for idling. Dropped connections are
+  retried with backoff (5 s up to 10 min). A rejected login waits 30 minutes, so the provider does
+  not lock the account.
 - What has been fetched is kept in a ledger: account, remote folder and UID, Message-ID, size and
   time. The row is written as `pending` before the message is delivered and gets its result after;
   after a crash in between, the next run looks for the message here (Rave's cache, then the mail
@@ -166,13 +224,68 @@ entered for: change the server, port, security or username and it must be typed 
 - Messages over `FETCH_MAX_MESSAGE_MB` (50) are not downloaded. They stay at the source, are
   recorded as too large (not tried again, never cleaned up) and counted under the account as
   not delivered.
-- Each message gets one added header at the top, `X-Rave-Fetched-From: <account name>`, which
-  filters can use. A header added above the others does not break DKIM.
+- Each message gets a header added at the top, `X-Rave-Fetched-From: <account name>`, which
+  filters can use, and right below it `X-Rave-Fetch-Token: <random value>`, kept with the
+  account's fetch record. Headers added above the others do not break DKIM. Together they tell
+  the [sender check](privacy-security.md#sender-check) that the authentication results below them were
+  written by the account's own server (Gmail, Outlook.com, ...) when the mail reached it there; a
+  sender who writes the first line into their own mail cannot know the token.
 - Settings → Server → Status shows each account's last check, its last error and today's count.
-  *Fetch now* runs a fetch at once.
+  *Fetch now* runs a fetch at once. What each run did is in the [Activity log](#activity-log).
+- Lasting problems also show above the mail list, each with *Details* (the account's card, or
+  Status) and gone by itself when fixed:
+  - an account whose sign-in failed (an expired or revoked Google/Microsoft sign-in, a changed
+    password);
+  - an account that has not been fetched for over 6 hours for another reason (the server
+    unreachable, a certificate, timeouts);
+  - mail fetched from an account that could not be delivered here in the last two weeks (a full
+    mailbox, a message too large), until you dismiss it on that device (it comes back with the next
+    one);
+  - your own mailbox's connection failing for over 5 minutes, when no new mail arrives at all.
 - Without LMTP, fetched mail is stored with your own IMAP login. The server keeps it while you have
   other accounts (with `BACKGROUND_WATCH`, the default), so fetching goes on when no window is
   open. With LMTP, Rave needs no login of yours.
+
+### Activity log
+
+Settings → Server → **Activity** is one log of what Rave did with your connected accounts: each
+fetch (automatic, *Fetch now*, a backfill after changing *Fetch mail from the last …*, an import
+of the whole account), cleanup at the source, deletions passed on with *Delete at the source too*,
+imported mail removed at the source, and messages moved by reporting spam or not spam. Every user
+sees only their own activity.
+
+- Each entry shows what started it (automatically, by you, on schedule, a retry, a resumed job, a
+  message you moved, a changed setting) apart from the job itself, the counts (delivered, already
+  here, not delivered, too large; moved, kept), the settings in effect at the time, and how it
+  ended. A job cut short (a dropped connection, a restart, the account's settings changed while it
+  ran) keeps the batches it finished and says *Interrupted*; a failed deletion at the source is an
+  entry of its own with the time it is tried again. *Clean up now* goes on if you close the page
+  while it moves mail.
+- Changes made at the source can be opened to list the messages: folder, subject, sender, date and
+  Message-ID, never the text. A move is *Moved* only when the other server confirmed it; a batch
+  cut off on the way by a dropped connection is *Not confirmed*, one the server refused is *Not
+  moved* (and not counted as a change at the source), and a message already gone there is listed
+  as such, not as moved. A preview of a cleanup is never logged.
+- Automatic checks that find nothing are folded into one entry per account, folder and hour, with
+  the number of checks and the first and last time. They are hidden unless *Show quiet checks* is
+  on. A repeated error is one entry with the number of attempts and the next try, also when a
+  retry got in between (a server that lets Rave in and fails right after is one failure and one
+  retry entry, each counting the rounds); after a day of the same error a new entry starts, so a
+  long outage shows again near its end. An error of a job you started is not counted into the
+  automatic ones. A spam report the other server keeps refusing is one entry, not one a minute.
+- A dropped connection (reset, lost, the server not answering in time) that the next try picks up
+  again within five minutes is one neutral *Reconnected* entry, the retry, with the error it
+  recovered from in its details: servers such as Gmail reset idle connections now and then; when it
+  keeps happening the entry counts the reconnects. Only
+  when the retry fails too, or comes later, is it shown as *Failed*. A rejected login or another
+  error is shown as *Failed* at once.
+- Filter by account, kind of job, result, dates, *Changes at source* only, or search the summaries
+  and the listed messages by subject or sender. The filters are part of the page's address, so a
+  filtered log can be bookmarked or linked; *Activity* next to an account under Settings → Server →
+  Status and on its card under Settings → Accounts opens it filtered to that account.
+- Entries are kept for 14 days; *Keep activity for* on the same page sets 7 to 365 days. Removing
+  old entries never changes what is fetched, cleaned up or mirrored, and removing an account
+  removes its entries.
 
 ### Delivery: LMTP (recommended) or IMAP APPEND
 
@@ -296,7 +409,8 @@ activate it yourself if delivered mail should be filtered by it.
 ### Cleanup at the source
 
 With **Clean up at the source** on, mail older than N days is moved to the other account's trash
-once a day. The first run is a day after the setting is saved, which leaves time to press
+once a day. To mirror your deletions here on the next run instead, whatever the age, see [Delete
+at the source too](#delete-at-the-source-too). The first run is a day after the setting is saved, which leaves time to press
 *Preview cleanup*. *Clean up now* runs it at once.
 
 - Rave looks at the source's All Mail folder when it has one (`\All`, Gmail), else INBOX and the
@@ -307,7 +421,10 @@ once a day. The first run is a day after the setting is saved, which leaves time
     here (same Message-ID, sender, Date and about the same size, in any folder, Trash included)
     or you deleted it here on purpose: deleted for good in Rave (*Delete forever*, emptying the
     Trash, deleting a folder), or it went from the Trash here (emptied or expired by the server or
-    another mail program). Rave records those deletions for fetched mail (V071). Or, when the
+    another mail program, or by [Empty Trash and Junk automatically](mail.md#reading-and-writing)).
+    Rave records those deletions for fetched mail (V071). Mail that went from Junk here (expired
+    by that setting, or deleted by another mail program) is not a deliberate deletion: a message
+    wrongly taken for spam never takes its original at the source with it. Or, when the
     ledger does not have it,
   - the mailbox here has a copy with the same Message-ID, **and** the same sender, the same Date
     and about the same size. Mail you sent yourself counts only with its copy in Sent here. A
@@ -328,9 +445,20 @@ once a day. The first run is a day after the setting is saved, which leaves time
   or from the Trash, to let cleanup take the source copy.
 - Everything else stays, and the preview lists it as "kept: not on this server". Examples are mail
   you wrote in the provider's web mail, or mail from before you fetched it here.
-- Messages go to the folder marked `\Trash`. Only an account without one gets them deleted and
-  expunged. Every run moves at most 2,000 messages; the rest wait for the next run. A folder whose
-  UIDVALIDITY changed between the preview and the move is left for the next run.
+- Messages go to the folder marked `\Trash`, or to the one you picked as the trash when the
+  server marks none (see [the trash folder](#the-trash-folder-at-the-source) below). Mail at the
+  source is never expunged outright: an account without a trash folder gets nothing cleaned up,
+  and the preview says so. Every run moves at most 2,000 messages; the rest wait for the next run.
+  A folder whose UIDVALIDITY changed between the preview and the move is left for the next run.
+- **How a message is moved** (also for the deletions mirrored, removing imported mail and spam
+  reports below): with `UID MOVE` when the server offers MOVE; else, when it offers UIDPLUS, with
+  `UID COPY` to the trash, `\Deleted` on the original and `UID EXPUNGE` of exactly those UIDs. A
+  server with neither gets nothing moved: that would need a plain `EXPUNGE`, which also removes
+  every other message marked `\Deleted` in the folder (Thunderbird and Outlook leave such
+  messages behind when set to mark rather than move). The preview says so. The copy-then-expunge
+  way is not atomic: cut off after the copy, the original stays and the next run copies it again
+  (a duplicate in the trash, never a loss); cut off after `\Deleted`, the original stays marked
+  until the next run expunges it by UID.
 - **Gmail**: deleting a message from INBOX over IMAP only removes the Inbox label; the message
   stays in All Mail. So Rave moves it from `[Gmail]/All Mail` to the `\Trash` folder
   (`[Gmail]/Trash`, translated in localised Gmail). That removes all labels, and Gmail deletes the
@@ -339,12 +467,89 @@ once a day. The first run is a day after the setting is saved, which leaves time
   send through them from Rave (below). Rave saves its own copy in Sent here with the same
   Message-ID, so cleanup recognises those copies as present here.
 
-- **Imported mail is never cleaned up.** Mail that [Import the whole
-  account](#importing-a-whole-gmail-account) brought (or looked at and found here) is listed as
+- **Imported mail is never cleaned up.** Mail that *Import the whole account*
+  ([Gmail](#importing-a-whole-gmail-account), [other servers](#importing-a-whole-account-from-another-server)) brought (or looked at and found here) is listed as
   "kept: brought by an import": its ledger result `import` is not a delivered one, and the
   copy-here rule leaves out every Message-ID an import has. Removing the archive at Gmail after an
-  import would be a separate, confirmed action (not in this version). Mail the ongoing fetch
-  delivered is cleaned up as before.
+  import is a separate, confirmed action: [Remove imported mail at the
+  source](#remove-imported-mail-at-the-source). Mail the ongoing fetch delivered is cleaned up as
+  before.
+
+#### The trash folder at the source
+
+Rave only ever moves mail at the source to the folder the server marks as its trash (the IMAP
+special use `\Trash`, RFC 6154). Some servers mark none (older Dovecot or Courier setups, many
+small hosts): then cleanup, *Delete at the source too* and removing imported mail move nothing,
+and the account's card says so. For such an account the card offers *Choose trash folder*:
+
+- Rave lists the account's folders, the likely trash folders first: names such as *Trash*,
+  *INBOX.Trash*, *Deleted Items*, *Deleted Messages*, *Bin*, *Papierkorb*, *Corbeille*,
+  *Papelera*, *Cestino*, *Prullenbak*, *Papperskorgen*, *Roskakori*, *Papirkurv* and *Lixeira*.
+  INBOX and folders the server marks for something else (Sent, Drafts, Junk, Archive, All Mail)
+  are never offered.
+- You pick one and confirm in Rave's dialog, which says that mail removed at the source will be
+  moved to that folder. It is never deleted outright there: it stays in that folder until it is
+  emptied at the source (by you, or by the provider's own rules).
+- The choice is stored with the account. Every run checks that the folder is still listed at the
+  source; when it is gone, nothing is moved and the card says *the folder picked as the trash is
+  gone* until you pick another one (or *Forget* the choice). Nothing waiting is lost: mirrored
+  deletions wait as they do without a trash.
+- When the server marks a folder `\Trash` (also one it starts marking later), that folder is
+  used and the choice is not offered.
+- Pointing the account at another server or user name forgets the choice, as the folder belongs to
+  the old account.
+
+#### Delete at the source too
+
+Cleanup goes by age. To have what you delete here go at the source right away, turn on **Delete
+at the source what I delete here** next to *Clean up at the source* (on its own or with cleanup).
+It is off for every account until you turn it on, also for accounts added after this version:
+deleting at the source is not something to find out about afterwards.
+
+- **What counts**: a fetched message you delete for good here: *Delete forever*, emptying the
+  Trash, deleting a folder, or gone from the Trash here (emptied or expired by the server or
+  another mail program, or by *Empty Trash and Junk automatically*), with no copy of it left here.
+  Mail that went from Junk here, also by that setting, never counts. Only deletions from when you turned it on
+  count; mail deleted before stays at the source, as it did. Mail that was already in the Trash
+  here when you turned it on stays at the source too, also when the Trash is emptied later: it
+  was put there before you chose this (Rave notes those messages when the setting is saved, from
+  its cache; when the Trash is not fully loaded yet, every fetched message without a copy outside
+  the Trash is noted).
+- **Also when I move it to the Trash here** (an extra choice, off by default): a fetched message
+  whose every copy here is in the Trash goes too, if it was moved there after you turned this
+  choice on; what was in the Trash before stays. Moved back out of the Trash before the next run,
+  it stays at the source.
+- **When**: on the account's next fetch run, which is at most about 5 minutes away
+  (`FETCH_POLL_MINUTES`; with `0`, at the next new mail at the source), also *Fetch now*, whatever
+  the message's age. At most 200 messages per run; the rest follow in the next runs. When the other
+  server fails, Rave tries again after 5 minutes, then waits longer each time up to 6 hours;
+  fetching goes on meanwhile.
+- **Where it goes**: as with cleanup, to the folder marked `\Trash`, or the one picked as the
+  trash (Gmail: moved from All Mail, so every label goes and Gmail deletes it for good after 30
+  days), moved as described above. It is never expunged outright: an account without a trash
+  folder (none marked, none picked, or the picked one gone), or a server with neither MOVE nor
+  UIDPLUS, gets nothing deleted at the source. The account's card says why, and the deletions
+  wait (they go once the account has a trash folder).
+- **Another server or login**: changing the account's server or user name ends deleting at the
+  source for everything fetched before. Those messages belong to the old account; Rave does not
+  look for them by Message-ID on the new one.
+- **Which message**: only mail this account's ongoing fetch delivered here (the ledger), looked up
+  at the source by its Message-ID in All Mail when the account has one, else in the folder it was
+  fetched from. The message found must be the same one: the same sender, Date and about the same
+  size as the deleted copy (or the copy in the Trash), and the size noted when it was fetched.
+  Another message with that Message-ID stays where it is. One message is moved, never more: the
+  very one fetched (same folder, UID and UIDVALIDITY as noted then) when it is still there, else
+  the only match; when several messages at the source match and none of them is that one (a
+  copied Message-ID with the same sender, Date and size), all of them stay and the preview says
+  so. Mail without a Message-ID cannot be found again and stays. A message already gone at the
+  source needs nothing, which is also how a run after a dropped connection skips a move the
+  server made but could not confirm.
+- **Imported mail is never deleted this way**, as with cleanup: its ledger rows are left out.
+- **Done once**: each message is handled once (moved, already gone, or another message at the
+  source). **Restoring it here afterwards does not restore it at the source**: it is in the source's
+  trash, where you can restore it yourself (in Gmail within 30 days).
+- *Preview deletions at the source* (or *Preview cleanup* with cleanup on) lists what goes on the
+  next run and why: deleted for good, or in the Trash; and how many are already gone at the source.
 
 ### Importing a whole Gmail account
 
@@ -355,7 +560,9 @@ ongoing fetch of new mail.
 **What happens**
 
 - Before it starts, the card shows what it would take: the number of messages in All Mail, their
-  size (estimated from the latest 500), the days it needs at the daily limit, what Gmail says the
+  size (each message's size added up, asked for alone so nothing is downloaded; over 200,000
+  messages, estimated from a sample spread over all of them; never more than what Gmail says the
+  account uses), the days it needs at the daily limit, what Gmail says the
   account uses (that figure includes Drive and Photos), and the free room in your mailbox here
   when it has a quota. Mail and its search index take about twice the mail's size here at first
   (the body cache drops old bodies once they are indexed); the card warns when that is more than
@@ -414,11 +621,126 @@ ongoing fetch of new mail.
 
 **What is not imported**: chats, drafts, snoozes, the Important marker, label colours (not
 available over IMAP), Gmail's filters, inbox categories as such (they become tags on mail in
-Archive), and anything changed in Gmail after a message was imported. Other providers than Gmail
-are not offered the import; copy their old mail with `imapsync` (see the stack's README).
+Archive), and anything changed in Gmail after a message was imported. Other providers are
+imported folder by folder: see the next section.
 
 **Summary**: when it is done the card lists what was imported, what was here already, drafts
 skipped, mail too large, and failures with the latest reasons.
+
+### Importing a whole account from another server
+
+For every other IMAP server (Outlook / Microsoft 365, Yahoo, iCloud, Fastmail, Proton Mail
+Bridge, Dovecot, your hosting provider) *The whole account* imports the account **folder by
+folder** ([#97](https://github.com/henrikekblad/rave/issues/97)). It works like the
+Gmail import above (background job, Stop and Resume, the daily download budget, quiet import, the
+progress and summary on the card, nothing twice); what differs:
+
+- **The folders.** Before it starts, the card lists the account's folders with their number of
+  messages and the folder each goes to here, each with a tick box:
+  - the inbox goes to the **Inbox**; **Sent**, **Archive**, **Junk** and **Trash** go to the folders
+    here with the same use, found by their SPECIAL-USE mark (`\Sent`, `\Archive`, ...) or, on servers
+    without it, by a well-known name (`Sent Items`, `Deleted Messages`, `INBOX.Junk`, `Skickat`, ...);
+  - every other folder goes to a folder of the **same name** here, made when it is missing, with
+    its hierarchy (`Work/Clients`) and its name as it is (`Räkningar`). Servers that keep every
+    folder under the inbox (`INBOX.Work`, cPanel and Courier) get their folders at the top here
+    (unless the account also has a `Work` at the top: then `INBOX/Work` stays a folder of its own); a
+    folder under a special one goes under that one's folder here (`Sent Items/2019` → `Sent/2019`);
+  - **Trash and Junk are not ticked** (tick them to bring them in), nor a second folder with such a
+    name (`Deleted Messages` beside `Trash`), folders under them (deleted folders live under the
+    trash), or a folder that would land in the Trash or Junk here; **Drafts are never imported**
+    (they are counted); virtual folders that show mail of the others (`\All`, `\Flagged`) are left
+    out.
+  - *Put the account's own folders under* (optional, e.g. `Old mail`) puts the folders without a
+    special use under one folder here, so they do not mix with folders of the same name that are
+    here already. Without it, a folder that is here already gets the imported mail too.
+
+  The estimate (messages, size, days at the daily limit, room here) follows the ticks. The choice
+  is kept with the import; a folder made at the source later is imported when it is not Trash or
+  Junk.
+- **Order**: the inbox first, then Sent, Archive, the other folders, Junk and Trash; each folder
+  newest first, then once more for mail filed there while it ran. The inbox's new mail is left to
+  the ongoing fetch.
+- **Nothing twice**: Rave keeps, per source folder, which messages it looked at (by the folder's
+  UIDVALIDITY and the message's UID), with the Message-ID, size and Date as a cross-check. A folder
+  the server renumbers (a new UIDVALIDITY) is gone through again, and what was imported before is
+  recognised by that cross-check. As for Gmail, a message is also skipped when the ongoing fetch
+  or *The last N days* already brought it (mail without a Message-ID too, by its place in the
+  inbox), when a matching copy is here, or when you deleted it here on purpose.
+- **Labels**: on servers where one message can be in several folders (Fastmail, Proton Mail
+  Bridge) it comes into each of its folders here, unless the server says they are one message
+  (OBJECTID, RFC 8474): then once, into the first folder.
+- **Flags and keywords**: read, starred and answered carry over, and so do the keywords other mail
+  programs use as tags (Thunderbird's `$label1`–`$label5`, Apple Mail's and others' own), in
+  folders here that take new keywords; the card says when some do not. The original arrival time
+  is kept. Each imported message gets `X-Rave-Fetched-From:` and `X-Rave-Import-Id:` headers at the
+  top (the second, keyed with a secret of this server per user and account, finds a message here
+  again after a crash between storing it and recording it).
+- **Read-only at the source**: folders are opened with EXAMINE and messages read with BODY.PEEK;
+  nothing is marked read, moved or deleted there. Messages marked deleted there (by a mail program
+  that removes them later) are not imported; the summary counts them, and one undeleted there is
+  imported by a later run.
+- **Limits**: the same `FETCH_IMPORT_DAILY_MB` budget. When the server throttles (Outlook's and
+  Yahoo's limits) or has too many connections open for the account (`[LIMIT]`, `[INUSE]`,
+  "Too many connections", Dovecot's `mail_max_userip_connections`), the import waits 5 minutes,
+  then 10, up to 2 hours. A single message the server answers that way every time (Exchange's
+  "Server Unavailable. 15" for a damaged item) is recorded as failed after four such answers in a
+  row, and the import goes on.
+- **Folders left out**: a folder the server will not open for now (`[UNAVAILABLE]`, `[INUSE]`,
+  `[SERVERBUG]`, a connection limit) is waited for and tried again. A folder it refuses for good
+  (`[NOPERM]`, `[CANNOT]`, or the same refusal without a reason on three runs in a row), and a
+  folder that cannot be made here, is left out; the card then says *Not everything was imported*
+  and lists those folders with the reason, also once the import is done. *Import again* tries them
+  again. A folder deleted at the source while the import runs is simply passed.
+
+`imapsync` (see the stack's README) remains an alternative for a one-off copy into Rave's mail
+server, e.g. for servers Rave cannot log in to with IMAP.
+
+#### Remove imported mail at the source
+
+Once something has been imported, the import section of the card offers **Remove imported mail at
+the source…**, to empty the old account step by step. Nothing happens at the source until you
+confirm a batch.
+
+- **Preview**: the imported messages, by the folder their copy is in here now (Inbox, Sent,
+  Archive, or wherever you filed them since), with how many can go (*verified*) and how many stay.
+  Opening and cancelling the preview changes nothing; it reads Rave's own records and does not
+  even connect to the account.
+- **Verified** means: the import brought the message here (or found it here already), its copy is
+  in Rave's cache outside the Trash at about the same size, and it has a Message-ID no other
+  imported message of the account has. Everything else **stays** and is counted: not imported
+  (failed, too large, drafts, mail you had deleted here before), no copy here any more (deleted,
+  in the Trash, or in a folder Rave has not fully loaded yet), no Message-ID (its copy cannot be
+  checked), or a Message-ID shared with another imported message.
+- **Confirm**: tick the folders, press *Move … to the trash at the source* and confirm in the
+  dialog. Only the verified messages of those folders are part of the batch: other folders, mail
+  imported later and failed imports are never touched. The confirmation carries the preview's
+  token, which stands for the very messages it showed as verified; when they are no longer the
+  same (the import went on, mail was filed elsewhere, a copy here went), nothing starts and the
+  preview is shown again.
+- **Checked again**: right before a message is moved, Rave looks at it at the source once more:
+  the folder must not have been renumbered (UIDVALIDITY as at the import), the message at that UID
+  must have the same Gmail id (X-GM-MSGID), Message-ID and size, and the copy here must still be
+  the same message (sender, Date, about the size; for mail found here rather than imported, your
+  own mail must have its copy in Sent). The copy here is looked up on the mail server here right
+  then (by Message-ID in the folder Rave's cache has it in), not only in Rave's cache, which can
+  be behind. A message that fails a check stays at the source and is
+  listed as left there; it can be chosen again in a later batch. A second message at the source
+  with a copied Message-ID is never moved: only the very message imported is.
+- **Where it goes**: to the account's trash folder (`\Trash`, or the one picked as the trash); in
+  Gmail from All Mail, so every label goes, and Gmail empties its trash after 30 days, until then
+  you can restore them there. Without a trash folder (none marked, none picked, or the picked one
+  gone), or on a server with neither MOVE nor UIDPLUS, nothing is moved and the
+  batch stops with the reason (imported mail is never expunged outright, and no other message is
+  touched). The copies here always stay.
+- **In the background**, 100 messages at a time, with the progress on the card. Each message's
+  result is saved right after its move, so a batch cut off by a dropped connection or a restart
+  goes on where it stood (after a minute, then waiting longer up to 30 minutes; an hour when Gmail
+  limits the account); a move the server made but could not confirm is found gone and not made
+  twice. **Stop** ends the batch: what was not moved yet stays at the source. Stop is checked
+  again right before each chunk is moved (after waiting for the account's fetch), and a chunk the
+  server moved anyway is still recorded. Changing the account's server or user name ends the batch
+  too, and its messages are no longer offered.
+- One batch per account at a time; it can run while the import goes on.
 
 ### Spam, both ways
 
@@ -431,7 +753,8 @@ phone). They are checked every minute.
 - Only changes are reported. A message is first seen where delivery put it, so mail that the mail
   server's own filter delivered into Junk is not reported as spam.
 - The message is found at the source by Message-ID, in the folder it was fetched from (or last
-  moved to), else in All Mail. Mail without a Message-ID is not reported.
+  moved to), else in All Mail. Mail without a Message-ID is not reported, and neither is anything
+  on a server with neither MOVE nor UIDPLUS (see [how a message is moved](#cleanup-at-the-source)).
 - The message that the report puts in the source's spam folder is not fetched again: the ledger
   already has its Message-ID.
 - Only mail fetched in the last 90 days is reported.
@@ -444,7 +767,16 @@ when the provider sends it back. Token renewals run one at a time per account. I
 then logs in with SASL XOAUTH2. Rave stores the refresh token encrypted and renews access tokens
 when they expire. Outlook.com and Hotmail accept nothing else.
 
-**Google** reuses the calendar's OAuth client (see [google-calendar.md](google-calendar.md)) and
+**Half set up?** A provider is offered only when all three of its variables are set and its
+redirect URI is https with a host (plain http only to `localhost` / `127.0.0.1`). When only some
+are, Rave logs one warning at start naming what is wrong, never the values, e.g. *Sign in with
+Google (other accounts' mail and Google calendars) is not offered: missing GOOGLE_REDIRECT_URI* or
+*... GOOGLE_REDIRECT_URI has no host (is RAVE_DOMAIN empty?)* (`https:///api/...`, an empty
+`RAVE_DOMAIN` in the stack). Administrators see the same under Settings → Status, *Sign in with
+Google / Microsoft*: *Offered*, *Not set up* (neither client id nor secret set; a redirect URI alone does not count) or *Not offered* with the
+reason.
+
+**Google** reuses the calendar's OAuth client (see [Google calendars](calendar.md#google-calendars)) and
 its redirect URI, `https://<your host>/api/calendar/google/callback`. When an account is added with
 both mail and calendar, one sign-in asks for both scopes (`https://mail.google.com/` and
 `https://www.googleapis.com/auth/calendar`) and the same refresh token serves both (kept once
@@ -460,6 +792,32 @@ does not revoke the token at Google while the mail still uses it (a revoke ends 
    the tokens of a Testing app expire after 7 days, so fetching would stop every week until the
    user signs in again.
 3. `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI` as for calendars.
+4. To offer importing a Google Drive into Files (with `FILES_ENABLED`): enable the **Google Drive
+   API** for the project and add the scope `https://www.googleapis.com/auth/drive.readonly`
+   (restricted, read only) to the consent screen. Rave asks for it only when a user starts the
+   import (*Approve access at Google*), and the account's card links to the console page that
+   enables the API while it is off. See [Google: tasks, contacts and Drive](#google-tasks-contacts-and-drive) and
+   [Files](files.md#working-with-files).
+
+#### Google: tasks, contacts and Drive
+
+**Tasks and contacts are asked for only when used.** Connecting an account asks Google for the
+calendar only. When a user turns on *Sync tasks* or *Sync contacts* on a Google account's card,
+Rave asks Google once more for that scope alone (*Approve access at Google*, an incremental
+grant): the calendar access stays as it is, and accounts connected before keep working without
+it. An installation set up for calendars alone therefore needs, before its users turn either
+switch on: the Tasks API and/or the People API enabled in the same Cloud project, and the
+`.../auth/tasks` and/or `.../auth/contacts` scopes added to the consent screen. Until an API is
+enabled, the account's card says so in words and links to the console page that enables it.
+
+**Importing a Google Drive** (Files → Import, or *Google Drive* on the account's card, only with
+`FILES_ENABLED`) asks the same way for `https://www.googleapis.com/auth/drive.readonly`, read
+only: Rave never changes anything in Drive. It needs the **Google Drive API** enabled in the
+project and the scope on the consent screen; until the API is enabled the import stops with a
+link to the console page that enables it, and Resume goes on. `drive.readonly` is a *restricted*
+scope: like Gmail's, Google shows the "unverified app" warning for your own client, which is fine
+for your own server (verification with a security assessment is only needed for apps offered
+to the public). Users without a Google sign-in can import a Takeout archive instead.
 
 **Microsoft** (Outlook.com, Hotmail, Microsoft 365):
 
@@ -565,7 +923,8 @@ GreenMail test account fails; real servers (Gmail, Outlook, Dovecot, ...) send t
 | `FETCH_MAX_MESSAGE_MB` | `50` | Larger messages are not fetched (they stay at the source). |
 | `FETCH_MAX_ACCOUNTS` | `10` | Most other accounts per user. |
 | `FETCH_MAX_PARALLEL_DOWNLOADS` | `4` | Message bodies fetched at once, server-wide. |
-| `FETCH_IMPORT_DAILY_MB` | `2048` | *Import the whole account*: the most downloaded from one account in 24 hours (import and ongoing fetch together). Gmail allows about 2500 MB a day. |
+| `FETCH_POLL_MINUTES` | `5` | How often each fetched folder is checked besides IDLE (the only check on servers without IDLE). `0`: none while IDLE works (servers without IDLE still every 5 minutes); at most `1440`. IDLE is renewed every 25 minutes at the latest whatever the value. |
+| `FETCH_IMPORT_DAILY_MB` | `2048` | *Import the whole account* (Gmail and other servers): the most downloaded from one account in 24 hours (import and ongoing fetch together). Gmail allows about 2500 MB a day. |
 | `LMTP_HOST` | none | Deliver fetched mail over LMTP to this host (recommended; see above). |
 | `LMTP_PORT` | `24` | |
 | `LMTP_RECIPIENT` | `{login}` | The LMTP recipient: `{login}` (the user's login), `{local}` (before the @). |
@@ -611,6 +970,14 @@ own (then the oldest).
 
 A reply is sent from the same identity everywhere (toolbar Reply and Reply all, the R key, the
 phone's reply button; `lib/replyIdentity.ts`): the address the mail was sent to (To or Cc), else
-that address without a sub-address (`anna+news@` → `anna@`), else the identity of the connected
-account that fetched it (the `X-Rave-Fetched-From` header, matched to the account's name: the
-identity with the account's own address, else its first), else the default identity.
+that address compared loosely (without a sub-address, `anna+news@` → `anna@`, and Gmail
+addresses without dots), else one of the mailbox's own identities on the domain it was sent to,
+else the identity of the connected account the message belongs to (the account the inbox shows
+it under, worked out from To, Cc, `Delivered-To`, `X-Original-To` and the account that fetched
+it, so also mail forwarded in rather than fetched; then the `X-Rave-Fetched-From` header): its
+identity the mail was delivered to, else the one with the account's own address, else its first.
+Else an identity in `Delivered-To` / `X-Original-To` (Bcc, lists, aliases), else the account
+whose mail you are reading (one account's inbox, or the folder it delivers into; the mailbox's
+own mail takes the mailbox's identity), else an identity on the same domain, else the default
+identity. The domain guesses leave out public providers (gmail.com, outlook.com and the like),
+where another address on the same domain says nothing about which of yours it was for.

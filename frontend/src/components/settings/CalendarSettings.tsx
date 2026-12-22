@@ -1,12 +1,51 @@
 "use client";
 
 import { CalendarDays } from "lucide-react";
-import { resolveWeekStart } from "@/components/calendar/calendarUtils";
+import { getEventColorClasses, resolveWeekStart } from "@/components/calendar/calendarUtils";
+import { Switch } from "@/components/ui/switch";
+import { useTaskLists } from "@/hooks/useTasks";
+import { useHiddenCalendarTaskLists, useSetCalendarTaskList } from "@/hooks/useCalendarTaskLists";
+import { cn } from "@/lib/utils";
 import { formatWeekday } from "@/lib/i18n/format";
 import { useCalendarSettings, useUpdateCalendarSettings } from "@/hooks/useCalendar";
 import { useUiStore } from "@/stores/useUiStore";
 import { useTranslations } from "@/lib/i18n";
 import { SegmentedControl, SettingsPage, SettingsRow, SettingsSection } from "./SettingsUi";
+
+/**
+ * Which task lists' due tasks the calendar shows (all by default, so a new
+ * list shows too); the same choice is in each list's settings in Tasks.
+ */
+function CalendarTaskLists() {
+  const t = useTranslations("settings.calendars");
+  const { data } = useTaskLists();
+  const hidden = useHiddenCalendarTaskLists();
+  const setShown = useSetCalendarTaskList();
+  const lists = data?.lists ?? [];
+  if (lists.length === 0) return null;
+  return (
+    <SettingsSection id="setting-calendar-tasks" title={t("tasksInCalendar")} description={t("tasksInCalendarDescription")}>
+      {lists.map((l) => (
+        <SettingsRow
+          key={l.id}
+          label={
+            <span className="flex min-w-0 items-center gap-2">
+              <span className={cn("size-2.5 shrink-0 rounded-full", getEventColorClasses(l.color).dot)} aria-hidden />
+              <span className="min-w-0 truncate">{l.name}</span>
+            </span>
+          }
+          description={l.account ?? undefined}
+        >
+          <Switch
+            aria-label={t("showListInCalendar", { name: l.name })}
+            checked={!hidden.has(l.id)}
+            onChange={(on) => setShown(l.id, on)}
+          />
+        </SettingsRow>
+      ))}
+    </SettingsSection>
+  );
+}
 
 /** How the calendar is shown. The calendars of Google accounts are under Accounts. */
 export function CalendarSettings() {
@@ -41,6 +80,14 @@ export function CalendarSettings() {
             onChange={(v) => updateCalSettings.mutate({ show_week_numbers: v === "show" })}
           />
         </SettingsRow>
+      </SettingsSection>
+
+      <CalendarTaskLists />
+
+      <SettingsSection title={t("ownCalendars")} card={false}>
+        <p className="text-sm text-muted-foreground" data-testid="own-calendars-hint">
+          {t("ownCalendarsHint")}
+        </p>
       </SettingsSection>
 
       <SettingsSection title={t("accountsMoved")} card={false}>

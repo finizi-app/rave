@@ -116,3 +116,16 @@ pub async fn image(Extension(session): Extension<SessionState>, Path(key): Path<
     );
     res
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::get;
+
+    Routes::new()
+        .route("/avatars", get(lookup))
+        .demo_hidden()
+        .route("/avatars/img/{key}", get(image))
+        .demo_hidden()
+        .authed()
+}

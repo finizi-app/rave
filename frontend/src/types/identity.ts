@@ -12,6 +12,8 @@ export interface Identity {
   reply_to?: string;
   /** How mail from this identity is sent; null: Rave's default server. Never holds a password. */
   smtp?: IdentitySmtp | null;
+  /** A shared mailbox's address the user may send as (kept by the server: not editable or deletable). */
+  shared_mailbox_id?: number | null;
 }
 
 export type IdentitySmtpMode = "default" | "account" | "custom";

@@ -192,11 +192,15 @@ async fn a_missing_archive_folder_fails_the_job() {
 
 #[tokio::test]
 async fn merge_moves_every_message_to_the_target_and_deletes_the_source() {
-    let env = Env::new(MockImapClient::new().with_mailbox(&[("INBOX", 3), ("Archive", 2)]));
+    const SHARED: &str = "shared/tagjobs-team@example.com/INBOX";
+    crate::shared_mailbox::names::note_owner("tagjobs-team@example.com", 9501, "Team");
+    let env = Env::new(MockImapClient::new().with_mailbox(&[("INBOX", 3), ("Archive", 2), (SHARED, 1)]));
     let (work, work_kw) = env.tag("Work").await;
     let (job_tag, job_kw) = env.tag("Job").await;
     let creds = env.ctx().creds;
     env.mock.store_keywords(&creds, "INBOX", &[1, 3], &[job_kw.as_str()], true).await.unwrap();
+    // A shared mailbox's keyword with the same name: not this user's tag.
+    env.mock.store_keywords(&creds, SHARED, &[1], &[job_kw.as_str()], true).await.unwrap();
     env.mock.store_keywords(&creds, "Archive", &[2], &[job_kw.as_str()], true).await.unwrap();
     env.mock.store_keywords(&creds, "INBOX", &[3], &[work_kw.as_str()], true).await.unwrap();
     let plan = JobPlan::Merge { source_id: job_tag.clone(), target_id: work.clone(), folders_done: vec![] };
@@ -210,6 +214,7 @@ async fn merge_moves_every_message_to_the_target_and_deletes_the_source() {
     assert_eq!(tagged("INBOX", &work_kw), [1, 3]);
     assert_eq!(tagged("Archive", &work_kw), [2]);
     assert!(tagged("INBOX", &job_kw).is_empty() && tagged("Archive", &job_kw).is_empty());
+    assert_eq!((tagged(SHARED, &job_kw), tagged(SHARED, &work_kw)), (vec![1], vec![]), "the shared mailbox is left alone");
     let left = env.sql(db::tags::all_tags).await;
     assert_eq!(left.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Work"]);
 }
@@ -280,6 +285,8 @@ fn filters_into_archived_folders_are_rewritten() {
         created_at: String::new(),
         updated_at: String::new(),
         raw: raw.map(Into::into),
+        agent: false,
+        version: None,
     };
     assert_eq!(rule_targets(&rule(actions, None), &folders), ["Car/Service"]);
     assert_eq!(rule_targets(&rule(vec![], Some("if true { fileinto \"Car\"; }")), &folders), ["Car"]);

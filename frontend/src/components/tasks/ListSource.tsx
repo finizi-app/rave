@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarCheck, Lock } from "lucide-react";
+import { CalendarCheck, Lock, Users } from "lucide-react";
 import { GoogleIcon } from "@/components/shared/GoogleIcon";
 import { useTranslations } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -9,13 +9,19 @@ import type { TaskList } from "@/types/task";
 /** Hits a search shows at most (the server's cap). */
 export const SEARCH_LIMIT = 200;
 
-/** Google's G for a Google account's lists, a calendar for a CalDAV account's; the account as tooltip and label. */
+/** Google's G for a Google account's lists, a calendar for a CalDAV account's, people for shared boards; the account as tooltip and label. */
 export function AccountIcon({ kind, account, className }: { kind: TaskList["kind"]; account: string; className?: string }) {
   const t = useTranslations("tasks.source");
-  const title = kind === "google" ? t("google", { account }) : t("caldav", { account });
+  const title = kind === "google" ? t("google", { account }) : kind === "matrix" ? t("matrix", { account }) : t("caldav", { account });
   return (
     <span role="img" aria-label={title} title={title} data-testid="task-account-icon" data-kind={kind} className={cn("inline-flex shrink-0 items-center", className)}>
-      {kind === "google" ? <GoogleIcon className="size-3.5" /> : <CalendarCheck className="size-3.5 text-muted-foreground" aria-hidden="true" />}
+      {kind === "google" ? (
+        <GoogleIcon className="size-3.5" />
+      ) : kind === "matrix" ? (
+        <Users className="size-3.5 text-muted-foreground" aria-hidden="true" />
+      ) : (
+        <CalendarCheck className="size-3.5 text-muted-foreground" aria-hidden="true" />
+      )}
     </span>
   );
 }

@@ -74,6 +74,40 @@ object BridgeLogin {
     private val NETWORK = Regex("^[a-z0-9._-]{1,64}$")
     private val HOST = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
+    /**
+     * The sites each known network signs in on (a host or its subdomains).
+     * Server-supplied cookie domains, request URLs and scripts are only read
+     * from these; an unknown network is shown to the user for confirmation
+     * and then limited to its sign-in host.
+     */
+    private val NETWORK_HOSTS: Map<String, List<String>> = mapOf(
+        "slack" to listOf("slack.com"),
+        "linkedin" to listOf("linkedin.com"),
+        "facebook" to listOf("facebook.com", "messenger.com"),
+        "messenger" to listOf("messenger.com", "facebook.com"),
+        "instagram" to listOf("instagram.com", "facebook.com"),
+        "meta" to listOf("facebook.com", "messenger.com", "instagram.com"),
+        "gmessages" to listOf("messages.google.com", "google.com"),
+        "googlechat" to listOf("chat.google.com", "google.com"),
+        "twitter" to listOf("x.com", "twitter.com"),
+        "bluesky" to listOf("bsky.app", "bsky.social"),
+        "whatsapp" to listOf("web.whatsapp.com", "whatsapp.com"),
+        "telegram" to listOf("web.telegram.org", "telegram.org"),
+        "signal" to listOf("signal.org"),
+    )
+
+    /** The built-in hosts for a network, or null when it is unknown and the user must confirm. */
+    fun knownHosts(network: String): List<String>? = NETWORK_HOSTS[network.lowercase(Locale.ROOT)]
+
+    /** Whether [host] is one of the allowed hosts or below one of them. */
+    fun hostAllowed(host: String, allowedHosts: List<String>): Boolean {
+        val h = host.lowercase(Locale.ROOT)
+        return allowedHosts.any { domainMatches(h, it) }
+    }
+
+    /** The hosts allowed for a request when the user has not overridden them. */
+    fun effectiveHosts(req: Request): List<String> = knownHosts(req.network) ?: listOf(req.host)
+
     private fun JSONObject.str(key: String): String? =
         if (has(key) && !isNull(key)) (opt(key) as? String) else null
 
@@ -191,13 +225,14 @@ object BridgeLogin {
         header?.split(';')?.mapNotNull { p -> p.indexOf('=').takeIf { it > 0 }?.let { p.substring(0, it).trim() } }.orEmpty()
 
     /** URLs to ask CookieManager for a cookie source: its domain (else the sign-in host), then the current page below it. */
-    fun cookieUrls(source: Source, signInHost: String, pageUrl: String?): List<String> {
+    fun cookieUrls(source: Source, signInHost: String, pageUrl: String?, allowedHosts: List<String> = listOf(signInHost)): List<String> {
         val d = source.cookieDomain ?: signInHost
+        if (!hostAllowed(d, allowedHosts)) return emptyList()
         val out = mutableListOf("https://$d/")
         val page = httpsUrl(pageUrl)
         if (page != null) {
             val host = URI(page).host.lowercase(Locale.ROOT)
-            if (domainMatches(host, d) && host != d) out.add(page)
+            if (hostAllowed(host, allowedHosts) && domainMatches(host, d) && host != d) out.add(page)
         }
         return out
     }
@@ -247,18 +282,21 @@ object BridgeLogin {
         val headers: List<Pair<String, Map<String, String>>> = emptyList(),
         val pageUrl: String? = null,
         val userAgent: String? = null,
+        /** Hosts allowed for this sign-in (from the built-in table or the user's confirmation). */
+        val allowedHosts: List<String> = emptyList(),
     )
 
     private fun bounded(v: String?): String? = v?.takeIf { it.isNotEmpty() && it.length <= MAX_VALUE }
 
     /** One field's raw value from what was seen, or null. */
     fun valueFor(req: Request, field: Field, seen: Seen): String? {
+        val hosts = seen.allowedHosts.ifEmpty { effectiveHosts(req) }
         bounded(seen.extracted[field.id])?.let { return it }
         for (s in field.sources) {
             val v = when (s.type) {
-                "cookie" -> cookieUrls(s, req.host, seen.pageUrl).firstNotNullOfOrNull { cookieValue(seen.cookies(it), s.name) }
+                "cookie" -> cookieUrls(s, req.host, seen.pageUrl, hosts).firstNotNullOfOrNull { cookieValue(seen.cookies(it), s.name) }
                 "local_storage" -> seen.localStorage[s.name]
-                "request_header" -> headerValue(req, s, seen)
+                "request_header" -> headerValue(req, s, seen, hosts)
                 else -> null // request_body and special: only through extract_js
             }
             bounded(v)?.let { return it }
@@ -266,16 +304,13 @@ object BridgeLogin {
         return null
     }
 
-    private fun headerValue(req: Request, s: Source, seen: Seen): String? {
+    private fun headerValue(req: Request, s: Source, seen: Seen, allowedHosts: List<String>): String? {
         val name = s.name.lowercase(Locale.ROOT)
         val rx = s.urlRegex?.let { regex(it) }
         for ((url, headers) in seen.headers.asReversed()) {
-            if (s.urlRegex != null) {
-                if (rx == null || !rx.containsMatchIn(url)) continue
-            } else {
-                val host = Origin.of(url)?.host ?: continue
-                if (!domainMatches(host, siteOf(req.host))) continue
-            }
+            val host = Origin.of(url)?.host ?: continue
+            if (!hostAllowed(host, allowedHosts)) continue
+            if (s.urlRegex != null && (rx == null || !rx.containsMatchIn(url))) continue
             // The WebView does not show the Cookie header to the app: the cookies for that URL.
             val v = when (name) {
                 "cookie" -> seen.cookies(url)
@@ -287,9 +322,6 @@ object BridgeLogin {
         if (name == "user-agent") return seen.userAgent
         return null
     }
-
-    /** The registrable-ish part of a host (last two labels): `www.linkedin.com` → `linkedin.com`. */
-    fun siteOf(host: String): String = host.split('.').takeLast(2).joinToString(".")
 
     /** Every field found, raw (the page normalises as for a paste). */
     fun collect(req: Request, seen: Seen): Map<String, String> {
@@ -312,23 +344,45 @@ object BridgeLogin {
     fun wantsHeaders(req: Request): Boolean = req.fields.any { f -> f.sources.any { it.type == "request_header" } }
 
     /**
-     * Starts the step's `extract_js` (an expression for a promise, or a function returning one)
-     * once per document; the result lands in `window[key]`. The bridge's code runs as is.
+     * Whether the step's scripts may run on [pageUrl]: only on https pages of
+     * one of the network's allowed hosts. Unknown networks use the host the
+     * user confirmed.
      */
-    fun startScript(req: Request, key: String): String? {
+    fun scriptAllowed(req: Request, pageUrl: String?, allowedHosts: List<String> = effectiveHosts(req)): Boolean {
+        val host = shownHost(pageUrl) ?: return false
+        return hostAllowed(host, allowedHosts)
+    }
+
+    /** JavaScript that checks the real page host before touching its DOM/storage. */
+    private fun hostGuardJs(allowedHosts: List<String>, blocked: String): String {
+        val hs = JSONArray(allowedHosts).toString()
+        return "var hs=$hs;var h=(location.hostname||'').toLowerCase();" +
+            "var ok=location.protocol==='https:';if(ok){ok=false;for(var i=0;i<hs.length;i++){var d=hs[i];" +
+            "if(h===d||h.slice(-d.length-1)==='.'+d){ok=true;break;}}}" +
+            "if(!ok)$blocked"
+    }
+
+    /**
+     * Starts the step's `extract_js` (an expression for a promise, or a function returning one)
+     * once per document; the result lands in `window[key]`. The bridge's code runs as is, on an
+     * allowed https page only.
+     */
+    fun startScript(req: Request, key: String, allowedHosts: List<String> = effectiveHosts(req)): String? {
         val js = req.extractJs ?: return null
         val k = JSONObject.quote(key)
-        return "(function(){var k=$k;if(window[k])return;window[k]={done:false};" +
+        val guard = hostGuardJs(allowedHosts, "return;")
+        return "(function(){$guard var k=$k;if(window[k])return;window[k]={done:false};" +
             "Promise.resolve().then(function(){var r=(\n$js\n);return typeof r==='function'?r():r;})" +
             ".then(function(v){window[k]={done:true,v:(v&&typeof v==='object')?v:{}};}," +
             "function(){window[k]={done:true,v:{}};});})()"
     }
 
     /** Reads the wanted localStorage keys and the extract result; evaluates to a JSON string. */
-    fun pollScript(req: Request, key: String): String {
+    fun pollScript(req: Request, key: String, allowedHosts: List<String> = effectiveHosts(req)): String {
         val keys = JSONArray(localStorageKeys(req)).toString()
         val k = JSONObject.quote(key)
-        return "(function(){var o={ls:{},x:null};try{var n=$keys;for(var i=0;i<n.length;i++){try{" +
+        val guard = hostGuardJs(allowedHosts, "return JSON.stringify({ls:{},x:null});")
+        return "(function(){var o={ls:{},x:null};try{$guard var n=$keys;for(var i=0;i<n.length;i++){try{" +
             "var v=window.localStorage.getItem(n[i]);if(v!=null)o.ls[n[i]]=String(v);}catch(e){}}" +
             "var s=window[$k];if(s&&s.done)o.x=s.v;}catch(e){}return JSON.stringify(o);})()"
     }

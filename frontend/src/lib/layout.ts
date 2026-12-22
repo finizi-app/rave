@@ -97,7 +97,8 @@ function update(force = false) {
 function onFocusOut() {
   clearTimeout(focusTimer);
   focusTimer = setTimeout(() => {
-    if (!editableFocused()) update();
+    // The page may be gone by then (a test's window torn down).
+    if (typeof window !== "undefined" && !editableFocused()) update();
   }, 1000);
 }
 

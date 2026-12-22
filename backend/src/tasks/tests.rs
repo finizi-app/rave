@@ -61,6 +61,9 @@ async fn local_tasks_are_created_changed_completed_and_deleted() {
     .unwrap();
     let r = create_with(&b, &pool, USER, caldav, &Patch { title: Some("x".into()), ..Patch::default() }).await;
     assert_eq!(r.unwrap_err(), TaskError::Unavailable);
+    // Usage counts (crate::internal_stats): only what was made and done.
+    let stats = pool.stats();
+    assert_eq!((stats.pending(USER, crate::internal_stats::Key::TasksCreated), stats.pending(USER, crate::internal_stats::Key::TasksCompleted)), (2, 1));
 }
 
 #[tokio::test]
@@ -97,7 +100,7 @@ async fn lists_of_raves_own() {
     let ls = db::pool::with_user_db(&pool, USER, store::lists).await.unwrap();
     assert_eq!(ls.iter().map(|l| (l.name.as_str(), l.kind.as_str())).collect::<Vec<_>>(), [("Tasks", "local")], "a default list");
     let id = db::pool::with_user_db(&pool, USER, |c| store::create_local_list(c, "Home", "green")).await.unwrap().unwrap();
-    db::pool::with_user_db(&pool, USER, move |c| store::update_list(c, id, Some("House"), Some("teal"))).await.unwrap();
+    db::pool::with_user_db(&pool, USER, move |c| store::update_list(c, id, Some("House"), Some("teal"), None)).await.unwrap();
     let l = db::pool::with_user_db(&pool, USER, move |c| store::list(c, id)).await.unwrap().unwrap();
     assert_eq!((l.name.as_str(), l.color.as_str()), ("House", "teal"));
     assert!(store::check_color("chartreuse").is_err());
@@ -120,6 +123,14 @@ fn three_way_takes_the_users_fields_unless_both_changed_one() {
     let theirs_due = Todo { due: Some(vtodo::Due { value: "2027-01-01".into(), all_day: true, zone: None }), ..base.clone() };
     assert_eq!(three_way(&base, &theirs_due, &Patch { due: Some(None), ..Patch::default() }), None);
     assert!(three_way(&base, &theirs_due, &Patch { priority: Some(1), ..Patch::default() }).is_some());
+    // A board move (status and column) against a status or column changed elsewhere.
+    let move_to = |status: &str, column: Option<&str>| Patch { status: Some(status.into()), column: Some(column.map(str::to_string)), ..Patch::default() };
+    let theirs_doing = Todo { status: Some("IN-PROCESS".into()), ..base.clone() };
+    assert_eq!(three_way(&base, &theirs_doing, &move_to("NEEDS-ACTION", Some("review"))), None, "both moved it");
+    assert!(three_way(&base, &theirs_doing, &move_to("IN-PROCESS", None)).is_some(), "the same move");
+    assert!(three_way(&base, &theirs_notes, &move_to("COMPLETED", None)).is_some(), "a move and a text change");
+    let theirs_column = Todo { column: Some("qa".into()), ..base.clone() };
+    assert_eq!(three_way(&base, &theirs_column, &move_to("NEEDS-ACTION", Some("review"))), None);
 }
 
 #[tokio::test]
@@ -153,7 +164,7 @@ async fn the_mail_is_found_where_it_is_now() {
     let t = create_with(&none(), &pool, USER, list, &p).await.unwrap();
     let find = |t: store::TaskView| {
         let pool = Arc::clone(&pool);
-        async move { db::pool::with_user_db(&pool, USER, move |c| find_mail(c, &t)).await.unwrap() }
+        async move { db::pool::with_user_db(&pool, USER, move |c| find_mail(c, &t, |_| true)).await.unwrap() }
     };
     assert_eq!(find(t.clone()).await, None, "not in the cache");
     let msg = |folder: &'static str, uid: u32, id: &'static str| {

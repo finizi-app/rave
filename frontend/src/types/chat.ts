@@ -11,6 +11,12 @@ export interface ChatState {
   external_available?: boolean;
   /** The user's own Matrix account on another homeserver, next to the internal one. */
   external?: ChatExternalAccount | null;
+  /**
+   * The server's own chat was turned off by its administrator while the user
+   * had it on (also with `mode: null`); their chats are kept for when it is on
+   * again. Older servers leave it out.
+   */
+  server_chat_off?: boolean;
 }
 
 export interface ChatExternalAccount {
@@ -135,6 +141,7 @@ export interface ChatLast extends ChatShown {
 export type ChatNotifyLevel = "all" | "mentions" | "off";
 
 export interface ChatRoom {
+  history_id?: number;
   id: string;
   name: string | null;
   /** "whatsapp", "signal", ...; null for a plain Matrix room. */
@@ -143,6 +150,8 @@ export interface ChatRoom {
   direct: boolean;
   /** The one other person of a chat with one (their Matrix ID); null in groups (older servers leave it out). */
   partner?: string | null;
+  /** The user's own chat on a network (with their own account there: Slack's chat with yourself). */
+  own_chat?: boolean;
   unread: number;
   notifications: number;
   /** Muted in Matrix (push rules), or snoozed: left out of the Chat icon's count (older servers leave it out). */
@@ -162,6 +171,8 @@ export interface ChatRoom {
   logins?: string[];
   /** Tagged low priority: left out of the Chat icon's count. */
   low_priority?: boolean;
+  /** A network's status updates (WhatsApp's status broadcast, #152): only listed while the user shows them. */
+  status_broadcast?: boolean;
   /** When the last message was sent, ms; null when the room has none. */
   ts: number | null;
   last: ChatLast | null;
@@ -175,6 +186,8 @@ export interface ChatRoom {
   homeserver?: string | null;
   /** Marked unread by the user (cleared when the room is read). */
   marked_unread?: boolean;
+  /** A bridge's management room (its bot's notices and commands): the bridge's id, else null. Not a chat. */
+  bridge_room?: string | null;
 }
 
 /** Per message type (`m.image`, `m.file`, ...): which file types and how large. */
@@ -231,9 +244,17 @@ export interface ChatRoomsResponse {
   /** How many invites (older servers: a count only). */
   invites: number | unknown[];
   invite_list?: ChatInvite[];
+  /** The bridges' management rooms, kept out of `rooms` (older servers leave it out). */
+  bridge_rooms?: ChatRoom[];
 }
 
 export interface ChatMessage extends ChatShown {
+  delivery_status?: {
+    state: "sending" | "sent" | "delivered" | "read" | "failed";
+    delivered: number;
+    read: number;
+    total: number | null;
+  } | null;
   event_id: string;
   sender: string;
   sender_name: string | null;
@@ -335,10 +356,37 @@ export interface ChatMember {
   avatar?: string | null;
 }
 
+/** A person in a room as the profile panel shows them (GET /chat/rooms/{room}/members/{user}). */
+export interface ChatProfile {
+  user_id: string;
+  name: string;
+  /** Their picture (a path under /api, see ChatAvatar), or null. */
+  avatar: string | null;
+  own: boolean;
+  /** A bridge's bot. */
+  bot: boolean;
+  membership: "join" | "invite" | "leave" | "ban" | "knock";
+  /** The network they are on (`whatsapp`, ...), `matrix` for a Matrix user; null for a bot. */
+  network: string | null;
+  /** The bridge whose ghost (or bot) they are; `name` null when Rave does not run it. */
+  bridge: { id: string; name: string | null } | null;
+  /** Who they are on the network as the bridge says (`tel:+46…`, `mailto:…`, a user name); empty when not known. */
+  identifiers: string[];
+  /** Their Matrix ID's server. */
+  server: string;
+}
+
 export interface ChatTimeline {
   messages: ChatMessage[];
   utd: number;
   prev_available: boolean;
+  /**
+   * The server answered from the room's cached page (the room is slow to load):
+   * the fresh one follows as a ChatTimelineFresh event. Older servers leave it out.
+   */
+  stale?: boolean;
+  /** When the cached page was rendered (ms), with `stale`; else null. */
+  as_of?: number | null;
 }
 
 export interface BridgeLoginFlow {
@@ -350,7 +398,14 @@ export interface BridgeLoginFlow {
 export interface BridgeLogin {
   id: string;
   name: string;
+  /** The bridge state: CONNECTED, CONNECTING, BACKFILLING, TRANSIENT_DISCONNECT, BAD_CREDENTIALS, LOGGED_OUT, UNKNOWN_ERROR, ... */
   state: string;
+  /** The bridge's error code for the state (`wa-logged-out`), else null. */
+  state_error?: string | null;
+  /** What the bridge says of the state, as it says it (not translated), else null. */
+  state_message?: string | null;
+  /** When the state was set, seconds. */
+  state_ts?: number | null;
   /** What `chat_muted_logins` holds to mute this login's chats (`whatsapp:46700000000`); older servers leave it out. */
   mute_key?: string;
 }
@@ -399,6 +454,10 @@ export interface BridgeCookiesParams {
   fields?: BridgeCookieField[];
   /** Script for an embedded browser (the Android app): evaluates to a promise of field id → value. */
   extract_js?: string;
+  /** Meant to run in a webview the user does not see (Google Messages' BotGuard check). */
+  hidden?: boolean;
+  /** Only an embedded browser running `extract_js` can produce the values. */
+  js_required?: boolean;
 }
 
 /** A step of a mautrix bridgev2 login (provisioning API), as the bridge sent it. */
@@ -441,6 +500,8 @@ export interface ChatBridge {
   active_login: { login_id: string; step: BridgeStep } | null;
   /** The bridge could not be asked (not set up, down). */
   error?: string;
+  /** The user's room with the bridge's bot (its notices and commands), else null. */
+  management_room?: string | null;
 }
 
 export interface ChatBridgesResponse {
@@ -467,6 +528,8 @@ export type ChatWsEvent =
         filename?: string | null;
         event_id: string;
         ts: number;
+        /** In a bridge's management room: the bridge's id (its notices change a login's state, not the chat list). */
+        bridge_room?: string;
       };
     }
   | { type: "ChatRoomUpdate"; data: { room: ChatRoom } }
@@ -474,6 +537,15 @@ export type ChatWsEvent =
   | { type: "ChatRoomGone"; data: { room: string } }
   /** A reaction came or went, or a message was deleted: the room's timeline loads again. */
   | { type: "ChatTimelineChange"; data: { room: string; kind: "reaction" | "redaction" | string } }
+  /**
+   * The fresh page of a room a window was shown from the cache: for the timeline
+   * asked with `back`, answered from the page rendered at `base` (its `as_of`).
+   * A message unchanged since then is only its event ID.
+   */
+  | {
+      type: "ChatTimelineFresh";
+      data: { room: string; back: number; base: number; messages: (ChatMessage | string)[]; utd: number; prev_available: boolean };
+    }
   | { type: "ChatBridgeLogin"; data: { bridge: string; login_id: string; step: BridgeStep } }
   /** Who is typing in a room now (not the user); empty when nobody is. */
   | { type: "ChatTyping"; data: { room: string; users: { user_id: string; name: string }[] } };

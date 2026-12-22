@@ -7,6 +7,8 @@ import type { Identity } from "@/types/identity";
 import { SendThroughForm } from "../SendThrough";
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() }));
+// Paths without the browser's zone (hooks/__tests__/fetchedTodayTimeZone.test.tsx has it).
+vi.mock("@/lib/timeZoneQuery", () => ({ timeZoneQuery: () => "" }));
 vi.mock("@/lib/api", () => ({ apiGet: api.get, apiPost: api.post, apiPut: api.put, apiDelete: api.del }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -47,7 +49,7 @@ describe("SendThroughForm", () => {
   });
 
   it("sets up a custom server, tests the login and sends a test message", async () => {
-    api.post.mockResolvedValueOnce({ ok: true, sent_to: null }).mockResolvedValueOnce({ ok: true, sent_to: "hek@ekblad.example" });
+    api.post.mockResolvedValueOnce({ ok: true, sent_to: null }).mockResolvedValueOnce({ ok: true, sent_to: "alex@home.example" });
     api.put.mockResolvedValue({ smtp: { mode: "custom" } });
     renderIt();
     fireEvent.change(screen.getByLabelText("Send through"), { target: { value: "custom" } });
@@ -68,7 +70,7 @@ describe("SendThroughForm", () => {
       send: false,
     });
     fireEvent.click(screen.getByRole("button", { name: /Send test message/ }));
-    await screen.findByText("Test message sent to hek@ekblad.example.");
+    await screen.findByText("Test message sent to alex@home.example.");
     fireEvent.click(screen.getByRole("button", { name: /Save/ }));
     await waitFor(() => expect(api.put).toHaveBeenCalledWith("/identities/4/smtp", expect.objectContaining({ mode: "custom", port: 587 })));
   });

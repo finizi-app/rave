@@ -34,6 +34,8 @@ vi.mock("@/stores/useUiStore", () => ({
 
 vi.mock("@/hooks/useCalendar", () => ({
   useDeleteEvent: () => mockDeleteEvent,
+  useCalendarEvent: () => ({ data: undefined }),
+  useSchedulingInfo: () => ({ data: undefined }),
 }));
 
 vi.mock("@/lib/motion/AnimatedDiv", () => ({
@@ -96,7 +98,7 @@ describe("CalendarContextMenu", () => {
     // Two delete buttons - first is the initial "Delete", second is confirm "Delete"
     const deleteButtons = screen.getAllByText("Delete");
     fireEvent.click(deleteButtons[deleteButtons.length - 1]);
-    expect(mockDeleteEvent.mutate).toHaveBeenCalledWith("ev-1", expect.any(Object));
+    expect(mockDeleteEvent.mutate).toHaveBeenCalledWith({ id: "ev-1" }, expect.any(Object));
   });
 
   it("Escape in confirm step goes back to main menu without closing", () => {
@@ -139,6 +141,22 @@ describe("CalendarContextMenu", () => {
     expect(screen.getByText(/New event on/)).toBeTruthy();
     const label = state.date.toLocaleDateString(appLocale(), { month: "short", day: "numeric" });
     expect(screen.getByText(new RegExp(label))).toBeTruthy();
+  });
+
+  it("offers the day's note on a day and a time slot only when Notes is on", () => {
+    const date = new Date(2026, 5, 15);
+    const onOpenDayNote = vi.fn();
+    const onClose = vi.fn();
+    const { rerender } = render(<CalendarContextMenu state={{ x: 0, y: 0, type: "day", date }} onClose={onClose} timeFormat="12h" />);
+    expect(screen.queryByTestId("context-open-day-note")).toBeNull();
+    rerender(<CalendarContextMenu state={{ x: 0, y: 0, type: "day", date }} onClose={onClose} timeFormat="12h" onOpenDayNote={onOpenDayNote} />);
+    fireEvent.click(screen.getByText("Open day note"));
+    expect(onOpenDayNote).toHaveBeenCalledWith(date);
+    expect(onClose).toHaveBeenCalled();
+    rerender(<CalendarContextMenu state={{ x: 0, y: 0, type: "slot", date, hour: 9 }} onClose={onClose} timeFormat="12h" onOpenDayNote={onOpenDayNote} />);
+    expect(screen.getByTestId("context-open-day-note")).toBeTruthy();
+    rerender(<CalendarContextMenu state={makeEventState()} onClose={onClose} timeFormat="12h" onOpenDayNote={onOpenDayNote} />);
+    expect(screen.queryByTestId("context-open-day-note")).toBeNull();
   });
 });
 

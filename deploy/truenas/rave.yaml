@@ -2,8 +2,18 @@
 # three dots -> Install via YAML. Name the app "rave" and paste this file.
 # See docs/truenas.md.
 #
-#   rave   the all-in-one image: Rave and its mailbox store (Dovecot)
-#   tika   optional: reads PDF and Office attachments for search
+#   rave   the all-in-one image: Rave, its mailbox store (Dovecot) and its
+#          chat (off until RAVE_CHAT is "on")
+#
+# Rave reads the text of PDF, Office and OpenDocument attachments and files
+# itself, with OCR for scans and photos: no Tika is needed.
+#
+# Files is on (each user's own files with versions, thumbnails and search
+# inside them; FILES_ENABLED below).
+#
+# Office previews of Word, Excel, PowerPoint, OpenDocument and RTF files are
+# built in (RAVE_OFFICE_PREVIEWS below). The rave-aio:full image instead of
+# :latest has every chat bridge.
 #
 # Before installing, change the one path below (/mnt/tank/apps/rave) to a
 # dataset of yours. Every setting is an environment variable here; an empty
@@ -12,22 +22,26 @@
 
 services:
   rave:
+    # :full for every chat bridge (above).
     image: ghcr.io/henrikekblad/rave-aio:latest
     restart: unless-stopped
-    # rave-aio stops Rave, then Dovecot.
+    # rave-aio stops Rave and the chat together, then Dovecot (8 s at most).
     stop_grace_period: 20s
-    depends_on:
-      tika:
-        condition: service_started
     ports:
       # The web app, over plain http on the LAN: http://<TrueNAS address>:3011
       - "3011:3001"
       # IMAPS for other mail apps (Thunderbird, a phone), off by default:
       # remove the # to publish it. Plain IMAP (143) is never published.
       #- "993:993"
+    # The Office converter's documents in memory while it works on them
+    # (rave-aio uses this tmpfs when it is there, else the container's disk).
+    # It holds only the files being converted, at most a few hundred MB, and
+    # counts towards the memory limit while it does.
+    tmpfs:
+      - /run/rave-aio:size=512m
     volumes:
       # Everything Rave keeps, in one folder: rave/ (settings, search index,
-      # the keys of connected accounts), mail/ (Maildir), auth/ (the user
+      # Files, the keys of connected accounts), mail/ (Maildir), auth/ (the user
       # list), ssl/ (the IMAPS certificate).
       - type: bind
         source: /mnt/tank/apps/rave
@@ -36,10 +50,16 @@ services:
           create_host_path: true
     environment:
       TZ: Etc/UTC
-      # Searching inside attachments. Remove the tika service below and
-      # empty this to run without it (attachment names stay searchable);
-      # adding it later reads the mail you already have.
-      TIKA_URL: http://tika:9998
+      # Office previews: Word, Excel, PowerPoint, OpenDocument text and
+      # spreadsheet, and RTF files open as a PDF, converted inside the
+      # container. "off": they download.
+      RAVE_OFFICE_PREVIEWS: "on"
+      # Files: each user's own files and folders next to the mail, with
+      # versions, thumbnails and search inside them. "false" hides it.
+      FILES_ENABLED: "true"
+      # What each user's files may take (MB), versions and the trash
+      # included; 0: no limit.
+      FILES_QUOTA_MB: "5120"
       # Empty: the login made on the first-run page is the administrator.
       RAVE_ADMINS: ""
       # Empty unless an HTTPS reverse proxy is in front; then only its
@@ -52,9 +72,19 @@ services:
       # Administrators set up an authenticator app before Administration
       # opens; false only when Rave is reachable on your LAN alone.
       RAVE_ADMIN_REQUIRE_2FA: "true"
-      # Chat (beta): users may connect their own Matrix account (Settings →
+      # Chat: users may connect their own Matrix account (Settings →
       # Chat). "off": no one can.
       MATRIX_EXTERNAL: "on"
+      # Chat with WhatsApp, Signal and other networks: "on" runs the
+      # internal Matrix server and the bridges below inside the container
+      # (about 110 MB more memory with two). "off" again keeps its data.
+      RAVE_CHAT: "off"
+      # whatsapp, signal, telegram, gmessages; with :full also facebook,
+      # instagram, slack, linkedin, bluesky, twitter.
+      CHAT_BRIDGES: whatsapp,signal
+      # Telegram only with an app id and hash from my.telegram.org/apps.
+      TELEGRAM_API_ID: ""
+      TELEGRAM_API_HASH: ""
       # Owner of the mail files: TrueNAS's "apps" user.
       MAIL_UID: "568"
       MAIL_GID: "568"
@@ -62,23 +92,8 @@ services:
       WEBAUTHN_RP_ID: ""
       WEBAUTHN_RP_ORIGIN: ""
     networks:
-      - rave-internal
       - rave-edge
 
-  tika:
-    image: apache/tika:3.4.0.0
-    restart: unless-stopped
-    environment:
-      JAVA_TOOL_OPTIONS: -Xmx256m
-    # Up to about 1.5 GB while it reads an attachment, a few hundred MB idle.
-    mem_limit: 1536m
-    # No ports and no internet: it parses untrusted files.
-    networks:
-      - rave-internal
-
 networks:
-  # Rave and Tika; no way out.
-  rave-internal:
-    internal: true
   # Rave's way out (fetching your accounts, sending) and the web port.
   rave-edge: {}

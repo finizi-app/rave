@@ -131,3 +131,17 @@ pub async fn add_sender(
     .map_err(map_error)?;
     Ok(Json(settings).into_response())
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, post};
+
+    Routes::new()
+        .route(
+            "/settings/remote-images",
+            get(get_settings).put(update_settings),
+        )
+        .route("/settings/remote-images/senders", post(add_sender))
+        .authed()
+}

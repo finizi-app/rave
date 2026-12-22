@@ -1,7 +1,11 @@
 "use client";
 
+import { useCallback } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { isBusyBlock, labelBusyBlocks } from "@/components/calendar/calendarUtils";
+import { useTranslations } from "@/lib/i18n";
 import { apiGet, apiPost, apiPut, apiDelete } from "@/lib/api";
+import { reportInvitations } from "@/lib/calendarInvitations";
 import type {
   CalendarEvent,
   CalendarEventsResponse,
@@ -9,6 +13,8 @@ import type {
   CreateEventRequest,
   UpdateEventRequest,
   RecurrenceScope,
+  InvitationsOutcome,
+  SchedulingInfo,
   MeetingTemplate,
   MeetingTemplatesResponse,
 } from "@/types/calendar";
@@ -18,7 +24,17 @@ import type {
  * (the calendar's swipe neighbours) - fetched once and kept, not polled.
  */
 export function useCalendarEvents(start: string, end: string, { background = false }: { background?: boolean } = {}) {
+  const t = useTranslations("calendar.sharing");
+  // Busy blocks of free/busy calendars come without a title: "Busy" / "Tentative" here.
+  const select = useCallback(
+    (data: CalendarEventsResponse): CalendarEventsResponse => {
+      const events = labelBusyBlocks(data.events, { busy: t("busy"), tentative: t("tentative") });
+      return events === data.events ? data : { ...data, events };
+    },
+    [t],
+  );
   return useQuery({
+    select,
     queryKey: ["calendar-events", start, end],
     queryFn: () =>
       apiGet<CalendarEventsResponse>(
@@ -31,24 +47,45 @@ export function useCalendarEvents(start: string, end: string, { background = fal
   });
 }
 
+/** Whether an event id names a busy block of a free/busy calendar (`share:<share>:busy-<hash>`). */
+export function isBusyBlockId(id: string | null): boolean {
+  return !!id && /^share:[0-9a-f]{32}:busy-/.test(id);
+}
+
+/**
+ * One event. A busy block is not fetched (the server knows no such event):
+ * it is taken from the listings already loaded.
+ */
 export function useCalendarEvent(id: string | null) {
-  return useQuery({
+  const queryClient = useQueryClient();
+  const t = useTranslations("calendar.sharing");
+  const busy = isBusyBlockId(id);
+  const listed = useQuery({
     queryKey: ["calendar-event", id],
     queryFn: () => apiGet<CalendarEvent>(`/calendar/events/${id}`),
-    enabled: !!id,
+    enabled: !!id && !busy,
   });
+  if (!busy) return listed;
+  let found: CalendarEvent | undefined;
+  for (const [, data] of queryClient.getQueriesData<CalendarEventsResponse>({ queryKey: ["calendar-events"] })) {
+    found = data?.events.find((e) => e.id === id && isBusyBlock(e));
+    if (found) break;
+  }
+  const data = found ? labelBusyBlocks([found], { busy: t("busy"), tentative: t("tentative") })[0] : undefined;
+  return { ...listed, data } as typeof listed;
 }
 
 export function useCreateEvent() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateEventRequest) =>
-      apiPost<CalendarEvent>(
+      apiPost<CalendarEvent & { invitations?: InvitationsOutcome }>(
         "/calendar/events",
         body as unknown as Record<string, unknown>,
       ),
-    onSuccess: () => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["calendar-events"] });
+      reportInvitations(data?.invitations);
     },
   });
 }
@@ -56,11 +93,12 @@ export function useCreateEvent() {
 export function useUpdateEvent() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, scope, ...body }: UpdateEventRequest & { id: string; scope?: RecurrenceScope }) =>
-      apiPut<CalendarEvent>(
-        `/calendar/events/${id}${scope ? `?scope=${scope}` : ""}`,
+    mutationFn: ({ id, scope, quiet, ...body }: UpdateEventRequest & { id: string; scope?: RecurrenceScope; quiet?: boolean }) =>
+      apiPut<CalendarEvent & { invitations?: InvitationsOutcome }>(
+        `/calendar/events/${id}${eventQuery(scope, quiet)}`,
         body as unknown as Record<string, unknown>,
       ),
+    onSuccess: (data) => reportInvitations(data?.invitations),
     // Also after a failure: a CalDAV conflict has reloaded the event.
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["calendar-events"] });
@@ -73,14 +111,47 @@ export function useDeleteEvent() {
   const queryClient = useQueryClient();
   return useMutation({
     /** An id, or an occurrence of a repeating event with which ones to delete. */
-    mutationFn: (target: string | { id: string; scope: RecurrenceScope }) =>
+    mutationFn: (target: string | { id: string; scope?: RecurrenceScope; quiet?: boolean }) =>
       typeof target === "string"
-        ? apiDelete(`/calendar/events/${target}`)
-        : apiDelete(`/calendar/events/${target.id}?scope=${target.scope}`),
+        ? apiDelete<{ status: string; invitations?: InvitationsOutcome }>(`/calendar/events/${target}`)
+        : apiDelete<{ status: string; invitations?: InvitationsOutcome }>(`/calendar/events/${target.id}${eventQuery(target.scope, target.quiet)}`),
+    onSuccess: (data) => reportInvitations(data?.invitations),
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["calendar-events"] });
       queryClient.invalidateQueries({ queryKey: ["calendar-event"] });
     },
+  });
+}
+
+/** `?scope=…&quiet=true` for a change or deletion ("" when neither). */
+function eventQuery(scope?: RecurrenceScope, quiet?: boolean): string {
+  const q = new URLSearchParams();
+  if (scope) q.set("scope", scope);
+  if (quiet) q.set("quiet", "true");
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+/**
+ * Who mails a calendar's guests and from which address: one of Rave's own
+ * calendars (`calendar`, null: the default) or a CalDAV one (`caldav`).
+ * `null`: nothing to ask (Google, Outlook).
+ */
+export function useSchedulingInfo(target: { calendar?: number | null; caldav?: number; shared?: boolean } | null) {
+  const query = !target
+    ? ""
+    : target.shared
+      ? "?shared=true"
+      : target.caldav !== undefined
+      ? `?caldav=${target.caldav}`
+      : target.calendar != null
+        ? `?calendar=${target.calendar}`
+        : "";
+  return useQuery({
+    queryKey: ["calendar-scheduling", query],
+    queryFn: () => apiGet<SchedulingInfo>(`/calendar/scheduling${query}`),
+    enabled: !!target,
+    staleTime: 60_000,
   });
 }
 

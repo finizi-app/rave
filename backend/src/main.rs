@@ -1,31 +1,47 @@
 #![forbid(clippy::too_many_arguments)]
 
+mod activity_log;
 mod calendar;
+mod caldav_server;
 mod config;
 mod contacts;
 mod dav;
 mod csp;
+mod data_lock;
 mod demo;
 mod error;
 mod extra_ca;
 mod db;
 mod fetch;
+mod files;
+mod files_import;
+mod follow_up;
+mod filter_suggest;
 mod email_theme;
 mod folder_cipher;
 mod folder_kind;
+mod auto_empty;
 mod healthcheck;
 mod image_proxy;
+mod immich;
 mod avatars;
 mod inline_parts;
+mod internal_stats;
 mod imap;
 mod imap_utf7;
 mod tag_jobs;
+mod bulk_jobs;
 mod tag_keywords;
 mod link_proxy;
 mod mail_webhook;
 mod mail_transport;
 mod mfa;
+mod mute;
+mod notebook;
 mod net_guard;
+mod network_fs;
+mod ocr;
+mod pgp_keyserver;
 mod office_preview;
 mod sieve;
 mod smtp;
@@ -35,21 +51,27 @@ mod realtime;
 mod remote_images;
 mod routes;
 mod search;
+mod sender_trust;
 mod secret_box;
 mod snippet;
 mod unsubscribe;
 mod users;
+mod video_transcode;
 mod mcp;
 mod log_filter;
 #[cfg(feature = "matrix")]
 mod matrix;
+mod shared_mailbox;
 mod shutdown;
+mod signature;
 mod snooze;
 mod tasks;
 mod unread_badge;
 mod native_push;
+mod push_images;
 mod web_push;
 mod webhooks;
+mod webdav;
 #[cfg(test)]
 mod test_support;
 
@@ -68,8 +90,24 @@ use crate::mfa::passkey::PasskeyService;
 use crate::routes::AppServices;
 use crate::smtp::client::RealSmtpClient;
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `rav-email-server ocr-worker ...`: one file on stdin, its text on
+    // stdout (ocr/worker.rs). Started by the server itself with resource
+    // limits; it runs before (and without) the async runtime, on one thread.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("ocr-worker") {
+        std::process::exit(ocr::worker::run(&args[2..]));
+    }
+    // `rav-email-server text-probe ...`: the readers on a corpus of files
+    // (hidden; see docs/development.md).
+    if args.get(1).map(String::as_str) == Some("text-probe") {
+        std::process::exit(search::builtin::probe(&args[2..]));
+    }
+    server_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn server_main() -> Result<(), Box<dyn std::error::Error>> {
     // `rav-email-server user-dir <login>` prints the user's data directory
     // (DATA_DIR/<hash of the login>) and exits; used by deploy/stack/rave-stack
     // to export or remove one user's data.
@@ -97,6 +135,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let config = AppConfig::load()?;
         config.check_login_case()?;
         std::process::exit(users::mail_reset::reset_mail_cli(&config, &args[2..]).await);
+    }
+    // `rav-email-server files-move`: with Rave stopped (it holds
+    // DATA_DIR/rave.lock), move every user's files from DATA_DIR/<user>/files
+    // to FILES_DIR/<user> (files::relocate).
+    if args.get(1).map(String::as_str) == Some("files-move") {
+        let config = AppConfig::load()?;
+        std::process::exit(files::relocate::cli(&config).await);
     }
     if args.get(1).map(String::as_str) == Some("user-dir") {
         let Some(login) = args.get(2).filter(|l| !l.is_empty()) else {
@@ -165,14 +210,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Arc::new(AppConfig::load()?);
     config.check_login_case()?;
     config.check_custom_servers()?;
+    config.check_pgp_keyservers()?;
     config.check_demo()?;
     config.check_cookie_secure()?;
+    network_fs::warn_if_network(&config.data_dir);
+    // Held while the server runs: `files-move` refuses beside it.
+    data_lock::hold_for_server(&config.data_dir).await?;
+    config.check_files_dir()?;
+    {
+        // What deletions and a files-move that stopped half-way left behind.
+        let (data, files) = (std::path::PathBuf::from(&config.data_dir), config.files_dir().map(std::path::PathBuf::from));
+        tokio::task::spawn_blocking(move || {
+            let n = users::shutdown::sweep_leftovers(&data, files.as_deref());
+            if n > 0 {
+                tracing::info!(dirs = n, "Removed what deletions or a files-move left half-done");
+            }
+        });
+    }
+    // The signed mail-event webhook (mail_webhook_url / mail_webhook_secret).
     crate::mail_webhook::init(&config);
     routes::log_cookie_mode(&config);
+    mcp::oauth::log_at_start(&config);
     // The administrator made on the first-run page, if any (routes::setup).
     routes::setup::load(&config);
+    // Calendar invitations: the limits, and the servers whose DMARC results count.
+    calendar::scheduling::configure(calendar::scheduling::Settings {
+        per_hour: config.itip_max_per_hour.min(i64::MAX as u64) as i64,
+        per_day: config.itip_max_per_day.min(i64::MAX as u64) as i64,
+        trusted_authserv_ids: sender_trust::parse_id_list(&config.trusted_authserv_ids),
+    });
     if config.demo.mode {
         tracing::warn!(user = ?config.demo.user, "DEMO_MODE: public demo, uploads, other servers and account changes are refused");
+    }
+    if config.disable_sso_only {
+        tracing::warn!(
+            "DISABLE_SSO_ONLY is set: the stored SSO-only policy is bypassed and local sign-in is allowed until this variable is removed and the server restarts"
+        );
     }
 
     // In locked mode IMAP_HOST must be set - there is no fallback at login time.
@@ -193,6 +266,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Session persistence enabled");
     }
     let store = Arc::new(session_store);
+    let store_for_internal = Arc::clone(&store);
 
     // Spawn a background task that periodically purges expired sessions.
     {
@@ -234,8 +308,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .expect("HTTP client should build"),
     );
 
-    // Attachment text for the search index, when TIKA_URL is set.
-    search::tika::init(&config);
+    // Attachment text for the search index: Rave's own readers and the
+    // built-in OCR.
+    search::extract::init(&config);
+    // HEIC/HEIF thumbnails and previews, decoded by the OCR worker.
+    ocr::render::init(&config);
+    auth::app_tokens::set_webdav_idle_days(config.files_webdav_idle_days);
+    match ocr::video::ffmpeg_path() {
+        Some(p) => tracing::info!(ffmpeg = %p.display(), "Video thumbnails in Files"),
+        None => tracing::info!("Video thumbnails in Files are off: ffmpeg is not installed"),
+    }
+    // Videos a browser cannot play, converted when viewed (ffmpeg with x264 and zscale).
+    video_transcode::init(&config);
+    if video_transcode::available() {
+        tracing::info!(cache_mb = config.video_transcode_cache_mb, "Videos browsers cannot play are converted when viewed");
+    } else if ocr::video::available() {
+        tracing::info!("Videos browsers cannot play are not converted: this ffmpeg lacks ffprobe, libx264 or zscale");
+    }
 
     // Build the per-user SQLite connection pool manager and spawn its idle
     // eviction sweep.
@@ -246,9 +335,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.db_pool_max_users,
     ));
     Arc::clone(&db_pool_manager).spawn_eviction_sweep();
+    internal_stats::spawn_flusher(Arc::clone(&db_pool_manager));
 
     // The server database (users, administrators' log), migrated now.
     let server_db = Arc::new(db::server::ServerDb::open(&config.data_dir)?);
+    // Answers to meetings members organize in shared calendars reach the owner's calendar.
+    calendar::scheduling::shared::set_env(calendar::sharing::Env { server_db: server_db.clone(), pool: db_pool_manager.clone() });
+    // The built-in OCR's languages, from the users' interface languages
+    // (unless OCR_LANGS sets them), before any attachment is read.
+    if let Some(ocr) = search::extract::global().and_then(|x| x.ocr.clone()) {
+        ocr::langs::start(ocr, server_db.clone(), db_pool_manager.clone(), config.data_dir.clone()).await;
+    }
     // Disabled users stay disabled across a restart: before anything starts work for them.
     let (disabled, must_change) = users::load_flags(&server_db, &db_pool_manager).await?;
     tracing::info!(disabled, must_change, "User flags loaded from the server database");
@@ -315,18 +412,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     body_cache::init(&config);
     body_cache::spawn_maintenance(Arc::clone(&db_pool_manager), config.data_dir.clone());
 
+    // Sign in with Google / Microsoft: say so when it is only half set up.
+    fetch::oauth::warn_incomplete(&config);
+
+    // Generic OIDC SSO sign-in, linking and the bundled-Dovecot mailbox path.
+    if let Err(e) = auth::oidc::init(&config) {
+        tracing::warn!(error = %e, "OIDC SSO disabled");
+    } else {
+        auth::oidc::init_runtime(
+            Arc::clone(&config),
+            Arc::clone(&server_db),
+            Arc::clone(db_pool_manager.flags()),
+        );
+        auth::oidc::sync_enabled_marker(&config, &server_db).await;
+    }
+
     // Google calendars, when an OAuth client is configured.
     if let Err(e) = calendar::google::init(&config) {
         tracing::warn!(error = %e, "Google calendars disabled");
     }
 
+    // Pictures in notifications (signed paths the devices fetch, see push_images).
+    if let Err(e) = push_images::init(&config.data_dir, Arc::clone(&db_pool_manager)) {
+        tracing::warn!(error = %e, "Pictures in notifications disabled");
+    }
     // Web Push: notifications while Rav is not open.
     if let Err(e) = web_push::init(&config.data_dir, config.push_subject.clone(), native_push::relay_url(&config), Arc::clone(&db_pool_manager)).await {
         tracing::warn!(error = %e, "Web Push disabled");
     }
 
     // Calendar reminders as push notifications.
-    calendar::reminders::spawn(Arc::clone(&db_pool_manager));
+    calendar::reminders::spawn(Arc::clone(&db_pool_manager), Arc::clone(&server_db));
 
     // Calendar subscriptions (ICS feeds), refreshed in the background (not in demo mode).
     if let Err(e) = calendar::subscriptions::init(&config, Arc::clone(&db_pool_manager)).await {
@@ -336,6 +452,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // where the server allows it.
     if let Err(e) = calendar::caldav_accounts::init(&config, Arc::clone(&db_pool_manager)).await {
         tracing::warn!(error = %e, "CalDAV accounts disabled");
+    }
+
+    // Immich servers browsed from Files (with FILES_ENABLED; not in demo mode).
+    if let Err(e) = immich::init(&config) {
+        tracing::warn!(error = %e, "Immich disabled");
     }
 
     // Outgoing webhooks (Settings → Webhooks; not in demo mode).
@@ -391,6 +512,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await
     {
         tracing::warn!(error = %e, "Background mail watch disabled");
+    }
+
+    // Shared mailboxes: the key their owners' passwords are sealed with.
+    if config.user_directory_command.is_some()
+        && let Err(e) = shared_mailbox::init(&config.data_dir)
+    {
+        tracing::warn!(error = %e, "Shared mailboxes cannot be used (no key)");
     }
 
     // Sending through another server per identity: the key for custom SMTP passwords.
@@ -480,12 +608,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(p) = &office_preview {
         p.spawn_age_sweep();
     }
+    // Files (FILES_ENABLED): stray uploads, old versions and the trash.
+    files::spawn_sweep(config.clone(), Arc::clone(&db_pool_manager));
+    // Files sharing: old log entries and long-dead links.
+    files::sharing::spawn_prune(config.clone(), Arc::clone(&server_db));
+    // Files search: the text inside files, and reading what is not read yet.
+    files::text::spawn(config.clone(), search_engine.clone(), Arc::clone(&db_pool_manager));
+    // Notes (NOTES_ENABLED): old revisions and the notebook's trash.
+    notebook::spawn_sweep(config.clone(), Arc::clone(&db_pool_manager), search_engine.clone());
+    // Imports into Files (Google Drive, Takeout) that were running.
+    files_import::spawn_resume(files_import::Env::new(config.clone(), Arc::clone(&db_pool_manager), Arc::clone(&server_db), Arc::clone(&event_bus)));
 
     let pools_at_exit = Arc::clone(&db_pool_manager);
     let admin: Arc<routes::admin::AdminState> = Default::default();
     // No users yet: the setup code for the first administrator, in the log.
     routes::setup::spawn_check(config.clone(), admin.clone());
-    let app = routes::create_router(AppServices {
+    let services = AppServices {
         config: config.clone(),
         transport,
         store,
@@ -501,17 +639,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         passkey_service,
         link_proxy_secret,
         draft_locks: Arc::new(routes::drafts::DraftLocks::new()),
-        db_pool_manager,
-        server_db,
+        db_pool_manager: Arc::clone(&db_pool_manager),
+        server_db: Arc::clone(&server_db),
         fetch: fetch_service,
         admin,
         office_preview,
         mcp: Default::default(),
-    });
+    };
+    // Shared mailboxes: the owners into memory, the hourly pass over their rights.
+    shared_mailbox::start(shared_mailbox::Ctx::from_app(&services)).await;
+    if let Some(fetch) = services.fetch.clone() {
+        let ctx = shared_mailbox::Ctx::from_app(&services);
+        tokio::spawn(async move {
+            for (user_hash, creds) in shared_mailbox::owner_logins(&ctx).await {
+                fetch.note_session(&user_hash, creds);
+            }
+        });
+    }
+    let app = routes::create_router(services);
 
     // Bind to the configured host and port.
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+
+    // The internal SSO introspection listener is separate from the public API
+    // router: only Dovecot reaches it (internal Docker network in the stack,
+    // loopback in the AIO and LXC installs), with a shared secret.
+    let _internal_ss = if config.sso_mailbox_enabled() {
+        let bind = config.sso_introspect_bind.as_deref().unwrap_or("").trim();
+        match tokio::net::TcpListener::bind(bind).await {
+            Ok(internal_listener) => {
+                let internal_state = Arc::new(routes::oidc::InternalSso {
+                    config: Arc::clone(&config),
+                    server_db: Arc::clone(&server_db),
+                    db_pool_manager: Arc::clone(&db_pool_manager),
+                    store: Arc::clone(&store_for_internal),
+                });
+                let internal_app = routes::oidc::internal_router(internal_state);
+                tracing::info!(bind = %bind, "SSO mailbox introspection listening (internal only)");
+                Some(tokio::spawn(async move {
+                    if let Err(e) = axum::serve(
+                        internal_listener,
+                        internal_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(shutdown::global().requested())
+                    .await
+                    {
+                        tracing::warn!(error = %e, "SSO mailbox introspection listener stopped");
+                    }
+                }))
+            }
+            Err(e) => {
+                tracing::error!(bind = %bind, error = %e, "Could not bind the internal SSO mailbox introspection listener; continuing without SSO mailbox sign-in");
+                crate::auth::oidc::set_mailbox_ready(false);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     tracing::info!(
         host = %config.host,
@@ -550,6 +736,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !shutdown::global().drained(left).await {
         tracing::warn!("Sync or send still running at the end of the grace period, stopped (it resumes at the next start)");
     }
+    // The usage counts still in memory (crate::internal_stats).
+    let _ = tokio::time::timeout(Duration::from_secs(1), internal_stats::flush_all(&pools_at_exit)).await;
     // Fold the WAL files back into the databases.
     let checkpointed = tokio::time::timeout(
         Duration::from_secs(2),

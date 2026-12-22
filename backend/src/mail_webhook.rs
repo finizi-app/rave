@@ -159,6 +159,7 @@ mod tests {
             delivered_to: Vec::new(),
             fetched_from: None,
             reaction: None,
+            arrived: None,
         }
     }
 

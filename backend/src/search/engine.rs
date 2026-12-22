@@ -13,6 +13,26 @@ use tantivy::schema::{
 use tantivy::schema::Value;
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
+/// A writer for `index` (15 MB of memory). The lock a dropped writer held is
+/// only free once its merge threads are done, which on a busy machine can be a
+/// moment after the drop: `LockBusy` is then waited out (up to about 5 s)
+/// instead of failing the write. Every index of a user takes its writers here.
+pub(crate) fn new_writer(index: &Index) -> tantivy::Result<IndexWriter> {
+    let mut wait = std::time::Duration::from_millis(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match index.writer(15_000_000) {
+            Err(tantivy::TantivyError::LockFailure(tantivy::directory::error::LockError::LockBusy, _))
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(250));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A message ready to be indexed into the search engine.
 pub struct IndexableMessage {
     pub uid: u32,
@@ -26,7 +46,7 @@ pub struct IndexableMessage {
     pub has_attachments: bool,
     /// Attachment names and text. `None`: keep what the index has for the
     /// message (a re-index for another reason, such as the message being
-    /// opened, must not drop the text Tika extracted).
+    /// opened, must not drop the attachment text read before).
     pub attachments: Option<AttachmentFields>,
 }
 
@@ -98,6 +118,10 @@ pub struct SearchEngine {
     /// How often each user's chat index was made new (see
     /// [`Self::chat_epoch`]).
     chat_epochs: Mutex<std::collections::HashMap<String, u64>>,
+    /// Files indexes opened before, by user (see `super::files`).
+    files_open: Mutex<std::collections::HashMap<String, super::files::FilesIndex>>,
+    /// Notebook indexes opened before, by user (see `crate::notebook::index`).
+    notebook_open: Mutex<std::collections::HashMap<String, crate::notebook::index::NotebookIndex>>,
 }
 
 /// Most user indexes kept open; beyond that the cache starts over.
@@ -146,6 +170,15 @@ static WRITE_LOCKS: LazyLock<Mutex<std::collections::HashMap<String, Arc<Mutex<(
 /// The write lock key of a user's chat index.
 fn chat_lock_key(user_hash: &str) -> String {
     format!("{user_hash}|chat")
+}
+
+/// The write lock key of a user's Files index.
+fn notebook_lock_key(user_hash: &str) -> String {
+    format!("{user_hash}|notebook")
+}
+
+fn files_lock_key(user_hash: &str) -> String {
+    format!("{user_hash}|files")
 }
 
 fn write_lock(user_hash: &str) -> Arc<Mutex<()>> {
@@ -226,6 +259,8 @@ impl SearchEngine {
             gate: Arc::default(),
             chat_open: Mutex::new(std::collections::HashMap::new()),
             chat_epochs: Mutex::new(std::collections::HashMap::new()),
+            files_open: Mutex::new(std::collections::HashMap::new()),
+            notebook_open: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -245,6 +280,66 @@ impl SearchEngine {
         drop(write_lock(user_hash).lock().unwrap_or_else(|e| e.into_inner()));
         self.chat_open.lock().unwrap_or_else(|e| e.into_inner()).remove(user_hash);
         drop(write_lock(&chat_lock_key(user_hash)).lock().unwrap_or_else(|e| e.into_inner()));
+        self.files_open.lock().unwrap_or_else(|e| e.into_inner()).remove(user_hash);
+        drop(write_lock(&files_lock_key(user_hash)).lock().unwrap_or_else(|e| e.into_inner()));
+        self.notebook_open.lock().unwrap_or_else(|e| e.into_inner()).remove(user_hash);
+        drop(write_lock(&notebook_lock_key(user_hash)).lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn notebook_dir(&self, user_hash: &str) -> PathBuf {
+        self.base_dir.join(user_hash).join("tantivy-notebook")
+    }
+
+    /// The user's notebook index (`DATA_DIR/<user>/tantivy-notebook/`),
+    /// opened (or created) on first use and then kept.
+    pub fn open_notebook_index(&self, user_hash: &str) -> Result<crate::notebook::index::NotebookIndex, String> {
+        if self.gate.is_deleted(user_hash) {
+            return Err("This user's data is being removed".to_string());
+        }
+        if !crate::db::pool::valid_user_hash(user_hash) {
+            return Err("Not a user".to_string());
+        }
+        let mut open = self.notebook_open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ix) = open.get(user_hash) {
+            return Ok(ix.clone());
+        }
+        let ix = crate::notebook::index::NotebookIndex::open(&self.notebook_dir(user_hash), write_lock(&notebook_lock_key(user_hash)))?;
+        if open.len() >= MAX_OPEN_INDEXES {
+            open.clear();
+        }
+        open.insert(user_hash.to_string(), ix.clone());
+        Ok(ix)
+    }
+
+    fn files_dir(&self, user_hash: &str) -> PathBuf {
+        self.base_dir.join(user_hash).join("tantivy-files")
+    }
+
+    /// The user's Files index (`DATA_DIR/<user>/tantivy-files/`), opened
+    /// (or created) on first use and then kept.
+    pub fn open_files_index(&self, user_hash: &str) -> Result<super::files::FilesIndex, String> {
+        if self.gate.is_deleted(user_hash) {
+            return Err("This user's data is being removed".to_string());
+        }
+        if !crate::db::pool::valid_user_hash(user_hash) {
+            return Err("Not a user".to_string());
+        }
+        let mut open = self.files_open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ix) = open.get(user_hash) {
+            return Ok(ix.clone());
+        }
+        let ix = super::files::FilesIndex::open(&self.files_dir(user_hash), write_lock(&files_lock_key(user_hash)))?;
+        if open.len() >= MAX_OPEN_INDEXES {
+            open.clear();
+        }
+        open.insert(user_hash.to_string(), ix.clone());
+        Ok(ix)
+    }
+
+    /// Whether the user has a Files index on disk (searching does not make
+    /// one: the indexer does).
+    pub fn has_files_index(&self, user_hash: &str) -> bool {
+        self.files_dir(user_hash).join("meta.json").exists()
     }
 
     fn chat_dir(&self, user_hash: &str) -> PathBuf {
@@ -419,9 +514,7 @@ impl UserIndex {
     /// Index multiple messages in a single batch. Uses delete-before-insert for each.
     pub fn index_messages_batch(&self, messages: &[IndexableMessage]) -> Result<(), String> {
         let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writer: IndexWriter = self
-            .index
-            .writer(15_000_000)
+        let mut writer: IndexWriter = new_writer(&self.index)
             .map_err(|e| format!("Failed to create index writer: {e}"))?;
 
         // What is indexed now, for messages that keep their attachment fields.
@@ -450,9 +543,7 @@ impl UserIndex {
     /// Remove every document (before the index is rebuilt).
     pub fn clear(&self) -> Result<(), String> {
         let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let writer: IndexWriter = self
-            .index
-            .writer(15_000_000)
+        let writer: IndexWriter = new_writer(&self.index)
             .map_err(|e| format!("Failed to create index writer: {e}"))?;
         writer
             .delete_all_documents()
@@ -472,9 +563,7 @@ impl UserIndex {
         if before <= 1 {
             return Ok((before, before));
         }
-        let mut writer: IndexWriter = self
-            .index
-            .writer(15_000_000)
+        let mut writer: IndexWriter = new_writer(&self.index)
             .map_err(|e| format!("Failed to create index writer: {e}"))?;
         loop {
             let ids = self.index.searchable_segment_ids().map_err(|e| e.to_string())?;
@@ -515,9 +604,7 @@ impl UserIndex {
     /// Delete several messages of one folder from the index in a single commit.
     pub fn delete_messages(&self, folder: &str, uids: &[u32]) -> Result<(), String> {
         let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writer: IndexWriter = self
-            .index
-            .writer(15_000_000)
+        let mut writer: IndexWriter = new_writer(&self.index)
             .map_err(|e| format!("Failed to create index writer: {e}"))?;
 
         for uid in uids {
@@ -870,9 +957,13 @@ mod tests {
         let (tmp, idx) = setup();
         // What older versions left: a writer per write, dropped before merging.
         for uid in 1..=30u32 {
-            let mut writer: IndexWriter = idx.index.writer(15_000_000).unwrap();
+            let mut writer: IndexWriter = new_writer(&idx.index).unwrap();
+            // No merging, and the writer's threads finished before the next
+            // one takes the lock (a plain drop left it busy on a loaded CI).
+            writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
             writer.add_document(idx.build_document(&make_message(uid, "INBOX", "Fragment", "body"), None)).unwrap();
             writer.commit().unwrap();
+            writer.wait_merging_threads().unwrap();
         }
         idx.reader.reload().unwrap();
         assert!(idx.segment_count() >= 25, "{} segments", idx.segment_count());

@@ -84,6 +84,7 @@ describe("AppearanceSettings", () => {
       language: "auto",
       animation_mode: null,
       palette: "rave",
+      text_contrast: "standard",
       date_format: "browser",
       reading_pane_buttons: "auto",
     });
@@ -99,9 +100,29 @@ describe("AppearanceSettings", () => {
     }
   });
 
+  it("switches text contrast at once with the palette kept, and saves it", () => {
+    const { data } = mockUseDisplayPreferences();
+    mockUseDisplayPreferences.mockReturnValue({ isLoading: false, data: { ...data, palette: "forest" } });
+    render(<AppearanceSettings />);
+    const row = within(document.getElementById("setting-text-contrast") as HTMLElement);
+    expect(row.getByRole("button", { name: "Standard" }).getAttribute("aria-pressed")).toBe("true");
+    const root = document.documentElement;
+
+    fireEvent.click(row.getByRole("button", { name: "High" }));
+    expect(mockMutate).toHaveBeenLastCalledWith({ text_contrast: "high" }, expect.objectContaining({ onError: expect.any(Function) }));
+    expect(root.dataset.contrast).toBe("high");
+    const highMuted = root.style.getPropertyValue("--muted-foreground");
+    expect(root.style.getPropertyValue("--primary")).toMatch(/^hsl\(145 /); // forest's accent hue is kept
+
+    fireEvent.click(row.getByRole("button", { name: "Standard" }));
+    expect(mockMutate).toHaveBeenLastCalledWith({ text_contrast: "standard" }, expect.anything());
+    expect(root.dataset.contrast).toBeUndefined();
+    expect(root.style.getPropertyValue("--muted-foreground")).not.toBe(highMuted);
+  });
+
   it("gives every searchable row of the tab its anchor id", () => {
     render(<AppearanceSettings />);
-    for (const id of ["setting-theme", "setting-palette", "setting-density", "setting-reading-buttons", "setting-animations", "setting-language", "setting-date-format"]) {
+    for (const id of ["setting-theme", "setting-palette", "setting-text-contrast", "setting-density", "setting-reading-buttons", "setting-animations", "setting-language", "setting-date-format"]) {
       expect(document.getElementById(id)).not.toBeNull();
     }
   });

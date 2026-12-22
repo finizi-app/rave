@@ -172,6 +172,25 @@ pub async fn delete_template(
     Ok(Json(v).into_response())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, put};
+
+    Routes::new()
+        .route("/templates", get(get_templates).post(create_template))
+        .demo_capped(Method::POST, Demo::Write, "templates", 20)
+        .route(
+            "/templates/{id}",
+            put(update_template).delete(delete_template),
+        )
+        .demo(Method::PUT, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        .authed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

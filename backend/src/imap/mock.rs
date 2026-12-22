@@ -32,6 +32,10 @@ pub struct MockImapClient {
     unparseable_uids: Mutex<Vec<u32>>,
     /// Folders whose PERMANENTFLAGS allow no new keywords.
     keywordless_folders: Mutex<Vec<String>>,
+    /// Folders that cannot be opened here (a name the server refuses).
+    unopenable_folders: Mutex<Vec<String>>,
+    /// The next this many LISTs fail (a cached session the server closed).
+    pub list_failures: Mutex<u32>,
     /// Every `store_keywords` call that stored: (folder, uids, keywords, add).
     pub keyword_stores: Mutex<Vec<KeywordStore>>,
     /// Keywords on the "server": (folder, lowercase keyword) -> UIDs. Kept
@@ -74,7 +78,36 @@ pub struct MockImapClient {
     pub moves: Mutex<Vec<(String, Vec<u32>, String)>>,
     /// Every folder deleted on the stateful mailbox.
     pub deleted_folders: Mutex<Vec<String>>,
+    /// Sources `fetch_raw_bytes` returns: (folder, UID) -> RFC 822 bytes.
+    /// While any are set, a message not among them is not found.
+    raw_messages: Mutex<std::collections::HashMap<(String, u32), Vec<u8>>>,
+    /// Every `fetch_raw_bytes` call: (folder, uid).
+    pub raw_fetches: Mutex<Vec<(String, u32)>>,
+    /// Every `add_flags_bulk` / `remove_flags_bulk` that went through:
+    /// (folder, uids, flags, add).
+    pub flag_changes: Mutex<Vec<KeywordStore>>,
+    /// UIDVALIDITY per folder for `folder_status_extended` (else 1).
+    uid_validities: Mutex<std::collections::HashMap<String, u32>>,
+    /// Moves on the stateful mailbox copy the messages but then fail, as a
+    /// server without MOVE whose STORE or EXPUNGE fails after the COPY.
+    copy_then_fail: Mutex<bool>,
+    /// Dates of messages on the stateful mailbox for `expire_before`:
+    /// (folder, UID) -> (INTERNALDATE, save date). A message without one
+    /// is never older than any day.
+    mail_dates: Mutex<std::collections::HashMap<(String, u32), MailDates>>,
+    /// The server keeps save dates (SAVEDATE).
+    savedate: Mutex<bool>,
+    /// The server has UIDPLUS (true unless turned off).
+    uidplus: Mutex<bool>,
+    /// Every `expire_before`: (folder, day, remove).
+    pub expire_calls: Mutex<Vec<(String, chrono::NaiveDate, bool)>>,
+    /// `fetch_body` of these UIDs never answers (a server that hangs).
+    hanging_bodies: Mutex<Vec<u32>>,
 }
+
+/// A message's INTERNALDATE and the day it was saved in its folder (None:
+/// the server does not know).
+pub type MailDates = (chrono::NaiveDate, Option<chrono::NaiveDate>);
 
 /// The stateful mailbox: folder -> UID -> flags.
 pub type Mailboxes = std::collections::BTreeMap<String, std::collections::BTreeMap<u32, Vec<String>>>;
@@ -95,6 +128,8 @@ impl MockImapClient {
             next_uid: Mutex::new(1),
             unparseable_uids: Mutex::new(Vec::new()),
             keywordless_folders: Mutex::new(Vec::new()),
+            unopenable_folders: Mutex::new(Vec::new()),
+            list_failures: Mutex::new(0),
             keyword_stores: Mutex::new(Vec::new()),
             server_keywords: Mutex::new(std::collections::HashMap::new()),
             copyuid: Mutex::new(Vec::new()),
@@ -114,7 +149,39 @@ impl MockImapClient {
             moves_left: Mutex::new(None),
             moves: Mutex::new(Vec::new()),
             deleted_folders: Mutex::new(Vec::new()),
+            raw_messages: Mutex::new(std::collections::HashMap::new()),
+            raw_fetches: Mutex::new(Vec::new()),
+            flag_changes: Mutex::new(Vec::new()),
+            uid_validities: Mutex::new(std::collections::HashMap::new()),
+            copy_then_fail: Mutex::new(false),
+            mail_dates: Mutex::new(std::collections::HashMap::new()),
+            savedate: Mutex::new(false),
+            uidplus: Mutex::new(true),
+            expire_calls: Mutex::new(Vec::new()),
+            hanging_bodies: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The folder's UIDVALIDITY as `folder_status_extended` reports it.
+    pub fn set_uid_validity(&self, folder: &str, value: u32) {
+        self.uid_validities.lock().unwrap().insert(folder.to_string(), value);
+    }
+
+    /// Moves copy the messages, then fail without removing them (see
+    /// `copy_then_fail`).
+    pub fn copy_then_fail_moves(&self, on: bool) {
+        *self.copy_then_fail.lock().unwrap() = on;
+    }
+
+    /// The source `fetch_raw_bytes` returns for these messages (others are
+    /// then not found).
+    pub fn with_raw_messages(self, messages: Vec<(&str, u32, Vec<u8>)>) -> Self {
+        let mut map = self.raw_messages.lock().unwrap();
+        for (folder, uid, raw) in messages {
+            map.insert((folder.to_string(), uid), raw);
+        }
+        drop(map);
+        self
     }
 
     /// Work on a stateful mailbox: these folders with `count` messages each
@@ -130,6 +197,30 @@ impl MockImapClient {
         }
         *self.mailboxes.lock().unwrap() = Some(boxes);
         self
+    }
+
+    /// A message in the stateful mailbox (which must be set), with its
+    /// INTERNALDATE and, where the server keeps one, the day it was saved.
+    pub fn put_dated(&self, folder: &str, uid: u32, flags: &[&str], internal: chrono::NaiveDate, saved: Option<chrono::NaiveDate>) {
+        self.mailboxes
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("with_mailbox first")
+            .entry(folder.to_string())
+            .or_default()
+            .insert(uid, flags.iter().map(|f| f.to_string()).collect());
+        self.mail_dates.lock().unwrap().insert((folder.to_string(), uid), (internal, saved));
+    }
+
+    /// Whether the server keeps save dates (SAVEDATE; off by default).
+    pub fn set_savedate(&self, on: bool) {
+        *self.savedate.lock().unwrap() = on;
+    }
+
+    /// Whether the server has UIDPLUS (on by default).
+    pub fn set_uidplus(&self, on: bool) {
+        *self.uidplus.lock().unwrap() = on;
     }
 
     /// The stateful mailbox as it is now.
@@ -187,6 +278,21 @@ impl MockImapClient {
         self
     }
 
+    /// A message now on the "server": `find_uids_by_message_id` finds its
+    /// Message-ID in `folder` (as UID 1) and `fetch_headers_basic` returns
+    /// `header` (give it UID 1).
+    pub fn add_server_message(&self, folder: &str, header: ImapMessageHeader) {
+        if let Some(id) = &header.message_id {
+            self.server_message_ids.lock().unwrap().push((folder.to_string(), id.clone()));
+        }
+        self.headers.lock().unwrap().push(header);
+    }
+
+    /// The messages of `folder` with this Message-ID are gone from the "server".
+    pub fn remove_server_message(&self, folder: &str, message_id: &str) {
+        self.server_message_ids.lock().unwrap().retain(|(f, m)| !(f == folder && m == message_id));
+    }
+
     /// Pre-load folders that `list_folders` will return.
     pub fn with_folders(self, folders: Vec<ImapFolder>) -> Self {
         *self.folders.lock().unwrap() = folders;
@@ -225,6 +331,12 @@ impl MockImapClient {
         self
     }
 
+    /// `fetch_body` of these UIDs hangs (never answers).
+    pub fn with_hanging_bodies(self, uids: Vec<u32>) -> Self {
+        *self.hanging_bodies.lock().unwrap() = uids;
+        self
+    }
+
     /// Make `fetch_headers` fail for any UID set containing one of these.
     pub fn with_unparseable_uids(self, uids: Vec<u32>) -> Self {
         *self.unparseable_uids.lock().unwrap() = uids;
@@ -232,6 +344,11 @@ impl MockImapClient {
     }
 
     /// Folders where `store_keywords` refuses to add keywords.
+    pub fn with_unopenable_folders(self, folders: &[&str]) -> Self {
+        *self.unopenable_folders.lock().unwrap() = folders.iter().map(|f| f.to_string()).collect();
+        self
+    }
+
     pub fn with_keywordless_folders(self, folders: &[&str]) -> Self {
         *self.keywordless_folders.lock().unwrap() = folders.iter().map(|f| f.to_string()).collect();
         self
@@ -309,6 +426,13 @@ impl ImapClient for MockImapClient {
         self.note_login(creds);
         if let Some(ref err) = *self.should_fail.lock().unwrap() {
             return Err(clone_error(err));
+        }
+        {
+            let mut n = self.list_failures.lock().unwrap();
+            if *n > 0 {
+                *n -= 1;
+                return Err(ImapError::ConnectionFailed(ConnectError::Unreachable));
+            }
         }
         if let Some(boxes) = self.mailboxes.lock().unwrap().as_ref() {
             let preset = self.folders.lock().unwrap();
@@ -397,6 +521,10 @@ impl ImapClient for MockImapClient {
     ) -> Result<ImapMessageBody, ImapError> {
         self.note_login(creds);
         self.body_fetches.lock().unwrap().push((_folder.to_string(), uid));
+        let hangs = self.hanging_bodies.lock().unwrap().contains(&uid);
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         if let Some(ref err) = *self.should_fail.lock().unwrap() {
             return Err(clone_error(err));
         }
@@ -494,28 +622,30 @@ impl ImapClient for MockImapClient {
     async fn add_flags_bulk(
         &self,
         creds: &ImapCredentials,
-        _folder: &str,
-        _uids: &[u32],
-        _flags: &[&str],
+        folder: &str,
+        uids: &[u32],
+        flags: &[&str],
     ) -> Result<(), ImapError> {
         self.note_login(creds);
         if let Some(ref err) = *self.should_fail.lock().unwrap() {
             return Err(clone_error(err));
         }
+        self.flag_changes.lock().unwrap().push((folder.to_string(), uids.to_vec(), flags.iter().map(|f| f.to_string()).collect(), true));
         Ok(())
     }
 
     async fn remove_flags_bulk(
         &self,
         creds: &ImapCredentials,
-        _folder: &str,
-        _uids: &[u32],
-        _flags: &[&str],
+        folder: &str,
+        uids: &[u32],
+        flags: &[&str],
     ) -> Result<(), ImapError> {
         self.note_login(creds);
         if let Some(ref err) = *self.should_fail.lock().unwrap() {
             return Err(clone_error(err));
         }
+        self.flag_changes.lock().unwrap().push((folder.to_string(), uids.to_vec(), flags.iter().map(|f| f.to_string()).collect(), false));
         Ok(())
     }
 
@@ -615,6 +745,16 @@ impl ImapClient for MockImapClient {
                 return Err(ImapError::FolderNotFound(to_folder.to_string()));
             }
             let src = boxes.get_mut(from_folder).ok_or_else(|| ImapError::FolderNotFound(from_folder.to_string()))?;
+            if *self.copy_then_fail.lock().unwrap() {
+                let copied: Vec<Vec<String>> = uids.iter().filter_map(|u| src.get(u).cloned()).collect();
+                let dest = boxes.get_mut(to_folder).expect("checked");
+                let first = dest.keys().max().copied().unwrap_or(0) + 1;
+                for (next, flags) in (first..).zip(copied) {
+                    dest.insert(next, flags);
+                }
+                self.moves.lock().unwrap().push((from_folder.to_string(), uids.to_vec(), to_folder.to_string()));
+                return Err(crate::imap::client::copied_not_removed(to_folder, "NO STORE failed"));
+            }
             let taken: Vec<(u32, Vec<String>)> = uids.iter().filter_map(|u| src.remove(u).map(|f| (*u, f))).collect();
             let dest = boxes.get_mut(to_folder).expect("checked");
             let first = dest.keys().max().copied().unwrap_or(0) + 1;
@@ -643,6 +783,33 @@ impl ImapClient for MockImapClient {
             mbox.retain(|uid, _| !uids.contains(uid));
         }
         Ok(())
+    }
+
+    async fn expire_before(&self, creds: &ImapCredentials, folder: &str, before: chrono::NaiveDate, remove: bool) -> Result<Expiry, ImapError> {
+        self.note_login(creds);
+        if let Some(ref err) = *self.should_fail.lock().unwrap() {
+            return Err(clone_error(err));
+        }
+        self.expire_calls.lock().unwrap().push((folder.to_string(), before, remove));
+        let by_save_date = *self.savedate.lock().unwrap();
+        let uidplus = *self.uidplus.lock().unwrap();
+        let dates = self.mail_dates.lock().unwrap();
+        let mut boxes = self.mailboxes.lock().unwrap();
+        let Some(mbox) = boxes.as_mut().and_then(|b| b.get_mut(folder)) else {
+            return Err(ImapError::FolderNotFound(folder.to_string()));
+        };
+        let old = |uid: &u32| match dates.get(&(folder.to_string(), *uid)) {
+            Some((internal, saved)) => (if by_save_date { saved.unwrap_or(*internal) } else { *internal }) < before,
+            None => false,
+        };
+        let uids: Vec<u32> = mbox.keys().copied().filter(old).collect();
+        if remove && !uids.is_empty() {
+            if !uidplus && mbox.iter().any(|(uid, flags)| !uids.contains(uid) && flags.iter().any(|f| f == "\\Deleted")) {
+                return Err(ImapError::ProtocolError(EXPIRE_UNSAFE.to_string()));
+            }
+            mbox.retain(|uid, _| !uids.contains(uid));
+        }
+        Ok(Expiry { uids, by_save_date })
     }
 
     async fn expunge_through(
@@ -686,6 +853,25 @@ impl ImapClient for MockImapClient {
             None
         };
         Ok(uid)
+    }
+
+    async fn append_located(
+        &self,
+        creds: &ImapCredentials,
+        folder: &str,
+        message_bytes: &[u8],
+        _flags: &[&str],
+    ) -> Result<Option<(u32, u32)>, ImapError> {
+        self.note_login(creds);
+        if let Some(ref err) = *self.should_fail.lock().unwrap() {
+            return Err(clone_error(err));
+        }
+        self.appended.lock().unwrap().push((folder.to_string(), message_bytes.to_vec()));
+        let mut next = self.next_uid.lock().unwrap();
+        let uid = *next;
+        *next += 1;
+        let validity = self.uid_validities.lock().unwrap().get(folder).copied().unwrap_or(1);
+        Ok(Some((validity, uid)))
     }
 
     async fn find_uids_by_message_id(
@@ -749,6 +935,9 @@ impl ImapClient for MockImapClient {
         self.note_login(creds);
         if let Some(ref err) = *self.should_fail.lock().unwrap() {
             return Err(clone_error(err));
+        }
+        if self.unopenable_folders.lock().unwrap().iter().any(|f| f == folder) {
+            return Err(ImapError::ProtocolError("NO Mailbox name not allowed".into()));
         }
         let keywordless = self.keywordless_folders.lock().unwrap().iter().any(|f| f == folder);
         Ok(if keywordless { vec!["\\Seen".into(), "\\Flagged".into()] } else { vec!["\\Seen".into(), "\\*".into()] })
@@ -845,7 +1034,7 @@ impl ImapClient for MockImapClient {
     async fn folder_status_extended(
         &self,
         creds: &ImapCredentials,
-        _folder: &str,
+        folder: &str,
     ) -> Result<FolderStatusExtended, ImapError> {
         self.note_login(creds);
         {
@@ -854,23 +1043,24 @@ impl ImapClient for MockImapClient {
                 return Err(clone_error(err));
             }
         }
-        {
-            let status = self.folder_status_ext.lock().unwrap();
-            if let Some(ref s) = *status {
-                return Ok(s.clone());
+        let mut status = match self.folder_status_ext.lock().unwrap().clone() {
+            Some(s) => s,
+            None => {
+                // Derive from headers.
+                let headers = self.headers.lock().unwrap();
+                let exists = headers.len() as u32;
+                let uid_next = headers.iter().map(|h| h.uid).max().unwrap_or(0) + 1;
+                FolderStatusExtended { uid_validity: 1, exists, uid_next, unseen: 0, highest_modseq: 0 }
             }
+        };
+        if let Some(mbox) = self.mailboxes.lock().unwrap().as_ref().and_then(|b| b.get(folder)) {
+            status.exists = mbox.len() as u32;
+            status.uid_next = mbox.keys().max().copied().unwrap_or(0) + 1;
         }
-        // Derive from headers.
-        let headers = self.headers.lock().unwrap();
-        let exists = headers.len() as u32;
-        let uid_next = headers.iter().map(|h| h.uid).max().unwrap_or(0) + 1;
-        Ok(FolderStatusExtended {
-            uid_validity: 1,
-            exists,
-            uid_next,
-            unseen: 0,
-            highest_modseq: 0,
-        })
+        if let Some(v) = self.uid_validities.lock().unwrap().get(folder) {
+            status.uid_validity = *v;
+        }
+        Ok(status)
     }
 
     async fn fetch_changed_flags(
@@ -928,12 +1118,17 @@ impl ImapClient for MockImapClient {
     async fn fetch_raw_bytes(
         &self,
         creds: &ImapCredentials,
-        _folder: &str,
-        _uid: u32,
+        folder: &str,
+        uid: u32,
     ) -> Result<Vec<u8>, ImapError> {
         self.note_login(creds);
+        self.raw_fetches.lock().unwrap().push((folder.to_string(), uid));
         if let Some(ref err) = *self.should_fail.lock().unwrap() {
             return Err(clone_error(err));
+        }
+        let raw = self.raw_messages.lock().unwrap();
+        if !raw.is_empty() {
+            return raw.get(&(folder.to_string(), uid)).cloned().ok_or(ImapError::MessageNotFound { folder: folder.to_string(), uid });
         }
         Ok(b"From: test@example.com\r\nSubject: Test\r\n\r\nBody".to_vec())
     }
@@ -1003,7 +1198,7 @@ mod tests {
             cc: vec![],
             reaction: None,
             fetched_from: None,
-            delivered_to: vec![],
+            delivered_to: vec![], arrived: None,
         }]);
 
         let headers = mock
@@ -1144,7 +1339,13 @@ mod tests {
             smtp_connect_host: "127.0.0.1".to_string(),
             smtp_tls_params: None,
             imap_host: Some("imap.example.com".to_string()),
+            imap_port: 993,
+            imap_tls: true,
             smtp_host: None,
+            smtp_port: 587,
+            smtp_tls: true,
+            allow_private_hosts: false,
+            imap_allowed_ports: vec![993, 143],
         }));
         let creds = test_creds();
 
@@ -1328,7 +1529,13 @@ mod tests {
             smtp_connect_host: "127.0.0.1".to_string(),
             smtp_tls_params: None,
             imap_host: None,
+            imap_port: 993,
+            imap_tls: true,
             smtp_host: None,
+            smtp_port: 587,
+            smtp_tls: true,
+            allow_private_hosts: true,
+            imap_allowed_ports: (1..=u16::MAX).collect(),
         }));
         let folders = client.list_folders(&creds).await.unwrap();
         assert!(!folders.is_empty(), "expected at least one folder");
@@ -1349,7 +1556,13 @@ mod tests {
             smtp_connect_host: "127.0.0.1".to_string(),
             smtp_tls_params: None,
             imap_host: None,
+            imap_port: 993,
+            imap_tls: true,
             smtp_host: None,
+            smtp_port: 587,
+            smtp_tls: true,
+            allow_private_hosts: true,
+            imap_allowed_ports: (1..=u16::MAX).collect(),
         }));
         let headers = client
             .fetch_headers(&creds, "INBOX", "1:5")
@@ -1371,7 +1584,13 @@ mod tests {
             smtp_connect_host: "127.0.0.1".to_string(),
             smtp_tls_params: None,
             imap_host: None,
+            imap_port: 993,
+            imap_tls: true,
             smtp_host: None,
+            smtp_port: 587,
+            smtp_tls: true,
+            allow_private_hosts: true,
+            imap_allowed_ports: (1..=u16::MAX).collect(),
         }));
 
         // First fetch headers to find a UID.

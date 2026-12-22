@@ -1,6 +1,7 @@
 package se.sensnology.rave
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.http.SslError
@@ -64,6 +65,8 @@ class BridgeLoginActivity : ComponentActivity() {
 
     /** The `window` property the extract script's result lands in (per sign-in). */
     private val key = "__raveLogin" + UUID.randomUUID().toString().replace("-", "")
+    /** Hosts allowed for this sign-in (built-in table, or the unknown host the user confirmed). */
+    private var allowedHosts: List<String> = emptyList()
     @Volatile private var pageUrl: String? = null
     /** What the status line says after the host (the hint, then the fields found). */
     private var statusText = ""
@@ -143,6 +146,32 @@ class BridgeLoginActivity : ComponentActivity() {
         wv.webChromeClient = Chrome()
         findViewById<FrameLayout>(R.id.login_content).addView(wv)
         webView = wv
+        val builtin = BridgeLogin.knownHosts(req.network)
+        if (builtin != null) {
+            if (!BridgeLogin.hostAllowed(req.host, builtin)) {
+                Log.w(TAG, "Sign-in host not allowed for ${req.network}")
+                finishWith(RESULT_ERROR)
+                return
+            }
+            allowedHosts = builtin
+            loadSignIn()
+        } else {
+            // Unknown network: show the host and let the user confirm it.
+            AlertDialog.Builder(this)
+                .setTitle(getString(R.string.bridge_login_title, req.host))
+                .setMessage(R.string.bridge_login_confirm)
+                .setPositiveButton(R.string.ok) { _, _ ->
+                    allowedHosts = listOf(req.host)
+                    loadSignIn()
+                }
+                .setNegativeButton(R.string.cancel) { _, _ -> finishWith(RESULT_CANCELED) }
+                .setOnCancelListener { finishWith(RESULT_CANCELED) }
+                .show()
+        }
+    }
+
+    private fun loadSignIn() {
+        val wv = webView ?: return
         Log.i(TAG, "In-app sign-in started for ${req.network}")
         // Start clean: nothing of an earlier sign-in (a crash may have left it).
         cookies.removeAllCookies { _ ->
@@ -203,7 +232,9 @@ class BridgeLoginActivity : ComponentActivity() {
             pageUrl = url
             progress.visibility = View.GONE
             if (done) return
-            BridgeLogin.startScript(req, key)?.let { view.evaluateJavascript(it, null) }
+            if (BridgeLogin.scriptAllowed(req, url, allowedHosts)) {
+                BridgeLogin.startScript(req, key, allowedHosts)?.let { view.evaluateJavascript(it, null) }
+            }
             if (!polling) {
                 polling = true
                 main.postDelayed(poll, POLL_MS)
@@ -244,17 +275,24 @@ class BridgeLoginActivity : ComponentActivity() {
             then(false)
             return
         }
-        wv.evaluateJavascript(BridgeLogin.pollScript(req, key)) { result ->
-            if (done) return@evaluateJavascript
-            BridgeLogin.parsePoll(result)?.let { p ->
-                localStorage = p.localStorage
-                p.extracted?.let { extracted = it }
-            }
+        fun report() {
             val found = current()
             val required = req.fields.count { it.required }
             val have = req.fields.count { it.required && found.containsKey(it.id) }
             if (required > 0) setStatus(getString(R.string.bridge_login_progress, have, required))
             then(BridgeLogin.isComplete(req, found))
+        }
+        if (!BridgeLogin.scriptAllowed(req, pageUrl, allowedHosts)) {
+            report()
+            return
+        }
+        wv.evaluateJavascript(BridgeLogin.pollScript(req, key, allowedHosts)) { result ->
+            if (done) return@evaluateJavascript
+            BridgeLogin.parsePoll(result)?.let { p ->
+                localStorage = p.localStorage
+                p.extracted?.let { extracted = it }
+            }
+            report()
         }
     }
 
@@ -272,6 +310,7 @@ class BridgeLoginActivity : ComponentActivity() {
             headers = synchronized(headers) { headers.toList() },
             pageUrl = pageUrl,
             userAgent = webView?.settings?.userAgentString,
+            allowedHosts = allowedHosts,
         )
         return BridgeLogin.onlyFields(req, BridgeLogin.collect(req, seen))
     }

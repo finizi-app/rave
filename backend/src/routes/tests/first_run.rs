@@ -85,7 +85,7 @@ async fn sign_in_secure(env: &Env, ip: &str, headers: &[(&str, &str)]) -> bool {
 /// The decision itself, per mode and header.
 #[test]
 fn secure_cookies_per_mode_and_header() {
-    let mut config: AppConfig = figment::Figment::new().extract().unwrap();
+    let mut config = crate::config::AppConfig::test_defaults();
     let h = |pairs: &[(&str, &str)]| {
         let mut m = axum::http::HeaderMap::new();
         for (k, v) in pairs {
@@ -196,6 +196,72 @@ async fn clearing_cookies_follow_cookie_secure() {
     )
     .await;
     assert!(cleared.iter().all(|c| is_secure(c)) && !cleared.is_empty(), "{cleared:?}");
+}
+
+/// The account list re-issues the browser cookie HttpOnly, and a missing or
+/// another browser's session token only clears the cookie (never signs the
+/// account out), while a cookie browser id wins over the login body.
+#[tokio::test]
+async fn list_accounts_reissues_the_cookie_and_does_not_remove_accounts() {
+    let env = Env::new().await;
+    let store = &env.services.store;
+    let browser_a = store.create_browser();
+    let browser_b = store.create_browser();
+    let endpoint = || ServerEndpoint { host: "imap.example.com".into(), port: 993, tls: true };
+    let (token_a, account_a) = store.add_account_to_browser(
+        &browser_a,
+        super::second_factor::USER.into(),
+        PASSWORD.into(),
+        crate::auth::user_data::hash_email(super::second_factor::USER),
+        endpoint(),
+        endpoint(),
+    );
+    let (token_b, account_b) = store.add_account_to_browser(
+        &browser_b,
+        super::second_factor::OTHER.into(),
+        PASSWORD.into(),
+        crate::auth::user_data::hash_email(super::second_factor::OTHER),
+        endpoint(),
+        endpoint(),
+    );
+
+    // A valid token for this browser: the account is listed and the cookie is
+    // re-issued HttpOnly.
+    let cookie = format!("rav_browser={browser_a}; rav_session_{account_a}={token_a}");
+    let (status, cookies, body) = request(&env.app, "127.0.0.1", "GET", "/api/auth/accounts", &[], Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 1, "{body}");
+    assert!(
+        cookies.iter().any(|c| c.starts_with(&format!("rav_browser={browser_a};")) && c.contains("HttpOnly")),
+        "{cookies:?}"
+    );
+
+    // Another browser's token presented with this browser id: refused, but
+    // neither account is removed from the server.
+    let cookie = format!("rav_browser={browser_a}; rav_session_{account_b}={token_b}");
+    let (status, cookies, body) = request(&env.app, "127.0.0.1", "GET", "/api/auth/accounts", &[], Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["accounts"].as_array().unwrap().is_empty(), "{body}");
+    assert!(cookies.iter().any(|c| c.starts_with(&format!("rav_session_{account_b}=")) && c.contains("Max-Age=0")), "{cookies:?}");
+    assert!(store.get_account_session(&browser_a, &account_a, &token_a).is_some());
+    assert!(store.get_account_session(&browser_b, &account_b, &token_b).is_some());
+}
+
+#[tokio::test]
+async fn login_prefers_the_browser_cookie_over_the_body() {
+    let env = Env::new().await;
+    let existing = env.services.store.create_browser();
+    let body = serde_json::json!({
+        "email": super::second_factor::OTHER, "password": PASSWORD,
+        "imap_host": "imap.example.com", "imap_port": env.imap_port, "imap_tls": false,
+        "browser_id": "body-browser-id",
+    });
+    let cookie = format!("rav_browser={existing}");
+    let (status, cookies, body) = request(&env.app, "127.0.0.1", "POST", "/api/auth/login", &[], Some(&cookie), Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(cookies.iter().any(|c| c.starts_with(&format!("rav_browser={existing};")) && c.contains("HttpOnly")), "{cookies:?}");
+    assert_eq!(env.services.store.get_browser_accounts(&existing).len(), 1);
+    assert!(!env.services.store.browser_exists("body-browser-id"));
 }
 
 // ---------------------------------------------------------------------------

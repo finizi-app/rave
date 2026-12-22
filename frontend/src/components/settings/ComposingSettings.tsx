@@ -1,8 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import { Code2, FileText } from "lucide-react";
+import { Code2, FileText, Maximize2, PanelRight, SquareStack } from "lucide-react";
 import { useDisplayPreferences } from "@/hooks/useDisplayPreferences";
+import { getComposePlacement, setComposePlacement, type ComposePlacement } from "@/lib/composePlacement";
 import { getImageSizePref, setImageSizePref, type ImageSize } from "@/lib/imageResize";
 import { useUiStore } from "@/stores/useUiStore";
 import { useTranslations } from "@/lib/i18n";
@@ -17,6 +18,7 @@ export function ComposingSettings() {
   const tc = useTranslations("common");
   const setComposeFormat = useUiStore((s) => s.setComposeFormat);
   const [imageSize, setImageSize] = useState<ImageSize | "ask">(() => getImageSizePref());
+  const [composeIn, setComposeIn] = useState<ComposePlacement>(() => getComposePlacement());
 
   const changeFormat = (compose_format: "html" | "text") => {
     setComposeFormat(compose_format);
@@ -28,9 +30,15 @@ export function ComposingSettings() {
     setImageSize(v);
   };
 
+  const changeComposeIn = (v: ComposePlacement) => {
+    setComposePlacement(v);
+    setComposeIn(v);
+  };
+
   const reset = () => {
     setComposeFormat("html");
     changeImageSize("ask");
+    changeComposeIn("window");
     save({ compose_format: "html", undo_send_delay: 5 });
   };
 
@@ -49,6 +57,23 @@ export function ComposingSettings() {
               { value: "text", label: t("plainText"), icon: <FileText className="size-3.5" /> },
             ]}
             onChange={changeFormat}
+          />
+        </SettingsRow>
+        <SettingsRow
+          id="setting-compose-in"
+          className="max-md:hidden"
+          label={t("composeIn")}
+          description={t("composeInDescription")}
+        >
+          <SegmentedControl<ComposePlacement>
+            ariaLabel={t("composeIn")}
+            value={composeIn}
+            options={[
+              { value: "window", label: t("composeInWindow"), icon: <SquareStack className="size-3.5" /> },
+              { value: "full", label: t("composeInFull"), icon: <Maximize2 className="size-3.5" /> },
+              { value: "pane", label: t("composeInPane"), icon: <PanelRight className="size-3.5" /> },
+            ]}
+            onChange={changeComposeIn}
           />
         </SettingsRow>
         <SettingsRow id="setting-inserted-images" label={t("insertedImages")} description={t("insertedImagesDescription")}>

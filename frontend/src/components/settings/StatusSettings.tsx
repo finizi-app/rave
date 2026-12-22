@@ -13,13 +13,16 @@ import {
   type BodyCacheStatus,
   type MailBackupStatus,
   type ServerStatus,
+  type SignInSetup,
 } from "@/hooks/useStatus";
 import { clearLocalCache } from "@/lib/clearLocalCache";
 import { cn } from "@/lib/utils";
 import { formatAgo, formatDateTime, formatSize, oneFullStop } from "./format";
+import { ActivityLink } from "./activity/ActivityLink";
 import { useTranslations } from "@/lib/i18n";
 import { formatNumber } from "@/lib/i18n/format";
 import { SettingsLoading, SettingsPage, SettingsRow, SettingsSection, StatusBadge } from "./SettingsUi";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
 
 export const RELEASES_URL = "https://github.com/henrikekblad/rave/releases";
 
@@ -42,14 +45,14 @@ function backgroundText(b: ServerStatus["background"]): { key: BackgroundKey; to
 type SearchStatus = NonNullable<ServerStatus["search"]>;
 type Tone = "ok" | "warn" | "error" | "muted";
 
-/** Attachment text: the Tika server's state and how far the backfill has come. */
+/** Attachment text: who reads it (Rave itself, the built-in OCR) and how far the backfill has come. */
 function AttachmentIndexRow({ search }: { search: SearchStatus }) {
   const t = useTranslations("settings.status");
   const a = search.attachments;
-  if (search.tika === "off" || !a) {
+  if (!a) {
     return (
-      <SettingsRow id="setting-attachment-index" label={t("attachmentText")} description={t("tikaOffDetail")}>
-        <StatusBadge tone="muted">{t("tikaOff")}</StatusBadge>
+      <SettingsRow id="setting-attachment-index" label={t("attachmentText")} description={t("attachmentTextOffDetail")}>
+        <StatusBadge tone="muted">{t("attachmentTextOff")}</StatusBadge>
       </SettingsRow>
     );
   }
@@ -67,20 +70,29 @@ function AttachmentIndexRow({ search }: { search: SearchStatus }) {
         requeued: formatNumber(search.recheck.requeued),
       })
     : "";
+  const f = search.files_text;
+  const filesText = f
+    ? f.pending > 0
+      ? t("filesTextProgress", { pending: formatNumber(f.pending), files: formatNumber(f.files) })
+      : t("filesTextDone", { files: formatNumber(f.files), text: formatNumber(f.with_text) })
+    : "";
   const description = [
-    search.tika === "unreachable" ? t("tikaUnreachableDetail") : "",
-    search.ocr ? t("tikaOcr") : "",
+    search.builtin_text ? t("builtinText") : "",
+    search.ocr ? t("ocrBuiltin") : "",
+    search.ocr && search.ocr_langs ? t("ocrLanguages", { langs: search.ocr_langs.split("+").join(", ") }) : "",
     progress,
     failures,
     recheck,
+    filesText,
   ]
     .filter(Boolean)
     .join(" ");
+  const badge: { text: string; tone: Tone } = search.builtin_text
+    ? { text: t("builtinTextBadge"), tone: "ok" }
+    : { text: t("ocrBuiltinBadge"), tone: "ok" };
   return (
     <SettingsRow id="setting-attachment-index" label={t("attachmentText")} description={description}>
-      <StatusBadge tone={search.tika === "connected" ? "ok" : "error"}>
-        {search.tika === "connected" ? t("tikaConnected") : t("tikaUnreachable")}
-      </StatusBadge>
+      <StatusBadge tone={badge.tone}>{badge.text}</StatusBadge>
     </SettingsRow>
   );
 }
@@ -125,12 +137,12 @@ function BodyCacheRow({ cache }: { cache: BodyCacheStatus }) {
         ? oneFullStop(t("reclaimDone", { size: formatSize(cache.reclaim.freed_bytes), ago: formatAgo(cache.reclaim.finished_at).toLocaleLowerCase() }))
         : "",
   ];
-  const start = () => {
+  const start = async () => {
     const message =
       cache.auto_vacuum === "incremental"
         ? t("confirmReclaimIncremental", { size: formatSize(cache.reclaimable_bytes) })
         : t("confirmReclaim", { size: formatSize(cache.reclaimable_bytes), needs: formatSize(cache.reclaim_needs_bytes) });
-    if (!window.confirm(message)) return;
+    if (!(await confirmDialog({ message: message, confirmLabel: t("reclaimSize", { size: formatSize(cache.reclaimable_bytes) }) }))) return;
     reclaim.mutate(undefined, {
       onSuccess: () => toast.success(t("reclaimStarted")),
       onError: (e) => toast.error(t("reclaimFailed", { error: e.message })),
@@ -138,7 +150,7 @@ function BodyCacheRow({ cache }: { cache: BodyCacheStatus }) {
   };
   return (
     <SettingsRow id="setting-body-cache" label={t("bodyCache")} description={parts.filter(Boolean).join(" ")}>
-      <Button variant="outline" size="sm" onClick={start} disabled={running || cache.reclaimable_bytes === 0}>
+      <Button variant="outline" size="sm" onClick={() => void start()} disabled={running || cache.reclaimable_bytes === 0}>
         <Archive className="size-4" />
         {running
           ? t("reclaiming")
@@ -192,6 +204,45 @@ function MailBackupSection({ backup }: { backup: MailBackupStatus }) {
   );
 }
 
+const SIGN_IN_PROVIDER = { google: "Google", microsoft: "Microsoft" } as const;
+const SIGN_IN_VARS = {
+  // The client id and secret: whether a redirect URI is set says nothing (the stack always sets them).
+  google: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
+  microsoft: ["MICROSOFT_CLIENT_ID", "MICROSOFT_CLIENT_SECRET"],
+} as const;
+
+/** Administrators: which Sign in with Google / Microsoft the server offers, and why not. */
+function SignInSection({ setups }: { setups: SignInSetup[] }) {
+  const t = useTranslations("settings.status");
+  const describe = (s: SignInSetup) => {
+    if (s.state === "offered") return t("signInOfferedDetail");
+    if (s.state === "off") return t("signInOffDetail", { names: SIGN_IN_VARS[s.provider].join(", ") });
+    const problems = [
+      s.missing.length > 0 ? t("signInMissing", { names: s.missing.join(", ") }) : "",
+      s.redirect_problem === "not_https"
+        ? t("signInNotHttps", { name: s.redirect_var })
+        : s.redirect_problem === "no_host"
+          ? t("signInNoHost", { name: s.redirect_var })
+          : "",
+    ].filter(Boolean);
+    return t("signInIncompleteDetail", { problems: problems.join("; ") });
+  };
+  const badge = {
+    offered: { text: t("signInOffered"), tone: "ok" },
+    off: { text: t("signInOff"), tone: "muted" },
+    incomplete: { text: t("signInIncomplete"), tone: "warn" },
+  } as const satisfies Record<SignInSetup["state"], { text: string; tone: Tone }>;
+  return (
+    <SettingsSection id="setting-sign-in-status" title={t("signIn")}>
+      {setups.map((s) => (
+        <SettingsRow key={s.provider} label={SIGN_IN_PROVIDER[s.provider]} description={describe(s)}>
+          <StatusBadge tone={badge[s.state].tone}>{badge[s.state].text}</StatusBadge>
+        </SettingsRow>
+      ))}
+    </SettingsSection>
+  );
+}
+
 /** Settings → Account → Status: sync, storage and version. */
 export function StatusSettings() {
   const { data: status, isLoading, isError } = useServerStatus();
@@ -202,8 +253,8 @@ export function StatusSettings() {
   const t = useTranslations("settings.status");
   const ago = (unix: number) => formatAgo(unix).toLocaleLowerCase();
 
-  const startRebuild = () => {
-    if (!window.confirm(t("confirmRebuild"))) return;
+  const startRebuild = async () => {
+    if (!(await confirmDialog({ message: t("confirmRebuild"), confirmLabel: t("rebuild") }))) return;
     rebuild.mutate(undefined, {
       onSuccess: () => toast.success(t("rebuildStarted")),
       onError: (e) => toast.error(t("rebuildFailed", { error: e.message })),
@@ -211,7 +262,7 @@ export function StatusSettings() {
   };
 
   const clearCache = async () => {
-    if (!window.confirm(t("confirmClear"))) return;
+    if (!(await confirmDialog({ message: t("confirmClear"), confirmLabel: t("clearCache") }))) return;
     setClearing(true);
     // Empty the in-memory cache first, so it is not written back on the way out.
     queryClient.clear();
@@ -301,6 +352,8 @@ export function StatusSettings() {
                 <span className="text-sm">
                   {t("otherAccountsFetched", { count: a.fetched_today })}
                   {a.not_delivered > 0 && ` · ${t("otherAccountsNotDelivered", { count: a.not_delivered })}`}
+                  {" · "}
+                  <ActivityLink accountId={a.id} />
                 </span>
               </SettingsRow>
             );
@@ -309,6 +362,8 @@ export function StatusSettings() {
       )}
 
       {status?.mail_backup && <MailBackupSection backup={status.mail_backup} />}
+
+      {status?.sign_in && status.sign_in.length > 0 && <SignInSection setups={status.sign_in} />}
 
       <SettingsSection id="setting-storage" title={t("storage")}>
         <SettingsRow label={t("mailbox")} description={t("mailboxDescription")}>
@@ -334,6 +389,23 @@ export function StatusSettings() {
               <span className="text-sm">{formatSize(status.storage.database_bytes)}</span>
             </SettingsRow>
             {status.storage.body_cache && <BodyCacheRow cache={status.storage.body_cache} />}
+            {status.files && (
+              <SettingsRow
+                id="setting-files-usage"
+                label={t("files")}
+                description={t("filesDescription", {
+                  files: formatNumber(status.files.files),
+                  versions: formatNumber(status.files.versions),
+                  trash: formatSize(status.files.trash_bytes),
+                })}
+              >
+                <span className="text-sm" data-testid="status-files">
+                  {status.files.quota_bytes
+                    ? t("usageOf", { used: formatSize(status.files.used_bytes), limit: formatSize(status.files.quota_bytes) })
+                    : formatSize(status.files.used_bytes)}
+                </span>
+              </SettingsRow>
+            )}
             <SettingsRow
               id="setting-rebuild-index"
               label={t("searchIndex")}
@@ -346,7 +418,7 @@ export function StatusSettings() {
                     })
               }
             >
-              <Button variant="outline" size="sm" onClick={startRebuild} disabled={rebuilding || rebuild.isPending}>
+              <Button variant="outline" size="sm" onClick={() => void startRebuild()} disabled={rebuilding || rebuild.isPending}>
                 <RefreshCw className={cn("size-4", rebuilding && "animate-spin")} />
                 {rebuilding ? t("rebuilding") : t("rebuild")}
               </Button>
@@ -364,7 +436,7 @@ export function StatusSettings() {
           label={t("thisBrowser")}
           description={t("thisBrowserDescription")}
         >
-          <Button variant="outline" size="sm" onClick={clearCache} disabled={clearing}>
+          <Button variant="outline" size="sm" onClick={() => void clearCache()} disabled={clearing}>
             <Trash2 className="size-4" />
             {t("clearCache")}
           </Button>

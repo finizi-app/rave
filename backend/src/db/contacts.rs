@@ -43,6 +43,120 @@ pub struct Contact {
     pub birthday: String,
     /// Postal addresses, with their kinds.
     pub addresses: Vec<PostalAddress>,
+    /// Of an address-book contact: the entries of the above kept in Rave
+    /// only (brought by contacts of Rave's own merged into it), never
+    /// written to its card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_extra: Option<LocalExtra>,
+    /// The person it is linked into with contacts of other address books
+    /// (`contacts::people`), as the list and the card show it; set by the
+    /// routes that send contacts to the browser, never stored here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person: Option<PersonRef>,
+}
+
+/// A contact's person (contacts of different address books shown as one,
+/// V159): its id, and whether this contact is the one whose name and photo
+/// the person shows (listed for the person; the others are shown on its card).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PersonRef {
+    pub id: String,
+    pub primary: bool,
+}
+
+/// What contacts of Rave's own merged into an address-book contact brought
+/// (Contacts → Duplicates): addresses, phone numbers and postal addresses
+/// kept in Rave only, shown after the card's own each time the card is read
+/// and never written to its server (`contacts.local_extra`, V157).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalExtra {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phones: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<PostalAddress>,
+}
+
+fn digits(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// The same phone number as written apart from spaces and punctuation.
+fn same_number(a: &str, b: &str) -> bool {
+    let (x, y) = (digits(a), digits(b));
+    if x.is_empty() || y.is_empty() { a.trim() == b.trim() } else { x == y && a.trim().starts_with('+') == b.trim().starts_with('+') }
+}
+
+impl LocalExtra {
+    pub fn is_empty(&self) -> bool {
+        self.emails.is_empty() && self.phones.is_empty() && self.addresses.is_empty()
+    }
+
+    pub fn has_email(&self, v: &str) -> bool {
+        self.emails.iter().any(|e| e.value.eq_ignore_ascii_case(v))
+    }
+
+    pub fn has_phone(&self, v: &str) -> bool {
+        self.phones.iter().any(|e| same_number(&e.value, v))
+    }
+
+    pub fn has_address(&self, a: &PostalAddress) -> bool {
+        self.addresses.contains(a)
+    }
+
+    /// These entries after `emails`, `phones` and `addresses`, each that is
+    /// not there yet.
+    pub fn add(&self, emails: &mut Vec<Entry>, phones: &mut Vec<Entry>, addresses: &mut Vec<PostalAddress>) {
+        for e in &self.emails {
+            if !emails.iter().any(|x| x.value.eq_ignore_ascii_case(&e.value)) {
+                emails.push(e.clone());
+            }
+        }
+        for p in &self.phones {
+            if !phones.iter().any(|x| same_number(&x.value, &p.value)) {
+                phones.push(p.clone());
+            }
+        }
+        for a in &self.addresses {
+            if !addresses.contains(a) {
+                addresses.push(a.clone());
+            }
+        }
+    }
+
+    /// [`Self::add`] to a contact (its main address counts as one it has).
+    pub fn add_to(&self, c: &mut Contact) {
+        let mut emails: Vec<Entry> = std::iter::once(Entry { value: c.email.clone(), kind: c.email_kind.clone() }).chain(c.emails.drain(..)).collect();
+        self.add(&mut emails, &mut c.phones, &mut c.addresses);
+        c.emails = emails.into_iter().skip(1).collect();
+    }
+
+    /// `emails`, `phones` and `addresses` without these entries.
+    pub fn strip(&self, emails: &mut Vec<Entry>, phones: &mut Vec<Entry>, addresses: &mut Vec<PostalAddress>) {
+        emails.retain(|e| !self.has_email(&e.value));
+        phones.retain(|p| !self.has_phone(&p.value));
+        addresses.retain(|a| !self.has_address(a));
+    }
+
+    /// Those of these entries that are in `emails`, `phones` and
+    /// `addresses` (what an edit kept of them), with the kinds written there.
+    pub fn kept_in(&self, emails: &[Entry], phones: &[Entry], addresses: &[PostalAddress]) -> LocalExtra {
+        LocalExtra {
+            emails: emails.iter().filter(|e| self.has_email(&e.value)).cloned().collect(),
+            phones: phones.iter().filter(|p| self.has_phone(&p.value)).cloned().collect(),
+            addresses: addresses.iter().filter(|a| self.has_address(a)).cloned().collect(),
+        }
+    }
+
+    /// As stored: `None` when empty.
+    pub fn to_column(&self) -> Option<String> {
+        (!self.is_empty()).then(|| serde_json::to_string(self).unwrap_or_default())
+    }
+
+    pub fn from_column(s: Option<&str>) -> Option<LocalExtra> {
+        s.and_then(|s| serde_json::from_str::<LocalExtra>(s).ok()).filter(|x| !x.is_empty())
+    }
 }
 
 /// A postal address (vCard `ADR`; its post-office box and extended address
@@ -188,12 +302,14 @@ pub(crate) fn row_to_contact(row: &rusqlite::Row<'_>) -> rusqlite::Result<Contac
         photo: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
         birthday: row.get(17)?,
         addresses: row.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        local_extra: LocalExtra::from_column(row.get::<_, Option<String>>(19)?.as_deref()),
+        person: None,
     })
 }
 
 /// The SELECT column list used by all queries that return `Contact`.
 pub(crate) const CONTACT_SELECT_COLS: &str =
-    "id, email, name, company, notes, is_favorite, last_contacted, contact_count, source, created_at, updated_at, book_id, card_href, phones, emails, email_kind, photo, birthday, addresses";
+    "id, email, name, company, notes, is_favorite, last_contacted, contact_count, source, created_at, updated_at, book_id, card_href, phones, emails, email_kind, photo, birthday, addresses, local_extra";
 
 /// Escape `%` and `_` in a search term to prevent LIKE wildcard injection.
 fn escape_like(term: &str) -> String {

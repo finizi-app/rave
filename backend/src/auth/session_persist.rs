@@ -43,6 +43,14 @@ pub struct PersistedSession {
     /// is explicit, and a restore carries it into the session again.
     #[serde(default)]
     pub sid: Option<String>,
+    /// Local second-factor step-up of an OIDC session, kept apart from
+    /// `auth_method` so the SSO session marker and checks remain active.
+    #[serde(default)]
+    pub local_step_up: Option<crate::auth::session::AuthMethod>,
+    /// When the session was created (Unix milliseconds), inside the sealed
+    /// copy so it survives restarts and file copies.
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 /// Files start with this marker since sessions can be bound to a b4b-api
@@ -218,6 +226,8 @@ mod tests {
             smtp_tls: true,
             auth_method: Default::default(),
             sid: None,
+            local_step_up: None,
+            created_at: 100,
         }
     }
 

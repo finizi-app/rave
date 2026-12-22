@@ -1,0 +1,11 @@
+Rave
+Copyright (c) 2026 Sensnology AB, Henrik Ekblad and the Rave contributors
+
+Rave (formerly Rav) is a fork of oxi (https://github.com/c0h1b4/oxi),
+created by c0h1b4 and licensed under the MIT License. It has since been
+substantially rewritten and extended (multi-account mail, calendar and
+contacts, tasks, Files, Notes, chat, MCP and more).
+
+The licence of Rave and of the oxi code it contains is in LICENSE.
+Third-party components keep their own licences, listed where they are
+bundled (for example deploy/office/NOTICE.txt).

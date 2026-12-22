@@ -2,8 +2,10 @@
 # Rav — Multi-stage Docker build
 # =============================================================================
 # Stage 1: Frontend static export (Next.js via bun)
-# Stage 2: Backend release build (Rust/Axum)
-# Stage 3: Minimal runtime image (Debian bookworm-slim)
+# Stage 2: Leptonica + Tesseract (static) and OCR language data
+# Stage 3: Backend release build (Rust/Axum)
+# Stage 4: ffmpeg (slim, from Debian's source) for the video previews
+# Stage 5: Minimal runtime image (Debian bookworm-slim)
 # =============================================================================
 
 # ---------------------------------------------------------------------------
@@ -23,35 +25,66 @@ RUN npm install -g bun
 COPY frontend/package.json frontend/bun.lock ./
 RUN bun install
 
+# The frontend unit tests import rave-office's bridge modules from deploy/office,
+# and Next's build type-checks them.
+COPY deploy/office /app/deploy/office
+
 # Copy remaining frontend source and build static export
 COPY frontend/ .
 # Stickers are gitignored assets; only enable the feature if they're actually present.
 RUN if [ -f public/stickers/manifest.json ]; then export NEXT_PUBLIC_FEATURE_STICKERS=true; else export NEXT_PUBLIC_FEATURE_STICKERS=false; fi && bun run build
 
 # ---------------------------------------------------------------------------
-# Stage 2 — Backend build
+# Stage 2 — OCR: Leptonica and Tesseract as static libraries, linked into the
+# server (cargo feature `ocr`), and tessdata_fast language data
+# (OCR_LANGUAGES, see docs/search.md). Only rebuilt when the
+# scripts change.
+# ---------------------------------------------------------------------------
+FROM rust:1-bookworm AS ocr-libs
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY scripts/build-tesseract.sh /tmp/build-tesseract.sh
+RUN /tmp/build-tesseract.sh /opt/ocr
+
+# Rave's 12 interface languages (OCR_LANGS picks among them).
+ARG OCR_LANGUAGES="eng swe dan deu spa fin fra ita nor nld por rus"
+COPY scripts/fetch-tessdata.sh /tmp/fetch-tessdata.sh
+RUN /tmp/fetch-tessdata.sh /opt/tessdata $OCR_LANGUAGES
+
+# ---------------------------------------------------------------------------
+# Stage 3 — Backend build
 # ---------------------------------------------------------------------------
 FROM rust:1-bookworm AS backend-build
 
+# libclang: the Tesseract and Leptonica bindings are generated at build time.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ocr-libs /opt/ocr /opt/ocr
+ENV PKG_CONFIG_PATH=/opt/ocr/lib/pkgconfig
+
 WORKDIR /app/backend
 
-# Cargo features: chat (matrix) is in the published image and the release
-# tarballs. --build-arg CARGO_FEATURES= builds without it.
-ARG CARGO_FEATURES="matrix"
+# Cargo features: chat (matrix), the built-in OCR (ocr) and HEIC/HEIF
+# photos (heic: OCR, thumbnails and previews) are in the published image and
+# the release tarballs. --build-arg CARGO_FEATURES= builds without them.
+ARG CARGO_FEATURES="matrix ocr heic"
 
 # Copy manifests first for dependency caching
-COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/Cargo.toml backend/Cargo.lock backend/build.rs ./
 # Patched crates ([patch.crates-io] in Cargo.toml), needed to resolve dependencies.
 COPY backend/vendor/ vendor/
 
-# Copy migrations (needed at compile time by refinery embed_migrations! macro)
-COPY backend/migrations/ migrations/
-COPY backend/migrations_server/ migrations_server/
-
 # Create a dummy main.rs so cargo can resolve and compile all dependencies.
-# This layer is cached as long as Cargo.toml / Cargo.lock don't change.
+# This layer is cached as long as Cargo.toml / Cargo.lock don't change. The
+# migrations are not copied yet: only the real crate embeds them (refinery's
+# embed_migrations!), and copying them here would rebuild every dependency
+# whenever a migration is added.
 RUN mkdir src && echo "fn main() {}" > src/main.rs \
-    && cargo build --release --features "$CARGO_FEATURES" \
+    && cargo build --release --locked --features "$CARGO_FEATURES" \
     && rm -rf src
 
 # Copy real source and migrations, then rebuild. Cargo detects the source
@@ -59,7 +92,39 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs \
 COPY backend/src/ src/
 COPY backend/migrations/ migrations/
 COPY backend/migrations_server/ migrations_server/
-RUN touch src/main.rs && cargo build --release --features "$CARGO_FEATURES"
+RUN touch src/main.rs && cargo build --release --locked --features "$CARGO_FEATURES"
+
+# ---------------------------------------------------------------------------
+# Stage 4 — ffmpeg and ffprobe for the video previews: frames of videos as
+# thumbnails, and videos a browser cannot play (HEVC, 10-bit, HDR from
+# phones) as H.264, HDR tone mapped to SDR (docs/files.md). Built from the
+# runtime's Debian's own source, without network protocols, devices or
+# hardware acceleration (deploy/ffmpeg/build.sh; the all-in-one image builds
+# the same). Rebuilt when the script changes or FFMPEG_REFRESH does: the
+# layer cache would otherwise keep an ffmpeg (and the libraries copied with
+# it) without Debian's later security fixes. Release candidates in CI pass
+# the ISO week (e.g. 2026-W51), so a release's ffmpeg is built from Debian's
+# source of that week at the latest; set it to anything new to force a
+# rebuild by hand (`--build-arg FFMPEG_REFRESH=$(date +%s)`).
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS ffmpeg
+
+ARG FFMPEG_REFRESH=
+COPY deploy/ffmpeg/build.sh /tmp/build-ffmpeg.sh
+RUN echo "ffmpeg build ${FFMPEG_REFRESH:-(cached)}" && sh /tmp/build-ffmpeg.sh /opt/ffmpeg
+
+# ---------------------------------------------------------------------------
+# rave-office-convert (deploy/office/convert): the Word/PowerPoint converter
+# of the rave-office image, also in the release tarballs for installs without
+# Docker (deploy/lxc: rave-admin office). Standard library only; built on
+# bookworm like the server, so it runs on glibc 2.36. Only the release
+# export below needs it, so the image build skips it.
+# ---------------------------------------------------------------------------
+FROM rust:1-bookworm AS office-convert-build
+WORKDIR /src
+COPY deploy/office/convert/Cargo.toml deploy/office/convert/Cargo.lock ./
+COPY deploy/office/convert/src ./src
+RUN cargo build --release --locked
 
 # ---------------------------------------------------------------------------
 # Release artifacts — only the built binary and the static frontend, for the
@@ -71,9 +136,11 @@ RUN touch src/main.rs && cargo build --release --features "$CARGO_FEATURES"
 FROM scratch AS release-artifacts
 COPY --from=backend-build /app/backend/target/release/rav-email-server /bin/rav-email-server
 COPY --from=frontend-build /app/frontend/out /web
+COPY --from=ocr-libs /opt/tessdata /tessdata
+COPY --from=office-convert-build /src/target/release/rave-office-convert /bin/rave-office-convert
 
 # ---------------------------------------------------------------------------
-# Stage 3 — Runtime
+# Stage 5 — Runtime
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
@@ -81,11 +148,19 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
+# ffmpeg with the libraries the base does not have, on PATH (Rave looks
+# for ffmpeg and ffprobe there at start).
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+RUN ln -s /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /usr/local/bin/ \
+    && ffmpeg -hide_banner -version | head -n 1
+
 WORKDIR /app
 
 # Copy the release binary and frontend static files
 COPY --from=backend-build /app/backend/target/release/rav-email-server .
 COPY --from=frontend-build /app/frontend/out ./static
+# OCR language data (OCR_TESSDATA's default): Rave's interface languages.
+COPY --from=ocr-libs /opt/tessdata /usr/share/rave/tessdata
 
 # Configure defaults (overridable at runtime)
 ENV STATIC_DIR=/app/static

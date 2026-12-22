@@ -1,4 +1,4 @@
-import { dropCache } from "@/lib/persistCache";
+import { clearLocalCache } from "@/lib/clearLocalCache";
 import { isNativeApp, nativeDeviceId } from "@/lib/nativeBridge";
 
 /**
@@ -29,9 +29,9 @@ export async function pushEndpointHeader(): Promise<Record<string, string>> {
   return sub ? { "X-Push-Endpoint": sub.endpoint } : {};
 }
 
-/** Drop this browser's subscription and saved mail cache (all accounts signed out). */
+/** Drop this browser's subscription, saved mail cache and service-worker caches (all accounts signed out). */
 export async function unsubscribeThisBrowser(): Promise<void> {
   const sub = await currentSubscription();
   await sub?.unsubscribe().catch(() => {});
-  await dropCache();
+  await clearLocalCache();
 }

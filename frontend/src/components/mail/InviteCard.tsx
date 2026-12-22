@@ -9,6 +9,7 @@ import { resolveFolderId } from "@/lib/folders";
 import { formatIcsRange } from "@/lib/icsTime";
 import { cn } from "@/lib/utils";
 import { useTranslations } from "@/lib/i18n";
+import { CalendarChoice, calendarChoiceBody } from "@/components/calendar/CalendarChoice";
 
 interface InviteAttendee {
   email: string;
@@ -48,6 +49,8 @@ export function InviteCard({ folder, uid }: { folder: string; uid: number }) {
   const queryClient = useQueryClient();
   const [sending, setSending] = useState<string | null>(null);
   const [answered, setAnswered] = useState<string | null>(null);
+  // Which own calendar an accepted meeting goes into ("" the default, or where an earlier answer put it).
+  const [calendar, setCalendar] = useState("");
   const t = useTranslations("invite");
 
   const { data } = useQuery({
@@ -71,6 +74,7 @@ export function InviteCard({ folder, uid }: { folder: string; uid: number }) {
     try {
       const res = await apiPost<{ via?: string }>(`/messages/${encodeURIComponent(resolveFolderId(queryClient, folder))}/${uid}/invite`, {
         response: value,
+        calendar: calendarChoiceBody(calendar).calendar,
       });
       setAnswered(value);
       toast.success(
@@ -135,6 +139,7 @@ export function InviteCard({ folder, uid }: { folder: string; uid: number }) {
               {sending === value ? t("sending") : t(label)}
             </button>
           ))}
+          <CalendarChoice value={calendar} onChange={setCalendar} className="ml-auto" testId="invite-calendar-choice" />
         </div>
       )}
     </div>

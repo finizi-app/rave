@@ -28,11 +28,11 @@ import type { SearchResultItem, ThreadMessage } from "@/types/message";
 import { useTranslations } from "@/lib/i18n";
 import { formatFolderName } from "./FolderTree";
 import { SearchQuickFilterChips } from "./QuickFilterChips";
-import { ChatSearchSection } from "@/components/chat/ChatSearchSection";
 import { AvatarSelectToggle } from "./SenderAvatar";
 import { RowCheckbox } from "./MessageListItem";
 import { BulkActionBar } from "./BulkActionBar";
 import { SelectAllCheckbox } from "./SelectAllCheckbox";
+import { SelectAllMatchingBanner } from "./SelectAllMatchingBanner";
 import { ConversationSubRow, newestFirst } from "./ConversationSubRow";
 import { conversationRowKey, useConversationRowsStore, type ListRowRef } from "@/stores/useConversationRowsStore";
 
@@ -259,6 +259,9 @@ function SearchResultRow({
   );
 }
 
+/** Results useSearch asks for first: a search that fills them may have more. */
+const SEARCH_FIRST_PAGE = 200;
+
 export function SearchResults() {
   const t = useTranslations("search");
   const searchQuery = useUiStore((s) => s.searchQuery);
@@ -318,6 +321,7 @@ export function SearchResults() {
     isError,
     isFetchingNextPage,
     hasNextPage,
+    serverHitsMerged,
     fetchNextPage,
   } = useSearch(searchQuery, undefined, searchSortOrder);
 
@@ -567,9 +571,6 @@ export function SearchResults() {
       {/* Quick filters: their operators in the query */}
       {hasValidCommittedSearch && <SearchQuickFilterChips />}
 
-      {/* The chat messages that match the same query */}
-      {hasValidCommittedSearch && <ChatSearchSection query={normalizedSearchQuery} />}
-
       {/* Loading state (initial load only) */}
       {isLoading && (
         <div className="flex flex-1 items-center justify-center">
@@ -592,7 +593,7 @@ export function SearchResults() {
           <SearchX className="size-10 text-muted-foreground/40" strokeWidth={1.25} />
           <div>
             <p className="text-sm font-medium text-muted-foreground">{t("noResults")}</p>
-            <p className="mt-0.5 text-xs text-muted-foreground/70">{t("noResultsHint")}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">{t("noResultsHint")}</p>
           </div>
         </div>
       )}
@@ -657,6 +658,16 @@ export function SearchResults() {
                 </div>
               )}
             </div>
+          )}
+
+          {/* "Select all N matching": the first page only holds part of a large search.
+              Not with the IMAP server's extra hits in the list: the set would leave them out. */}
+          {results.length > 0 && (
+            <SelectAllMatchingBanner
+              loaded={results.length}
+              allLoadedSelected={allSelected}
+              more={!serverHitsMerged && (!!hasNextPage || results.length >= SEARCH_FIRST_PAGE)}
+            />
           )}
 
           <AnimatePresence initial={false}>

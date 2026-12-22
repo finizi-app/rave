@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "@/stores/useUiStore";
 
@@ -7,6 +7,8 @@ const list = vi.hoisted(() => ({ messages: [] as { uid: number; flags: string[] 
 const flags = vi.hoisted(() => vi.fn(async () => ({ failed_uids: [] })));
 const bulkMove = vi.hoisted(() => vi.fn(async () => ({ failed_uids: [] })));
 const bulkDelete = vi.hoisted(() => vi.fn(async () => ({ failed_uids: [] })));
+vi.mock("@/hooks/useMute", async () => (await import("@/test/muteFollowUpMocks")).muteModule);
+vi.mock("@/hooks/useFollowUps", async () => (await import("@/test/muteFollowUpMocks")).followUpModule);
 vi.mock("@/hooks/useMessages", () => ({
   useMessage: () => ({ data: undefined }),
   useMessages: () => ({ data: { pages: [{ total_count: list.messages.length, messages: list.messages }] } }),
@@ -19,9 +21,16 @@ vi.mock("@/hooks/useMessages", () => ({
 vi.mock("@/hooks/useFolders", () => ({
   useFolders: () => ({ data: { folders: [{ name: "INBOX" }, { name: "Archive" }, { name: "Work" }, { name: "Trash" }] } }),
 }));
+vi.mock("@/hooks/useSpamReport", () => ({ useReportSpam: () => ({ mutate: vi.fn() }) }));
+vi.mock("@/hooks/useBulkJobs", () => ({
+  useCurrentMatchingSet: () => null,
+  useMatchingCount: () => ({ data: undefined }),
+  useStartBulkJob: () => ({ mutate: vi.fn() }),
+}));
 vi.mock("@/hooks/useTags", () => ({
   useTags: () => ({ data: { tags: [] } }),
   useBulkAddTag: () => ({ mutate: vi.fn() }),
+  useBulkRemoveTag: () => ({ mutate: vi.fn() }),
   useTagMessages: () => ({ data: undefined }),
 }));
 vi.mock("@/hooks/useFolderSources", () => ({ useListScope: () => undefined, useListTitle: () => "Github" }));
@@ -34,6 +43,13 @@ vi.mock("@/components/mail/SnoozeMenu", () => ({ SnoozePicker: () => null, useSn
 vi.mock("@/components/mail/SearchBar", () => ({ SearchBar: () => null }));
 const search = vi.hoisted(() => ({ results: null as { uid: number; folder_name: string; flags: string }[] | null }));
 vi.mock("@/hooks/useSearch", () => ({ useShownSearchResults: () => search.results }));
+vi.mock("@/hooks/useExportMbox", () => ({ useExportMbox: () => vi.fn() }));
+// Notes' Save as note: not part of these tests (it reads the server's capabilities).
+vi.mock("@/components/notebook/NoteFromMail", () => ({ useNoteFromMail: () => ({ actions: null, dialog: null }) }));
+vi.mock("@/components/shared/DemoLocked", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/shared/DemoLocked")>()),
+  useDemo: () => false,
+}));
 vi.mock("@/hooks/useMobileNav", () => ({ useMobileNav: () => ({ goBack: vi.fn() }) }));
 
 import { MobileHeader } from "../MobileHeader";
@@ -42,6 +58,7 @@ import { handleBack } from "@/hooks/useNativeBridge";
 import { runShortcutHandler } from "@/lib/shortcuts/handlers";
 import { PHONE_QUERY } from "@/lib/breakpoints";
 import { refreshLayout } from "@/lib/layout";
+import { answerConfirm } from "@/test/confirm";
 
 function screenWidth(phone: boolean) {
   vi.stubGlobal("matchMedia", (q: string) => ({
@@ -147,15 +164,13 @@ describe("selecting messages on a phone", () => {
     expect(bulkDelete).not.toHaveBeenCalled();
 
     act(() => useUiStore.setState({ activeFolder: "Trash" }));
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal("confirm", confirm);
     select([3]);
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delete" })));
-    expect(confirm).toHaveBeenCalledOnce();
+    expect(await answerConfirm("Cancel")).toMatch(/^Delete this message for good\?/);
     expect(bulkDelete).not.toHaveBeenCalled();
-    confirm.mockReturnValue(true);
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Delete" })));
-    expect(bulkDelete).toHaveBeenCalledWith({ folder: "Trash", uids: [3] });
+    await answerConfirm("Delete");
+    await waitFor(() => expect(bulkDelete).toHaveBeenCalledWith({ folder: "Trash", uids: [3] }));
   });
 
   it("keeps the rest in the More menu: star, select all", async () => {

@@ -7,13 +7,22 @@ import type { ChatWsEvent } from "@/types/chat";
 import { isOwnFlagEcho } from "@/lib/ownFlagChanges";
 import { RESUME_EVENT } from "@/lib/mailResume";
 import { applyChatEvent, isChatEvent } from "@/hooks/useChat";
+import { applyBoardUpdate, showTaskNotify, type BoardUpdateEvent, type TaskNotifyEvent } from "@/hooks/useBoards";
+import { applyJobProgress } from "@/hooks/useTagJobs";
+import { applyFilesChanged, type FilesChangedEvent } from "@/hooks/useFiles";
+import { applyNotebookChanged, type NotebookChangedEvent } from "@/hooks/useNotebook";
+import { applyCalendarChanged, type CalendarChangedEvent } from "@/hooks/useOwnCalendars";
+import { sentFolderName } from "@/lib/folders";
+import type { TagJob } from "@/types/generated/TagJob";
 import { INITIAL_LIVE_PROBE, LIVE_OPEN_TIMEOUT_MS, nextLiveProbe, type LiveEvent } from "@/lib/liveUpdates";
 
 export type WsStatus = "connected" | "connecting" | "disconnected";
 
 export interface MailEvent {
-  type: "FolderStateChanged" | "NewMail" | "FlagsChanged" | "FolderUpdated" | "OutboxStateChanged";
+  type: "FolderStateChanged" | "NewMail" | "FlagsChanged" | "FolderUpdated" | "OutboxStateChanged" | "JobProgress";
   data?: {
+    /** JobProgress: the job as `GET /api/tag-jobs` lists it. */
+    job?: TagJob;
     folder?: string;
     count?: number;
     latest_sender?: string;
@@ -28,7 +37,7 @@ export interface MailEvent {
 
 interface WebSocketMessage {
   accountId: string;
-  event: MailEvent | ChatWsEvent;
+  event: MailEvent | ChatWsEvent | BoardUpdateEvent | TaskNotifyEvent | FilesChangedEvent | NotebookChangedEvent | CalendarChangedEvent;
 }
 
 /** Hidden for at least this long, the page may have missed pushed events. */
@@ -115,12 +124,14 @@ export function useWebSocket(onEvent?: (event: MailEvent) => void) {
       openTimer = null;
     };
 
-    const refreshMail = () => {
-      queryClient.invalidateQueries({ queryKey: ["messages"] });
-      queryClient.invalidateQueries({ queryKey: ["folders"] });
-      queryClient.invalidateQueries({ queryKey: ["outbox"] });
-      queryClient.invalidateQueries({ queryKey: ["chat", "rooms"] });
-      queryClient.invalidateQueries({ queryKey: ["chat", "timeline"] });
+    // Events were missed while the socket was down: anything on screen may
+    // be stale, not only mail and chat (boards, files, notes, tags, calendar
+    // and contacts get their changes as events too). Everything is marked
+    // stale; only what is shown refetches now, the rest when it is next used.
+    // Not the board visit: its query posts the visit, and a refetch would
+    // move "since your last visit" to now.
+    const refreshAll = () => {
+      queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "board-visit" });
     };
 
     const connect = () => {
@@ -151,7 +162,7 @@ export function useWebSocket(onEvent?: (event: MailEvent) => void) {
         backoffRef.current = 1000; // Reset backoff on successful connect
         if (missedEvents) {
           missedEvents = false;
-          refreshMail();
+          refreshAll();
         }
       };
 
@@ -169,6 +180,30 @@ export function useWebSocket(onEvent?: (event: MailEvent) => void) {
           // Chat (rooms, messages, bridge logins) only updates the chat caches.
           if (isChatEvent(mailEvent)) {
             applyChatEvent(queryClient, mailEvent);
+            return;
+          }
+          // A shared board changed: only the task caches.
+          if (mailEvent.type === "BoardUpdate") {
+            applyBoardUpdate(queryClient, mailEvent);
+            return;
+          }
+          if (mailEvent.type === "TaskNotify") {
+            showTaskNotify(mailEvent);
+            return;
+          }
+          // Files changed (here or on another device): their lists load again.
+          if (mailEvent.type === "FilesChanged") {
+            applyFilesChanged(queryClient);
+            return;
+          }
+          // Notes changed (here, on another device, by an agent or an import): what is shown loads again.
+          if (mailEvent.type === "NotebookChanged") {
+            applyNotebookChanged(queryClient);
+            return;
+          }
+          // Rave's own calendars changed (here, on another device, by an agent or an invitation): the calendar loads again.
+          if (mailEvent.type === "CalendarChanged") {
+            applyCalendarChanged(queryClient);
             return;
           }
 
@@ -206,6 +241,17 @@ export function useWebSocket(onEvent?: (event: MailEvent) => void) {
               break;
             case "OutboxStateChanged":
               queryClient.invalidateQueries({ queryKey: ["outbox"] });
+              // Out (not when queued): Sent's list and count, also when it is
+              // open. The sync announces the copy itself once it is cached.
+              if (mailEvent.data?.state === "sent") {
+                scheduleInvalidation(sentFolderName(queryClient));
+                scheduleInvalidation("folders");
+              }
+              break;
+            case "JobProgress":
+              // A job over many messages moved on or ended (its folders
+              // announce their own changes).
+              if (mailEvent.data?.job) applyJobProgress(queryClient, mailEvent.data.job);
               break;
           }
         } catch {
@@ -275,7 +321,7 @@ export function useWebSocket(onEvent?: (event: MailEvent) => void) {
       if (fallbackTimer) clearTimeout(fallbackTimer);
       fallbackTimer = setTimeout(() => {
         fallbackTimer = null;
-        if (missedEvents) refreshMail();
+        if (missedEvents) refreshAll();
       }, RESUME_FALLBACK_MS);
       if (navigator.onLine) connect();
       else setStatus("disconnected"); // the online event resumes again

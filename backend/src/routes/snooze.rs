@@ -107,14 +107,21 @@ pub async fn list_snoozes(
 /// Where a new Snoozed folder goes: at the top level, or under INBOX on
 /// servers that keep every folder there (`INBOX.Archive`, …).
 fn new_folder_name(folders: &[db::folders::CachedFolder]) -> String {
+    new_folder_named(folders, snooze::FOLDER)
+}
+
+/// Where a new folder `leaf` goes (the Snoozed folder, or an Archive Rave
+/// makes): at the top level, or under INBOX on servers that keep every
+/// folder there.
+pub(crate) fn new_folder_named(folders: &[db::folders::CachedFolder], leaf: &str) -> String {
     let others: Vec<&db::folders::CachedFolder> = folders.iter().filter(|f| f.name != "INBOX").collect();
     if let Some(d) = folders.iter().find(|f| f.name == "INBOX").and_then(|f| f.delimiter.clone())
         && !others.is_empty()
         && others.iter().all(|f| f.name.starts_with(&format!("INBOX{d}")))
     {
-        return format!("INBOX{d}{}", snooze::FOLDER);
+        return format!("INBOX{d}{leaf}");
     }
-    snooze::FOLDER.to_string()
+    leaf.to_string()
 }
 
 /// `POST /api/snooze`
@@ -132,6 +139,7 @@ pub async fn snooze_messages(
         return Err(AppError::BadRequest("Nothing to snooze".to_string()));
     }
     let folder = FolderCipher::new(&session.folder_key).decrypt(&body.folder_id)?;
+    crate::shared_mailbox::personal_only(&folder)?;
     let creds = build_creds(&session);
 
     // Each conversation's messages in the folder, and the Snoozed folder.
@@ -249,9 +257,11 @@ pub async fn snooze_messages(
         let folder = folder.clone();
         let snoozed = snoozed.clone();
         let uids = uids.clone();
+        let user = session.user_hash.clone();
         move |conn| {
             let rows: Vec<Snooze> = rows.into_iter().map(|mut r| { r.snoozed_folder = snoozed.clone(); r }).collect();
             db::snooze::add(conn, &rows, now)?;
+            crate::webhooks::note_left(conn, &user, &folder, &uids);
             for uid in &uids {
                 db::messages::delete_message(conn, &folder, *uid)?;
             }
@@ -263,6 +273,7 @@ pub async fn snooze_messages(
     .await
     .map_err(db_err)?;
 
+    db_pool_manager.stats().add(&session.user_hash, crate::internal_stats::Key::Snoozed, message_ids.len() as u64);
     event_bus.publish(&session.user_hash, MailEvent::FolderUpdated { folder: Some(snoozed.clone()) }).await;
 
     Ok(Json(serde_json::json!({ "folder": snoozed, "message_ids": message_ids, "until": rfc3339(until) })).into_response())
@@ -332,6 +343,21 @@ pub async fn unsnooze_messages(
     )
     .await;
     Ok(Json(serde_json::json!({ "moved": moved })).into_response())
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post};
+
+    Routes::new()
+        .route("/snooze", get(list_snoozes).post(snooze_messages))
+        .demo(Method::POST, Demo::Write)
+        .route("/snooze/unsnooze", post(unsnooze_messages))
+        .demo(Method::POST, Demo::Write)
+        .authed()
 }
 
 #[cfg(test)]

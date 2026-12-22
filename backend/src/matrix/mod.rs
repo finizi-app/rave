@@ -32,18 +32,28 @@
 //!   their gate is closed, also at boot; signing in starts them again. A
 //!   deleted user's bridge logins are logged out, the internal account
 //!   deactivated and the devices logged out.
+//! - Shared task boards are rooms of their own type ([`boards`]): looked
+//!   after by a worker per client, and left out of the chat list, its
+//!   badge, push and search.
 
+pub mod board_activity;
+pub mod board_comments;
+pub mod board_digest;
+pub mod boards;
 pub mod bridges;
 pub mod external;
 pub mod gone;
+pub mod history;
 pub mod index;
 pub mod internal;
 pub mod media;
 pub mod mute;
 pub mod names;
+pub mod pages;
 pub mod rooms;
 pub mod special;
 pub mod supervise;
+pub mod timing;
 pub mod verify;
 
 use std::collections::{HashMap, HashSet};
@@ -61,6 +71,7 @@ use matrix_sdk::ruma::events::room::member::{MembershipState, StrippedRoomMember
 use matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent;
 use matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent;
 use matrix_sdk::ruma::events::room::redaction::OriginalSyncRoomRedactionEvent;
+use matrix_sdk::ruma::events::receipt::{ReceiptType, SyncReceiptEvent};
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::event_handler::RawEvent;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
@@ -91,12 +102,32 @@ const SESSION_FILE: &str = "session.bin";
 /// Internal mode: the account Rave registered, outside `matrix/` (which a
 /// disconnect removes).
 const ACCOUNT_FILE: &str = "matrix-account.bin";
+/// Why a main (internal) account does not start while the server's chat is off.
+pub const CHAT_OFF: &str = "chat is off on this server";
 /// How often invites are looked over for bridge portals to join, besides
 /// when one arrives.
 const INVITE_SWEEP: Duration = Duration::from_secs(10);
 /// How often rooms still shown as invites are checked against the rooms the
-/// homeserver says the user has joined (first after this long, too).
+/// homeserver says the user has joined.
 const STALE_INVITE_SWEEP: Duration = Duration::from_secs(60);
+/// The first such check after the client starts (an invite accepted in
+/// another client while Rave was not running).
+const STALE_INVITE_FIRST: Duration = Duration::from_secs(10);
+/// While a board invite from someone the user shares a room with is new,
+/// the check runs this often (a board accepted in another client shows
+/// within seconds), for [`FAST_PHASE`] (see [`InvitePace`]).
+const BOARD_INVITE_SWEEP: Duration = Duration::from_secs(5);
+/// How long the check runs often after a new board invite.
+const FAST_PHASE: Duration = Duration::from_secs(5 * 60);
+/// A new fast phase starts at most this long after the last one started
+/// (so a stream of invites does not keep the check fast).
+const FAST_GAP: Duration = Duration::from_secs(10 * 60);
+/// A room that could not be settled is tried again after this, doubling
+/// with each failure, at most [`SETTLE_BACKOFF_MAX`].
+const SETTLE_BACKOFF: Duration = Duration::from_secs(60);
+const SETTLE_BACKOFF_MAX: Duration = Duration::from_secs(3600);
+/// Joined rooms looked through for an inviter (whether the user knows them).
+const MAX_INVITER_ROOMS: usize = 500;
 /// Joining a portal is tried this often before it is left as an invite.
 const MAX_JOIN_ATTEMPTS: u8 = 3;
 /// Starting a stored client at boot is retried this often.
@@ -204,6 +235,12 @@ pub async fn init(data_dir: &str, event_bus: Arc<EventBus>, db: Arc<crate::db::p
     // Users with a stored session opted in: start them in the background.
     tokio::spawn(async move {
         let users = manager.users_to_start();
+        // Chat turned off on the server (MATRIX_MODE no longer internal):
+        // the users' internal accounts are kept, not started. Said once.
+        let kept = manager.stored_users().iter().filter(|(_, a)| *a == Account::Main).count();
+        if manager.internal.is_none() && kept > 0 {
+            tracing::warn!(users = kept, "Matrix: this server's chat is off (MATRIX_MODE is not internal); the users' chat accounts are kept and not started until it is on again");
+        }
         tracing::info!(users = users.len(), max_clients, "Matrix: starting connected users");
         for (user, account) in users {
             if let Err(e) = manager.start_account(&user, account).await {
@@ -257,6 +294,8 @@ pub struct UserClient {
     pub client: Client,
     sync: Arc<SyncService>,
     timelines: Mutex<HashMap<OwnedRoomId, Arc<Timeline>>>,
+    /// The newest page of the rooms the user opened (#101).
+    pub pages: Arc<pages::Pages>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     started: Instant,
     /// Bridge state, own senders and summaries of the rooms.
@@ -318,6 +357,12 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 impl MatrixManager {
+    /// Whether the user shows status update rooms in the chat list
+    /// (Settings → Chat, default off; #152). Off when it cannot be read.
+    pub async fn shows_status_updates(&self, user: &str) -> bool {
+        crate::db::pool::with_user_db(&self.db, user, crate::db::display_preferences::chat_status_updates).await.unwrap_or(false)
+    }
+
     /// The name the user's chat secrets are bound to: the directory's name,
     /// or the one it had before it was moved (`users::shutdown::CHAT_OWNER_FILE`).
     fn key_name(&self, user: &str) -> String {
@@ -391,6 +436,11 @@ impl MatrixManager {
         serde_json::from_slice(&plain).ok()
     }
 
+    /// The users' realtime events.
+    pub fn bus(&self) -> &Arc<EventBus> {
+        &self.event_bus
+    }
+
     /// Internal mode, if this server runs it.
     pub fn internal(&self) -> Option<&InternalConfig> {
         self.internal.as_ref()
@@ -426,7 +476,22 @@ impl MatrixManager {
     /// The accounts to start at boot: those with a stored session, except
     /// users shut down (disabled users' gates are closed at start).
     fn users_to_start(&self) -> Vec<(String, Account)> {
-        self.stored_users().into_iter().filter(|(user, _)| !self.db.gate().is_closed(user)).collect()
+        self.stored_users()
+            .into_iter()
+            .filter(|(user, account)| self.may_run(*account) && !self.db.gate().is_closed(user))
+            .collect()
+    }
+
+    /// Whether an account of this kind may run: the main account is the
+    /// internal homeserver's, so not while this server's chat is off.
+    fn may_run(&self, account: Account) -> bool {
+        account != Account::Main || self.internal.is_some()
+    }
+
+    /// This server's chat is off (no `MATRIX_MODE=internal`) and the user
+    /// had it on: their account and chats are kept for when it is on again.
+    pub fn internal_off_for(&self, user: &str) -> bool {
+        self.internal.is_none() && (self.account_path(user).is_file() || self.matrix_dir(user).join(SESSION_FILE).is_file())
     }
 
     async fn builder(&self, user: &str, account: Account, homeserver: &str) -> Result<Client, String> {
@@ -491,15 +556,43 @@ impl MatrixManager {
 
     /// Unread chat messages for the app badge, as the Chat icon counts them
     /// (`crate::unread_badge::chat_room_badge`): rooms of all the user's
-    /// accounts, by their notification level, not low priority, not on a
-    /// network or login whose notifications are off.
-    pub async fn badge_unread(&self, user: &str, muted_networks: &[String], muted_logins: &[String]) -> u64 {
+    /// accounts, by their notification level, not low priority, not status
+    /// updates the user hides, not on a network or login whose notifications
+    /// are off; and the ids of the rooms that count.
+    pub async fn badge_rooms(&self, user: &str, muted_networks: &[String], muted_logins: &[String]) -> (u64, Vec<String>) {
         let mut n = 0;
+        let mut ids = Vec::new();
+        // Read once, and only when a status update room has unread messages.
+        let mut shows_status: Option<bool> = None;
         for c in self.all(user).await {
-            for room in c.client.joined_rooms() {
+            let histories = match history::rooms(user, &c.client, None).await {
+                Ok(histories) => histories,
+                Err(error) => {
+                    tracing::warn!(%error, "Chat: could not read visibility for unread badge");
+                    continue;
+                }
+            };
+            for room in c.client.joined_rooms().into_iter().filter(|r| !boards::is_board(r)) {
                 let (unread, notifications) = (room.num_unread_messages(), room.num_unread_notifications());
                 if crate::unread_badge::chat_room_unread(unread, notifications) == 0 || room.is_low_priority() {
                     continue;
+                }
+                // A bridge's notices ("State update …") are not chat.
+                if c.meta.bridge_room(&room).await.is_some() {
+                    continue;
+                }
+                if histories.get(room.room_id().as_str()).is_some_and(|h| h.latest.is_none()) {
+                    continue;
+                }
+                // Status updates count only while they are listed (#152).
+                if c.meta.is_status_broadcast(&room).await {
+                    let shown = match shows_status {
+                        Some(shown) => shown,
+                        None => *shows_status.insert(self.shows_status_updates(user).await),
+                    };
+                    if !shown {
+                        continue;
+                    }
                 }
                 let (level, _) = c.meta.mute.level(&room).await;
                 let network = c.meta.network(&room).await;
@@ -512,10 +605,14 @@ impl MatrixManager {
                     unread,
                     notifications,
                 };
-                n += crate::unread_badge::chat_room_badge(&r, muted_networks, muted_logins);
+                let counted = crate::unread_badge::chat_room_badge(&r, muted_networks, muted_logins);
+                if counted > 0 {
+                    n += counted;
+                    ids.push(room.room_id().to_string());
+                }
             }
         }
-        n
+        (n, ids)
     }
 
     pub async fn running(&self) -> usize {
@@ -586,6 +683,9 @@ impl MatrixManager {
         if self.db.gate().is_closed(user) {
             return Err("this user is shut down".into());
         }
+        if !self.may_run(account) {
+            return Err(CHAT_OFF.into());
+        }
         let others = match account {
             Account::Main => self.external.lock().await.len(),
             Account::External => self.clients.lock().await.len(),
@@ -601,8 +701,10 @@ impl MatrixManager {
         let started = Instant::now();
         let homeserver = stored.homeserver.clone();
         let client = self.restored(user, account, stored).await?;
+        let restore_ms = started.elapsed().as_millis() as u64;
         let token_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stats = Arc::new(std::sync::Mutex::new(SyncStats { started_ms: now_ms(), ..Default::default() }));
+        let pages = Arc::new(pages::Pages::new(client.clone(), SecretBox::derive(&self.file_key, "matrix-page", false), &self.key_name(user), account.as_str()));
         let mut tasks = Vec::new();
 
         // Tokens refreshed: seal them again.
@@ -661,9 +763,17 @@ impl MatrixManager {
         let meta = Arc::new(meta);
         let refresh_own = Arc::new(Notify::new());
         // Rooms the user was removed from without sync telling (the
-        // internal server's sliding sync; other servers say so).
-        if main && self.internal.is_some() {
-            tasks.push(gone::spawn(client.clone(), self.event_bus.clone(), user.to_string()));
+        // internal server's sliding sync; other servers say so). Woken by
+        // the room count dropping, once the sync service runs.
+        let gone_wake = (main && self.internal.is_some()).then(|| Arc::new(Notify::new()));
+        if let Some(wake) = &gone_wake {
+            tasks.push(gone::spawn(gone::Gone {
+                client: client.clone(),
+                bus: self.event_bus.clone(),
+                pages: pages.clone(),
+                user: user.to_string(),
+                wake: wake.clone(),
+            }));
         }
         // Snoozed rooms: back to their level when the time is up.
         tasks.push(mute::spawn_task(meta.clone(), client.clone(), self.event_bus.clone(), self.db.clone(), user.to_string(), account));
@@ -686,13 +796,19 @@ impl MatrixManager {
 
         // Every new message to the user's WebSocket.
         let connected_at = MilliSecondsSinceUnixEpoch::now();
+        let (history_delivery, history_task) = history::Deliveries::spawn(user.to_string(), meta.account(), index::history_db);
+        tasks.push(history_task);
         {
+            let history_delivery = history_delivery.clone();
             let (bus, user, stats, meta) = (self.event_bus.clone(), user.to_string(), stats.clone(), meta.clone());
             client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent| {
                 let (bus, user, stats, meta) = (bus.clone(), user.clone(), stats.clone(), meta.clone());
-                async move {
+                let queue = history_delivery.clone();
+                async move { queue.dispatch(user, room, |user, room| async move {
                     stats.lock().unwrap().messages_seen += 1;
-                    if ev.origin_server_ts < connected_at {
+                    if boards::is_board(&room)
+                        || !history::live(&user, &room, ev.event_id.as_str(), ev.origin_server_ts.0.into(), connected_at.0.into()).await
+                    {
                         return;
                     }
                     let latency = now_ms().saturating_sub(u64::from(ev.origin_server_ts.0));
@@ -711,7 +827,16 @@ impl MatrixManager {
                         Some(s) => s.kind,
                         None => "other",
                     };
+                    if kind == "edit" {
+                        let Some(target) = content["m.relates_to"]["event_id"].as_str() else { return };
+                        if !history::known(&user, &room, target).await.unwrap_or(false) {
+                            return;
+                        }
+                    }
                     let sender = ev.sender.to_string();
+                    if kind != "edit" && meta.bridge_room(&room).await.is_none() && let Ok(db) = index::history_db() {
+                        db.stats().chat_message(&user, meta.network(&room).await.as_deref(), meta.is_own(&sender), &content);
+                    }
                     bus.publish(
                         &user,
                         MailEvent::ChatMessage {
@@ -728,10 +853,11 @@ impl MatrixManager {
                             sender,
                             event_id: ev.event_id.to_string(),
                             ts: u64::from(ev.origin_server_ts.0),
+                            bridge_room: meta.bridge_room(&room).await,
                         },
                     )
                     .await;
-                }
+                }).await }
             });
         }
 
@@ -753,6 +879,9 @@ impl MatrixManager {
                     if ev.origin_server_ts < connected_at {
                         return;
                     }
+                    if meta.is_own(ev.sender.as_str()) && !boards::is_board(&room) && let Ok(db) = index::history_db() {
+                        db.stats().bump(&user, crate::internal_stats::Key::ChatReactions);
+                    }
                     bus.publish(&user, MailEvent::ChatTimelineChange { room: room.room_id().to_string(), kind: "reaction".into() }).await;
                 }
             });
@@ -766,6 +895,46 @@ impl MatrixManager {
                         return;
                     }
                     bus.publish(&user, MailEvent::ChatTimelineChange { room: room.room_id().to_string(), kind: "redaction".into() }).await;
+                }
+            });
+        }
+        // The room's kept page (#101) follows deletions and edits as they
+        // come, also those synced from before this start.
+        {
+            let (pages, meta) = (pages.clone(), meta.clone());
+            client.add_event_handler(move |ev: matrix_sdk::ruma::serde::Raw<AnySyncTimelineEvent>, room: Room| {
+                let (pages, meta) = (pages.clone(), meta.clone());
+                async move {
+                    let Ok(v) = ev.deserialize_as::<serde_json::Value>() else { return };
+                    if let Some(change) = pages::change(&v, |sender, content| meta.vet_content(sender, content)) {
+                        pages.follow(&room, change).await;
+                    }
+                }
+            });
+        }
+
+        // The timeline response derives statuses from the synced room cache.
+        {
+            let (bus, user, meta) = (self.event_bus.clone(), user.to_string(), meta.clone());
+            client.add_event_handler(move |ev: SyncReceiptEvent, room: Room| {
+                let (bus, user, meta) = (bus.clone(), user.clone(), meta.clone());
+                async move {
+                    let changed = ev.content.values().filter_map(|r| r.get(&ReceiptType::Read))
+                        .any(|users| users.keys().any(|id| !meta.is_own(id.as_str())));
+                    if changed {
+                        bus.publish(&user, MailEvent::ChatTimelineChange { room: room.room_id().to_string(), kind: "receipt".into() }).await;
+                    }
+                }
+            });
+        }
+        {
+            let (bus, user) = (self.event_bus.clone(), user.to_string());
+            client.add_event_handler(move |ev: matrix_sdk::ruma::serde::Raw<AnySyncTimelineEvent>, room: Room| {
+                let (bus, user) = (bus.clone(), user.clone());
+                async move {
+                    if ev.get_field::<String>("type").ok().flatten().as_deref() == Some("com.beeper.message_send_status") {
+                        bus.publish(&user, MailEvent::ChatTimelineChange { room: room.room_id().to_string(), kind: "delivery".into() }).await;
+                    }
                 }
             });
         }
@@ -796,10 +965,14 @@ impl MatrixManager {
         let viewing = Arc::new(Viewing::default());
         {
             let (user, stats, meta, viewing) = (user.to_string(), stats.clone(), meta.clone(), viewing.clone());
+            let history_delivery = history_delivery.clone();
             client
                 .register_notification_handler(move |n: Notification, room: Room, _client: Client| {
                     let (user, stats, meta, viewing) = (user.clone(), stats.clone(), meta.clone(), viewing.clone());
-                    async move { notify(&user, n, room, &meta, &viewing, connected_at, stats).await }
+                    let queue = history_delivery.clone();
+                    async move { queue.dispatch(user, room, |user, room| async move {
+                        notify(&user, n, room, &meta, &viewing, connected_at, stats).await;
+                    }).await }
                 })
                 .await;
         }
@@ -808,9 +981,13 @@ impl MatrixManager {
         // ([`mute::extra_push`]).
         {
             let (user, stats, meta, viewing) = (user.to_string(), stats.clone(), meta.clone(), viewing.clone());
+            let history_delivery = history_delivery.clone();
             client.add_event_handler(move |_: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent| {
                 let (user, stats, meta, viewing) = (user.clone(), stats.clone(), meta.clone(), viewing.clone());
-                async move { notify_mentions_mode(&user, raw, room, &meta, &viewing, connected_at, stats).await }
+                let queue = history_delivery.clone();
+                async move { queue.dispatch(user, room, |user, room| async move {
+                    notify_mentions_mode(&user, raw, room, &meta, &viewing, connected_at, stats).await;
+                }).await }
             });
         }
 
@@ -820,7 +997,10 @@ impl MatrixManager {
             let (user, meta) = (user.to_string(), meta.clone());
             client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent| {
                 let (user, meta) = (user.clone(), meta.clone());
-                async move { webhook_event(&user, account, ev, raw, room, &meta, connected_at).await }
+                let queue = history_delivery.clone();
+                async move { queue.dispatch(user, room, |user, room| async move {
+                    webhook_event(&user, account, ev, raw, room, &meta, connected_at).await;
+                }).await }
             });
         }
 
@@ -834,6 +1014,12 @@ impl MatrixManager {
                 .map_err(|e| format!("sync service: {e}"))?,
         );
         sync.start().await;
+        if let Some(wake) = gone_wake {
+            tasks.push(gone::watch_count(sync.room_list_service(), wake));
+        }
+
+        // Shared task boards of this account.
+        tasks.extend(boards::spawn(&client, sync.clone(), self.db.clone(), self.event_bus.clone(), user, account));
 
         // Sync errors: start again with backoff; a sync that keeps failing
         // against a homeserver that answers gets new sessions, then a new
@@ -913,10 +1099,10 @@ impl MatrixManager {
                         _ = tick.tick() => {
                             for id in throttle.due(Instant::now()) {
                                 let Some(room) = client.get_room(&id) else { continue };
-                                if room.state() != RoomState::Joined {
+                                if room.state() != RoomState::Joined || boards::is_board(&room) {
                                     continue;
                                 }
-                                let summary = meta.summary(&room).await;
+                                let Some(summary) = meta.visible_summary(&user, &room).await else { continue };
                                 if sent.get(&id) == Some(&summary) {
                                     continue;
                                 }
@@ -938,19 +1124,23 @@ impl MatrixManager {
             tasks.push(tokio::spawn(async move {
                 loop {
                     if let Some(mxid) = client.user_id().map(|u| u.to_string()) {
-                        let (mut ghosts, mut logins) = (HashMap::new(), HashMap::new());
+                        let (mut ghosts, mut logins, mut management) = (HashMap::new(), HashMap::new(), HashMap::new());
                         for b in bridges.configs() {
                             let Some(p) = bridges.provisioner(&b.id) else { continue };
                             match p.whoami(&mxid).await {
                                 Ok(w) => {
                                     ghosts.extend(bridges::own_ghosts(b, &w, &server).into_iter().map(|g| (g, b.id.clone())));
                                     logins.extend(bridges::own_logins(b, &w, &server));
+                                    if let Some(room) = bridges::management_room(&w) {
+                                        management.insert(room, b.id.clone());
+                                    }
                                 }
                                 Err(e) => tracing::debug!(bridge = %b.id, error = %e, "Matrix: whoami for own ghosts"),
                             }
                         }
                         meta.set_own_ghosts(ghosts);
                         meta.set_own_logins(logins);
+                        meta.set_management_rooms(management);
                     }
                     tokio::select! {
                         _ = wake.notified() => {}
@@ -994,9 +1184,30 @@ impl MatrixManager {
         {
             let (client, user) = (client.clone(), user.to_string());
             tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(STALE_INVITE_FIRST).await;
+                let mut pace = InvitePace::default();
+                // Whether a board invite's inviter is someone the user shares a room with (per invite).
+                let mut known: HashMap<OwnedRoomId, bool> = HashMap::new();
+                let mut failed: HashMap<OwnedRoomId, (u32, Instant)> = HashMap::new();
+                let mut checked: Option<Instant> = None;
                 loop {
-                    tokio::time::sleep(STALE_INVITE_SWEEP).await;
-                    settle_joined_invites(&client, &user).await;
+                    // Only the local room list is looked at each tick; the
+                    // homeserver is asked when a check is due.
+                    let open: Vec<Room> = client.invited_rooms().into_iter().filter(boards::is_board).collect();
+                    known.retain(|id, _| open.iter().any(|r| r.room_id() == id));
+                    for r in &open {
+                        if !known.contains_key(r.room_id()) {
+                            let k = inviter_known(&client, r).await;
+                            known.insert(r.room_id().to_owned(), k);
+                        }
+                    }
+                    let from_known: HashSet<OwnedRoomId> = known.iter().filter(|(_, k)| **k).map(|(id, _)| id.clone()).collect();
+                    let wait = pace.wait(&from_known, Instant::now());
+                    if checked.is_none_or(|t| t.elapsed() >= wait) {
+                        checked = Some(Instant::now());
+                        settle_joined_invites(&client, &user, &mut failed).await;
+                    }
+                    tokio::time::sleep(BOARD_INVITE_SWEEP).await;
                 }
             }));
         }
@@ -1030,12 +1241,21 @@ impl MatrixManager {
                     if st.all_rooms_ms.is_none() && max.is_some_and(|m| rooms as u32 >= m) {
                         st.all_rooms_ms = Some(started.elapsed().as_millis() as u64);
                         tracing::info!(user = %short(&user), rooms, ms = st.all_rooms_ms, "Matrix: all rooms loaded");
+                        timing::first_sync(&user, account, rls.client(), restore_ms, st.first_running_ms, st.all_rooms_ms.unwrap_or_default(), rooms);
                     }
                     if st.all_rooms_ms.is_some() && st.first_running_ms.is_some() {
                         break;
                     }
                 }
                 drop(list);
+                // The rooms opened last load in the background now, so they
+                // open with what is new (#101).
+                if let Some(c) = match global() {
+                    Some(m) => m.get_account(&user, account).await,
+                    None => None,
+                } {
+                    crate::routes::chat_timeline::warm_up(&user, c).await;
+                }
             }));
         }
 
@@ -1045,6 +1265,7 @@ impl MatrixManager {
                 client,
                 sync,
                 timelines: Mutex::new(HashMap::new()),
+                pages,
                 tasks,
                 started,
                 meta,
@@ -1129,7 +1350,8 @@ impl MatrixManager {
         let (me, user) = (self.clone(), user.to_string());
         tokio::spawn(async move {
             for account in [Account::Main, Account::External] {
-                if me.get_account(&user, account).await.is_some()
+                if !me.may_run(account)
+                    || me.get_account(&user, account).await.is_some()
                     || !me.account_dir(&user, account).join(SESSION_FILE).is_file()
                 {
                     continue;
@@ -1371,9 +1593,11 @@ async fn join_bridge_invites(client: &Client, bridges: &BridgeLogins, user: &str
 
 /// Mark the rooms that are invites here but joined at the homeserver as
 /// joined. Joining a room one is in changes nothing on the server; the SDK
-/// then records the room as joined.
-async fn settle_joined_invites(client: &Client, user: &str) {
+/// then records the room as joined. A room that fails is left alone for a
+/// while (`failed`: its failures and when it may be tried again).
+async fn settle_joined_invites(client: &Client, user: &str, failed: &mut HashMap<OwnedRoomId, (u32, Instant)>) {
     let invited = client.invited_rooms();
+    failed.retain(|id, _| invited.iter().any(|r| r.room_id() == id));
     if invited.is_empty() {
         return;
     }
@@ -1384,10 +1608,72 @@ async fn settle_joined_invites(client: &Client, user: &str) {
             return;
         }
     };
+    let now = Instant::now();
     for room in stale_invites(invited.iter().map(|r| r.room_id()), &joined) {
+        if failed.get(room).is_some_and(|(_, next)| *next > now) {
+            continue;
+        }
         match client.join_room_by_id(room).await {
-            Ok(_) => tracing::info!(user = %short(user), "Matrix: an invite joined elsewhere is now a joined room"),
-            Err(e) => tracing::warn!(user = %short(user), error = %e, "Matrix: could not settle a room joined elsewhere"),
+            Ok(_) => {
+                failed.remove(room);
+                tracing::info!(user = %short(user), "Matrix: an invite joined elsewhere is now a joined room");
+                // A board room: its list now, not at the next sweep.
+                boards::rooms_changed(user);
+            }
+            Err(e) => {
+                let n = failed.get(room).map_or(0, |(n, _)| *n) + 1;
+                failed.insert(room.to_owned(), (n, now + settle_backoff(n)));
+                tracing::warn!(user = %short(user), error = %e, "Matrix: could not settle a room joined elsewhere");
+            }
+        }
+    }
+}
+
+/// Wait after the `n`th failure to settle a room in a row.
+fn settle_backoff(n: u32) -> Duration {
+    SETTLE_BACKOFF.saturating_mul(1 << n.saturating_sub(1).min(10)).min(SETTLE_BACKOFF_MAX)
+}
+
+/// Whether the one who sent an invite is someone the user shares a room
+/// with (a DM or another room): a stranger's invites do not speed up the
+/// check.
+async fn inviter_known(client: &Client, room: &Room) -> bool {
+    let Ok(invite) = room.invite_details().await else { return false };
+    let inviter = invite.inviter_id;
+    if client.get_dm_room(&inviter).is_some() {
+        return true;
+    }
+    for r in client.joined_rooms().into_iter().take(MAX_INVITER_ROOMS) {
+        if matches!(r.get_member_no_sync(&inviter).await, Ok(Some(m)) if *m.membership() == MembershipState::Join) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How often invites joined elsewhere are checked for: often for a while
+/// after a new board invite from someone the user knows (its board should
+/// show within seconds of being accepted in another client), else seldom.
+/// A fast phase lasts [`FAST_PHASE`], and a new one starts at most
+/// [`FAST_GAP`] after the last one started, however many invites come.
+#[derive(Default)]
+struct InvitePace {
+    seen: HashSet<OwnedRoomId>,
+    fast_since: Option<Instant>,
+}
+
+impl InvitePace {
+    /// The wait before the next check, with `open` the board invites from
+    /// people the user knows that are open now.
+    fn wait(&mut self, open: &HashSet<OwnedRoomId>, now: Instant) -> Duration {
+        let new = open.iter().any(|r| !self.seen.contains(r));
+        self.seen.clone_from(open);
+        if new && self.fast_since.is_none_or(|t| now.duration_since(t) >= FAST_GAP) {
+            self.fast_since = Some(now);
+        }
+        match self.fast_since {
+            Some(t) if !open.is_empty() && now.duration_since(t) < FAST_PHASE => BOARD_INVITE_SWEEP,
+            _ => STALE_INVITE_SWEEP,
         }
     }
 }
@@ -1414,7 +1700,7 @@ impl UserClient {
             return Ok(t.clone());
         }
         let room = self.client.get_room(room_id).ok_or("no such room")?;
-        let t = Arc::new(room.timeline().await.map_err(|e| e.to_string())?);
+        let t = Arc::new(timing::phase("timeline_open", room.timeline()).await.map_err(|e| e.to_string())?);
         self.timelines.lock().await.insert(room_id.to_owned(), t.clone());
         Ok(t)
     }
@@ -1432,13 +1718,15 @@ async fn notify(
     connected_at: MilliSecondsSinceUnixEpoch,
     stats: Arc<std::sync::Mutex<SyncStats>>,
 ) {
-    if !n.actions.iter().any(|a| a.should_notify()) {
+    if !n.actions.iter().any(|a| a.should_notify()) || boards::is_board(&room) || meta.bridge_room(&room).await.is_some() {
         return;
     }
     let matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent::Sync(raw) = &n.event else { return };
     let Ok(ev) = raw.deserialize() else { return };
     meta.learn_own(ev.sender().as_str()).await;
-    if ev.origin_server_ts() < connected_at || meta.is_own(ev.sender().as_str()) {
+    if meta.is_own(ev.sender().as_str())
+        || !history::live(user, &room, ev.event_id().as_str(), ev.origin_server_ts().0.into(), connected_at.0.into()).await
+    {
         return;
     }
     // Snoozed, or muted a moment ago (the rules here may lag behind).
@@ -1461,10 +1749,15 @@ async fn notify_mentions_mode(
     connected_at: MilliSecondsSinceUnixEpoch,
     stats: Arc<std::sync::Mutex<SyncStats>>,
 ) {
+    if boards::is_board(&room) || meta.bridge_room(&room).await.is_some() {
+        return;
+    }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return };
     let sender = v["sender"].as_str().unwrap_or_default();
     meta.learn_own(sender).await;
-    if v["origin_server_ts"].as_u64().is_none_or(|ts| ts < u64::from(connected_at.0)) || meta.is_own(sender) {
+    let Some(event) = v["event_id"].as_str() else { return };
+    let sent_at = v["origin_server_ts"].as_u64().unwrap_or_default();
+    if meta.is_own(sender) || !history::live(user, &room, event, sent_at, connected_at.0.into()).await {
         return;
     }
     let (level, _) = meta.mute.level(&room).await;
@@ -1507,7 +1800,9 @@ async fn webhook_event(
     connected_at: MilliSecondsSinceUnixEpoch,
 ) {
     let Some(hooks) = crate::webhooks::global() else { return };
-    if ev.origin_server_ts < connected_at || !hooks.wants_chat(user).await {
+    if boards::is_board(&room) || meta.bridge_room(&room).await.is_some() || !hooks.wants_chat(user).await
+        || !history::live(user, &room, ev.event_id.as_str(), ev.origin_server_ts.0.into(), connected_at.0.into()).await
+    {
         return;
     }
     let sender = ev.sender.to_string();
@@ -1581,6 +1876,8 @@ async fn push_event(
     }
     // A bot's own name for this message (Slack).
     let mut profile_name = None;
+    // A picture or video with a thumbnail to show (pictures in notifications).
+    let mut picture = false;
     let body = match &ev {
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(m)) => {
             let Some(o) = m.as_original() else { return };
@@ -1595,6 +1892,7 @@ async fn push_event(
             meta.vet_content(o.sender.as_str(), &mut content);
             let shown = rooms::message_shown(&content);
             profile_name = shown.as_ref().and_then(|s| s.profile.as_ref()).and_then(|p| p.name.clone());
+            picture = has_thumbnail(&content);
             preview(shown.as_ref())
         }
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(_)) => Some("Sticker".to_string()),
@@ -1610,10 +1908,32 @@ async fn push_event(
     tracing::info!(user = %short(user), latency_ms = latency, encrypted_undecrypted = body.is_none(), event = %ev.event_id(), "Matrix: chat_push_call");
     if let Some(push) = crate::web_push::global() {
         let room_id = room.room_id().to_string();
-        if let Err(e) = push.push_chat(user, &room_id, &room_name, &sender, body.as_deref(), crate::web_push::ChatSource { network: network.as_deref(), logins: &logins }).await {
+        let event_id = ev.event_id().to_string();
+        let msg = crate::web_push::ChatPush {
+            room_id: &room_id,
+            room: &room_name,
+            sender: &sender,
+            sender_id: ev.sender().as_str(),
+            body: body.as_deref(),
+            group: meta.room_is_group(&room).await,
+            avatar: meta.sender_avatar_mxc(&room, ev.sender().as_str()).await.map(|m| (meta.account(), m)),
+            picture: picture.then_some(event_id.as_str()),
+        };
+        let status_broadcast = meta.is_status_broadcast(&room).await;
+        if let Err(e) = push.push_chat(user, &msg, crate::web_push::ChatSource { network: network.as_deref(), logins: &logins, status_broadcast }).await {
             tracing::warn!(error = %e, "Chat push failed");
         }
     }
+}
+
+/// Whether a message's content is a picture or video with a small
+/// thumbnail to show in a notification (the sender's, or the homeserver's of
+/// a plain picture; see [`crate::routes::files_chat::list_thumbnail`]).
+fn has_thumbnail(content: &serde_json::Value) -> bool {
+    let Some(msgtype) = content["msgtype"].as_str() else { return false };
+    let name = crate::routes::chat_media::content_name(content);
+    let heic = crate::routes::files_chat::is_heic(content["info"]["mimetype"].as_str().unwrap_or_default(), &name);
+    crate::routes::files_chat::list_thumbnail(msgtype, content, heic)
 }
 
 /// What a push shows of a message: its text, or for a file what it is
@@ -1680,6 +2000,35 @@ mod tests {
         let joined: HashSet<OwnedRoomId> = [a.to_owned(), <&RoomId>::try_from("!c:example.com").unwrap().to_owned()].into();
         assert_eq!(stale_invites([a, b].into_iter(), &joined), vec![a]);
         assert!(stale_invites(std::iter::empty(), &joined).is_empty());
+    }
+
+    #[test]
+    fn board_invites_are_checked_often_for_a_while_not_for_ever() {
+        let room = |n: u32| OwnedRoomId::try_from(format!("!r{n}:example.com")).unwrap();
+        let set = |ns: &[u32]| ns.iter().map(|n| room(*n)).collect::<HashSet<_>>();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = InvitePace::default();
+        assert_eq!(p.wait(&set(&[]), at(0)), STALE_INVITE_SWEEP);
+        assert_eq!(p.wait(&set(&[1]), at(0)), BOARD_INVITE_SWEEP, "a new invite");
+        assert_eq!(p.wait(&set(&[1]), at(299)), BOARD_INVITE_SWEEP);
+        assert_eq!(p.wait(&set(&[1]), at(300)), STALE_INVITE_SWEEP, "the same set: seldom after the fast phase");
+        // A stream of new invites (one a minute) gets one fast phase per gap, no more.
+        let mut fast = 0;
+        for m in 0..120u32 {
+            if p.wait(&set(&[1, 100 + m]), at(301 + u64::from(m) * 60)) == BOARD_INVITE_SWEEP {
+                fast += 1;
+            }
+        }
+        assert!(fast <= 120 / 10 * 5 + 5, "{fast} fast checks");
+        assert_eq!(p.wait(&set(&[]), at(100_000)), STALE_INVITE_SWEEP, "none open");
+    }
+
+    #[test]
+    fn a_room_that_cannot_be_settled_backs_off() {
+        assert_eq!(settle_backoff(1), SETTLE_BACKOFF);
+        assert_eq!(settle_backoff(2), SETTLE_BACKOFF * 2);
+        assert_eq!(settle_backoff(30), SETTLE_BACKOFF_MAX);
     }
 
     #[test]

@@ -4,11 +4,13 @@
  *
  *   #/mail/<folder>[/<uid>][?year=<year>][&source=<account id|direct>][&filter=unread,flagged,attachments][&q=<search>]
  *   #/tag/<tagId>[/<uid>][?q=<search>]
- *   #/settings/<tab>
- *   #/contacts
+ *   #/settings/<tab>[?<the tab's own state, e.g. the Activity log's filters>]
+ *   #/contacts[/<contactId>]
  *   #/calendar
  *   #/tasks[/<listId>[/<taskId>]]
  *   #/chat[/<roomId>[/<eventId>]]   (the event is shown once, not kept in the URL)
+ *   #/files[/<folderId>|/recent|/trash|/mail|/search?q=<query>]
+ *   #/notes[/<noteId>|/trash|/search?q=<query>]
  *
  * Folder names are the raw IMAP names, URI-encoded (a "/" in a path becomes %2F).
  * `year` is one year of the archive (archive by year); it is a parameter, not a
@@ -19,8 +21,9 @@
 
 import { normalizeSettingsTab } from "@/lib/settingsRegistry";
 import { parseQuickFilters, type QuickFilter } from "@/lib/quickFilters";
+import { notesPlaceFromPath } from "@/lib/notesPlace";
 
-export type ViewMode = "mail" | "contacts" | "settings" | "calendar" | "tasks" | "chat";
+export type ViewMode = "mail" | "contacts" | "settings" | "calendar" | "tasks" | "chat" | "files" | "notes";
 
 export interface UrlView {
   viewMode: ViewMode;
@@ -35,13 +38,21 @@ export interface UrlView {
   uid: number | null;
   query: string | null;
   settingsTab: string | null;
+  /** The settings tab's own state (a query string without "?"), or null. */
+  settingsQuery: string | null;
   /** Tasks view: the open list and task. */
   taskListId: number | null;
   taskId: string | null;
   /** Chat view: the open room. */
   chatRoomId: string | null;
+  /** Contacts view: the open contact. */
+  contactId: string | null;
   /** Chat view: a message of the room a link points to (read from the URL only). */
   chatEventId?: string | null;
+  /** Files view: the place open (see useUiStore's filesPlace). */
+  filesPlace: string | null;
+  /** Notes view: the note open, "trash" or "search:<query>" (see useUiStore's notesPlace). */
+  notesPlace: string | null;
 }
 
 export const DEFAULT_VIEW: UrlView = {
@@ -54,19 +65,36 @@ export const DEFAULT_VIEW: UrlView = {
   uid: null,
   query: null,
   settingsTab: null,
+  settingsQuery: null,
   taskListId: null,
   taskId: null,
   chatRoomId: null,
+  contactId: null,
+  filesPlace: null,
+  notesPlace: null,
 };
 
 export function viewToHash(v: UrlView): string {
   switch (v.viewMode) {
     case "settings":
-      return v.settingsTab ? `#/settings/${encodeURIComponent(v.settingsTab)}` : "#/settings";
+      if (!v.settingsTab) return "#/settings";
+      return `#/settings/${encodeURIComponent(v.settingsTab)}${v.settingsQuery ? `?${v.settingsQuery}` : ""}`;
     case "contacts":
-      return "#/contacts";
+      return v.contactId ? `#/contacts/${encodeURIComponent(v.contactId)}` : "#/contacts";
     case "calendar":
       return "#/calendar";
+    case "files": {
+      const place = v.filesPlace;
+      if (!place) return "#/files";
+      if (place.startsWith("search:")) return `#/files/search?q=${encodeURIComponent(place.slice(7))}`;
+      return `#/files/${encodeURIComponent(place)}`;
+    }
+    case "notes": {
+      const place = v.notesPlace;
+      if (!place) return "#/notes";
+      if (place.startsWith("search:")) return `#/notes/search?q=${encodeURIComponent(place.slice(7))}`;
+      return `#/notes/${encodeURIComponent(place)}`;
+    }
     case "chat":
       return v.chatRoomId ? `#/chat/${encodeURIComponent(v.chatRoomId)}` : "#/chat";
     case "tasks": {
@@ -110,11 +138,26 @@ export function hashToView(hash: string): UrlView | null {
   switch (decoded[0]) {
     case "settings":
       // Tabs that moved (#/settings/display) open where they went.
-      return { ...DEFAULT_VIEW, viewMode: "settings", settingsTab: normalizeSettingsTab(decoded[1]) };
+      return {
+        ...DEFAULT_VIEW,
+        viewMode: "settings",
+        settingsTab: normalizeSettingsTab(decoded[1]),
+        settingsQuery: decoded[1] && search ? search : null,
+      };
     case "contacts":
-      return { ...DEFAULT_VIEW, viewMode: "contacts" };
+      return { ...DEFAULT_VIEW, viewMode: "contacts", contactId: decoded[1] || null };
     case "calendar":
       return { ...DEFAULT_VIEW, viewMode: "calendar" };
+    case "files": {
+      const p = decoded[1];
+      let place: string | null = null;
+      if (p === "search") place = query ? `search:${query}` : null;
+      else if (p === "recent" || p === "trash" || p === "mail" || p === "chat") place = p;
+      else if (p !== undefined && /^[1-9]\d{0,15}$/.test(p)) place = p;
+      return { ...DEFAULT_VIEW, viewMode: "files", filesPlace: place };
+    }
+    case "notes":
+      return { ...DEFAULT_VIEW, viewMode: "notes", notesPlace: notesPlaceFromPath(decoded[1], query) };
     case "chat":
       return { ...DEFAULT_VIEW, viewMode: "chat", chatRoomId: decoded[1] || null, ...(decoded[1] && decoded[2] ? { chatEventId: decoded[2] } : {}) };
     case "tasks": {

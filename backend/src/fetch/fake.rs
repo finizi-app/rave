@@ -24,6 +24,8 @@ pub struct FakeMessage {
     pub gm_msgid: u64,
     pub gm_thrid: u64,
     pub categories: Vec<String>,
+    /// EMAILID (OBJECTID), when the server offers it.
+    pub email_id: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -41,9 +43,13 @@ pub struct FakeState {
     pub logins: u32,
     /// Every host a connection was tried to.
     pub hosts: Vec<String>,
-    /// (from folder, uids, to folder) of every move.
+    /// (from folder, uids, to folder) of every move (UID MOVE, or the
+    /// COPY + STORE + UID EXPUNGE that stands in for it).
     pub moves: Vec<(String, Vec<u32>, String)>,
+    /// (folder, uids) of every UID EXPUNGE.
     pub deletes: Vec<(String, Vec<u32>)>,
+    /// Where the last UID COPY went (to note the move once it is expunged).
+    pub last_copy_target: Option<String>,
     /// (folder, n): the n-th SELECT of the folder finds it renumbered.
     pub renumber_on_select: Option<(String, usize)>,
     pub selects: std::collections::HashMap<String, usize>,
@@ -64,6 +70,43 @@ pub struct FakeState {
     pub storage_used: Option<u64>,
     /// UIDs whose body was downloaded, in order.
     pub downloads: Vec<u32>,
+    /// The next this many moves fail and break the session (the connection
+    /// drops before the answer: nothing moved, but not confirmed either).
+    pub fail_moves: u32,
+    /// The next this many moves are refused (a tagged NO: the session stays
+    /// usable, nothing moved).
+    pub refuse_moves: u32,
+    /// Moves that go through after this many more, but whose answer is lost:
+    /// the connection drops right after the server moved them.
+    pub drop_after_moves: Option<u32>,
+    /// The hierarchy delimiter LIST answers (default `/`).
+    pub delimiter: Option<String>,
+    /// The next this many downloads fail with this (e.g. a connection limit)
+    /// and break the session.
+    pub fail_downloads: Option<(u32, FetchError)>,
+    /// The next this many SELECT/EXAMINEs of a folder are refused with this
+    /// (a NO: the session stays usable).
+    pub refuse_select: std::collections::HashMap<String, (u32, FetchError)>,
+    /// Downloading or reading the headers of these is answered with
+    /// Exchange's "Server Unavailable. 15" every time (a damaged item).
+    pub throttle_uids: std::collections::HashSet<(String, u32)>,
+    /// The same for downloads only (the headers read fine).
+    pub throttle_bodies: std::collections::HashSet<(String, u32)>,
+    /// The next this many header FETCHes fail (a dropped connection).
+    pub fail_metas: u32,
+    /// The next this many size FETCHes are refused (NO; the session stays).
+    pub refuse_sizes: u32,
+    /// Messages asked for by each size FETCH.
+    pub size_fetches: Vec<usize>,
+    /// The folder is removed at the source on its n-th SELECT/EXAMINE.
+    pub remove_on_select: Option<(String, usize)>,
+    /// The `check` of every IDLE (the fake waits for it, or for a wake).
+    pub idles: Vec<Option<Duration>>,
+}
+
+/// The connection dropping, as the real session reports it.
+fn dropped() -> FetchError {
+    FetchError::new(crate::error::codes::SERVER_UNREACHABLE, "Connection reset by peer")
 }
 
 /// A fake server; clones share it.
@@ -73,12 +116,18 @@ pub struct FakeRemote {
 }
 
 impl FakeRemote {
+    /// A session as if logged in (for tests driving one directly).
+    pub fn session(&self) -> Box<dyn RemoteSession> {
+        Box::new(FakeSession { server: self.clone(), selected: None, broken: false })
+    }
+
     /// INBOX only; password "secret".
     pub fn new() -> Self {
         let r = FakeRemote::default();
         {
             let mut s = r.state.lock().unwrap();
             s.password = "secret".into();
+            s.capabilities = vec!["IMAP4REV1".into(), "MOVE".into(), "UIDPLUS".into()];
         }
         r.folder("INBOX", &[]);
         r
@@ -125,6 +174,7 @@ impl FakeRemote {
                 gm_msgid: 0,
                 gm_thrid: 0,
                 categories: Vec::new(),
+                email_id: None,
             },
         );
         uid
@@ -140,7 +190,7 @@ impl FakeRemote {
         r.folder("[Gmail]/Utkast", &["\\Drafts"]);
         r.folder("[Gmail]/Skr&AOQ-ppost", &["\\Junk"]);
         r.folder("[Gmail]/Papperskorgen", &["\\Trash"]);
-        r.state.lock().unwrap().capabilities = vec!["IMAP4REV1".into(), "X-GM-EXT-1".into(), "UIDPLUS".into()];
+        r.state.lock().unwrap().capabilities = vec!["IMAP4REV1".into(), "X-GM-EXT-1".into(), "MOVE".into(), "UIDPLUS".into()];
         r
     }
 
@@ -199,6 +249,27 @@ impl FakeRemote {
         uid
     }
 
+    /// Give a message an EMAILID (and the server OBJECTID).
+    pub fn set_email_id(&self, folder: &str, uid: u32, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if !s.capabilities.iter().any(|c| c == "OBJECTID") {
+            s.capabilities.push("OBJECTID".into());
+        }
+        s.folders.get_mut(folder).unwrap().messages.get_mut(&uid).unwrap().email_id = Some(id.to_string());
+    }
+
+    /// File a copy of a message in another folder too (as a server with
+    /// labels shows it), keeping its EMAILID; returns the new UID.
+    pub fn file_also(&self, from: &str, uid: u32, to: &str) -> u32 {
+        let mut s = self.state.lock().unwrap();
+        let m = s.folders[from].messages[&uid].clone();
+        let f = s.folders.get_mut(to).unwrap();
+        let new = f.next_uid;
+        f.next_uid += 1;
+        f.messages.insert(new, m);
+        new
+    }
+
     pub fn uids(&self, folder: &str) -> Vec<u32> {
         self.state.lock().unwrap().folders[folder].messages.keys().copied().collect()
     }
@@ -248,7 +319,8 @@ impl RemoteSession for FakeSession {
     async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, FetchError> {
         self.alive()?;
         let s = self.server.state.lock().unwrap();
-        Ok(s.folders.iter().map(|(n, f)| RemoteFolder { name: n.clone(), attributes: f.attributes.clone() }).collect())
+        let delimiter = Some(s.delimiter.clone().unwrap_or_else(|| "/".into()));
+        Ok(s.folders.iter().map(|(n, f)| RemoteFolder { name: n.clone(), attributes: f.attributes.clone(), delimiter: delimiter.clone() }).collect())
     }
 
     async fn examine(&mut self, folder: &str) -> Result<Selected, FetchError> {
@@ -262,10 +334,24 @@ impl RemoteSession for FakeSession {
             let n = s.selects.entry(folder.to_string()).or_default();
             *n += 1;
             let n = *n;
+            if s.remove_on_select.as_ref().is_some_and(|(f, at)| f == folder && *at == n) {
+                s.folders.remove(folder);
+            }
             s.renumber_on_select.as_ref().is_some_and(|(f, at)| f == folder && *at == n)
         };
         if renumber {
             self.server.renumber(folder);
+        }
+        {
+            let mut s = self.server.state.lock().unwrap();
+            if let Some((n, e)) = s.refuse_select.get_mut(folder) {
+                let e = e.clone();
+                *n -= 1;
+                if *n == 0 {
+                    s.refuse_select.remove(folder);
+                }
+                return Err(e);
+            }
         }
         let s = self.server.state.lock().unwrap();
         let f = s.folders.get(folder).ok_or_else(|| FetchError::new(codes::PROTOCOL, "NO no such folder"))?;
@@ -288,6 +374,20 @@ impl RemoteSession for FakeSession {
     }
 
     async fn fetch_meta(&mut self, uids: &[u32]) -> Result<Vec<RemoteMeta>, FetchError> {
+        self.alive()?;
+        {
+            let mut s = self.server.state.lock().unwrap();
+            let folder = self.selected.clone().unwrap_or_default();
+            if uids.iter().any(|u| s.throttle_uids.contains(&(folder.clone(), *u))) {
+                return Err(FetchError::new(codes::PROTOCOL, "Protocol error: NO: Server Unavailable. 15"));
+            }
+            if s.fail_metas > 0 {
+                s.fail_metas -= 1;
+                drop(s);
+                self.broken = true;
+                return Err(FetchError::new(codes::PROTOCOL, "connection reset"));
+            }
+        }
         self.with(|f| {
             uids.iter()
                 .filter_map(|u| f.messages.get(u).map(|m| (u, m)))
@@ -308,6 +408,25 @@ impl RemoteSession for FakeSession {
         })
     }
 
+    async fn fetch_sizes(&mut self, seqs: &[u32]) -> Result<Vec<u32>, FetchError> {
+        self.alive()?;
+        {
+            let mut s = self.server.state.lock().unwrap();
+            if s.refuse_sizes > 0 {
+                s.refuse_sizes -= 1;
+                return Err(FetchError::new(codes::PROTOCOL, "Protocol error: NO: Too many messages"));
+            }
+            s.size_fetches.push(seqs.len());
+        }
+        self.with(|f| {
+            let sizes: Vec<u32> = f.messages.values().map(|m| m.reported_size.unwrap_or(m.raw.len() as u32)).collect();
+            let mut seqs = seqs.to_vec();
+            seqs.sort_unstable();
+            seqs.dedup();
+            seqs.iter().filter_map(|&n| sizes.get((n as usize).checked_sub(1)?).copied()).collect()
+        })
+    }
+
     async fn search_message_id(&mut self, message_id: &str) -> Result<Vec<u32>, FetchError> {
         if !crate::imap::parse::safe_message_id(message_id) {
             return Err(FetchError::new(codes::INVALID, "unsafe Message-ID"));
@@ -324,6 +443,25 @@ impl RemoteSession for FakeSession {
 
     async fn fetch_raw(&mut self, uid: u32, max: u32) -> Result<Option<Vec<u8>>, FetchError> {
         self.alive()?;
+        {
+            let mut s = self.server.state.lock().unwrap();
+            if let Some((n, e)) = s.fail_downloads.take() {
+                if n > 1 {
+                    s.fail_downloads = Some((n - 1, e.clone()));
+                }
+                drop(s);
+                self.broken = true;
+                return Err(e);
+            }
+        }
+        let at = (self.selected.clone().unwrap_or_default(), uid);
+        let limited = {
+            let s = self.server.state.lock().unwrap();
+            s.throttle_uids.contains(&at) || s.throttle_bodies.contains(&at)
+        };
+        if limited {
+            return Err(FetchError::new(codes::PROTOCOL, "Protocol error: NO: Server Unavailable. 15"));
+        }
         if self.server.state.lock().unwrap().bad_body.contains(&uid) {
             self.broken = true;
             return Err(FetchError::new(codes::PROTOCOL, "connection reset"));
@@ -411,14 +549,36 @@ impl RemoteSession for FakeSession {
         })
     }
 
+    async fn fetch_object_ids(&mut self, uids: &[u32]) -> Result<std::collections::HashMap<u32, String>, FetchError> {
+        self.alive()?;
+        if !self.server.state.lock().unwrap().capabilities.iter().any(|c| c == "OBJECTID") {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.with(|f| uids.iter().filter_map(|u| f.messages.get(u).and_then(|m| m.email_id.clone()).map(|id| (*u, id))).collect())
+    }
+
     async fn storage_used(&mut self) -> Result<Option<u64>, FetchError> {
         self.alive()?;
         Ok(self.server.state.lock().unwrap().storage_used)
     }
 
-    async fn move_to(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
+    async fn uid_move(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
+        self.alive()?;
+        if !self.server.state.lock().unwrap().capabilities.iter().any(|c| c == "MOVE") {
+            return Err(FetchError::new(codes::PROTOCOL, "BAD unknown command"));
+        }
         let from = self.selected.clone().unwrap();
         let mut s = self.server.state.lock().unwrap();
+        if s.fail_moves > 0 {
+            s.fail_moves -= 1;
+            drop(s);
+            self.broken = true;
+            return Err(dropped());
+        }
+        if s.refuse_moves > 0 {
+            s.refuse_moves -= 1;
+            return Err(FetchError::new(codes::PROTOCOL, "NO [CANNOT] Move refused"));
+        }
         let mut moved = Vec::new();
         for u in uids {
             if let Some(m) = s.folders.get_mut(&from).unwrap().messages.remove(u) {
@@ -431,22 +591,87 @@ impl RemoteSession for FakeSession {
             to.next_uid += 1;
         }
         s.moves.push((from, uids.to_vec(), folder.to_string()));
-        Ok(())
+        match s.drop_after_moves {
+            Some(0) => {
+                s.drop_after_moves = None;
+                drop(s);
+                self.broken = true;
+                Err(dropped())
+            }
+            Some(n) => {
+                s.drop_after_moves = Some(n - 1);
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
-    async fn delete(&mut self, uids: &[u32]) -> Result<(), FetchError> {
+    async fn uid_copy(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
+        self.alive()?;
         let from = self.selected.clone().unwrap();
         let mut s = self.server.state.lock().unwrap();
-        for u in uids {
-            s.folders.get_mut(&from).unwrap().messages.remove(u);
+        if s.fail_moves > 0 {
+            s.fail_moves -= 1;
+            drop(s);
+            self.broken = true;
+            return Err(dropped());
         }
-        s.deletes.push((from, uids.to_vec()));
+        if s.refuse_moves > 0 {
+            s.refuse_moves -= 1;
+            return Err(FetchError::new(codes::PROTOCOL, "NO [CANNOT] Move refused"));
+        }
+        let copies: Vec<FakeMessage> = uids.iter().filter_map(|u| s.folders[&from].messages.get(u).cloned()).collect();
+        s.last_copy_target = Some(folder.to_string());
+        let to = s.folders.get_mut(folder).ok_or_else(|| FetchError::new(codes::PROTOCOL, "no such folder"))?;
+        for m in copies {
+            to.messages.insert(to.next_uid, m);
+            to.next_uid += 1;
+        }
         Ok(())
     }
 
-    async fn idle(&mut self, timeout: Duration, wake: &Notify) -> Result<bool, FetchError> {
+    async fn mark_deleted(&mut self, uids: &[u32]) -> Result<(), FetchError> {
+        self.with(|f| {
+            for u in uids {
+                if let Some(m) = f.messages.get_mut(u)
+                    && !m.flags.iter().any(|x| x == "\\Deleted")
+                {
+                    m.flags.push("\\Deleted".into());
+                }
+            }
+        })
+    }
+
+    async fn uid_expunge(&mut self, uids: &[u32]) -> Result<(), FetchError> {
+        self.alive()?;
+        let from = self.selected.clone().unwrap();
+        let mut s = self.server.state.lock().unwrap();
+        if !s.capabilities.iter().any(|c| c == "UIDPLUS") {
+            return Err(FetchError::new(codes::PROTOCOL, "BAD unknown command"));
+        }
+        let f = s.folders.get_mut(&from).unwrap();
+        let gone: Vec<u32> = uids.iter().copied().filter(|u| f.messages.get(u).is_some_and(|m| m.flags.iter().any(|x| x == "\\Deleted"))).collect();
+        for u in &gone {
+            f.messages.remove(u);
+        }
+        s.deletes.push((from.clone(), gone));
+        // Seen from outside, COPY + STORE + UID EXPUNGE is a move.
+        if let Some(to) = s.last_copy_target.take() {
+            s.moves.push((from, uids.to_vec(), to));
+        }
+        Ok(())
+    }
+
+    async fn idle(&mut self, check: Option<Duration>, wake: &Notify) -> Result<bool, FetchError> {
+        self.server.state.lock().unwrap().idles.push(check);
+        let sleep = async {
+            match check {
+                Some(c) => tokio::time::sleep(c).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            _ = tokio::time::sleep(timeout) => {}
+            _ = sleep => {}
             _ = wake.notified() => {}
         }
         Ok(false)

@@ -24,8 +24,12 @@
 //! connection or a timeout leaves the job `failed` or `running`, and it
 //! resumes where it stopped (`resume_pending`, from the sync worker and when
 //! the client polls). Cancel stops after the current batch. One job runs per
-//! user at a time. Progress is polled by the client (`GET /api/tag-jobs`);
-//! `FolderUpdated` events tell it when folders changed.
+//! user at a time. Progress is pushed over the WebSocket (`JobProgress`, after
+//! every batch and when the job ends) and can be polled (`GET /api/tag-jobs`);
+//! `FolderUpdated` events tell the client when folders changed.
+//!
+//! The same machinery runs the bulk actions of "Select all N matching"
+//! (`crate::bulk_jobs`, kind `bulk:<action>`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -75,6 +79,9 @@ pub enum JobPlan {
         archive: String,
         folder: String,
     },
+    /// One action over every message of a folder list or a search
+    /// (`crate::bulk_jobs`).
+    Bulk(crate::bulk_jobs::BulkPlan),
 }
 
 /// One folder of an archive job.
@@ -155,7 +162,7 @@ pub async fn resume_pending(ctx: JobCtx) {
     }
 }
 
-enum Ended {
+pub(crate) enum Ended {
     Done,
     Cancelled,
 }
@@ -175,6 +182,7 @@ pub async fn run(ctx: &JobCtx, job_id: &str) {
     if let Err(e) = db_call(ctx, move |c| store::set_state(c, &id, new_state, error.as_deref())).await {
         tracing::warn!(error = %e, "Could not record how a tag job ended");
     }
+    announce(ctx, job_id).await;
     folders_changed(ctx).await;
 }
 
@@ -186,6 +194,7 @@ async fn run_plan(ctx: &JobCtx, job_id: &str) -> Result<Ended, String> {
         JobPlan::ArchiveFolder { archive, steps } => archive_folder(ctx, job_id, archive, steps).await,
         JobPlan::Merge { source_id, target_id, folders_done } => merge(ctx, job_id, &source_id, &target_id, folders_done).await,
         JobPlan::Restore { tag_id, archive, folder } => restore(ctx, job_id, &tag_id, &archive, &folder).await,
+        JobPlan::Bulk(plan) => crate::bulk_jobs::run(ctx, job_id, plan).await,
     }
 }
 
@@ -193,7 +202,7 @@ async fn run_plan(ctx: &JobCtx, job_id: &str) -> Result<Ended, String> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-async fn db_call<T, F>(ctx: &JobCtx, f: F) -> Result<T, String>
+pub(crate) async fn db_call<T, F>(ctx: &JobCtx, f: F) -> Result<T, String>
 where
     F: FnOnce(&Connection) -> Result<T, String> + Send + 'static,
     T: Send + 'static,
@@ -202,33 +211,44 @@ where
 }
 
 /// An IMAP command with [`IMAP_TIMEOUT`].
-async fn timed<T>(fut: impl std::future::Future<Output = Result<T, ImapError>>) -> Result<T, ImapError> {
+pub(crate) async fn timed<T>(fut: impl std::future::Future<Output = Result<T, ImapError>>) -> Result<T, ImapError> {
     tokio::time::timeout(IMAP_TIMEOUT, fut)
         .await
         .unwrap_or(Err(ImapError::ConnectionFailed(crate::error::ConnectError::Timeout)))
 }
 
 /// Errors that stop the job (it is resumed later) rather than one message.
-fn stops_job(e: &ImapError) -> bool {
+pub(crate) fn stops_job(e: &ImapError) -> bool {
     matches!(e, ImapError::ConnectionFailed(_) | ImapError::AuthenticationFailed)
 }
 
-async fn cancelled(ctx: &JobCtx, job_id: &str) -> Result<bool, String> {
+pub(crate) async fn cancelled(ctx: &JobCtx, job_id: &str) -> Result<bool, String> {
     let id = job_id.to_string();
     db_call(ctx, move |c| store::cancel_requested(c, &id)).await
 }
 
-async fn save_plan(ctx: &JobCtx, job_id: &str, plan: &JobPlan) -> Result<(), String> {
+pub(crate) async fn save_plan(ctx: &JobCtx, job_id: &str, plan: &JobPlan) -> Result<(), String> {
     let (id, json) = (job_id.to_string(), serde_json::to_string(plan).map_err(|e| e.to_string())?);
     db_call(ctx, move |c| store::save_plan(c, &id, &json)).await
 }
 
-async fn progress(ctx: &JobCtx, job_id: &str, done: u32, total_delta: i64, current: Option<&str>, failures: Vec<JobFailure>) -> Result<(), String> {
+pub(crate) async fn progress(ctx: &JobCtx, job_id: &str, done: u32, total_delta: i64, current: Option<&str>, failures: Vec<JobFailure>) -> Result<(), String> {
     let (id, current) = (job_id.to_string(), current.map(str::to_string));
-    db_call(ctx, move |c| store::add_progress(c, &id, done, total_delta, current.as_deref(), &failures)).await
+    db_call(ctx, move |c| store::add_progress(c, &id, done, total_delta, current.as_deref(), &failures)).await?;
+    announce(ctx, job_id).await;
+    Ok(())
 }
 
-async fn folders_changed(ctx: &JobCtx) {
+/// Push the job as it is now to the user's open pages (`JobProgress`).
+pub(crate) async fn announce(ctx: &JobCtx, job_id: &str) {
+    let Some(bus) = &ctx.events else { return };
+    let id = job_id.to_string();
+    if let Ok(Some(row)) = db_call(ctx, move |c| store::get_job(c, &id)).await {
+        bus.publish(&ctx.user_hash, MailEvent::JobProgress { job: row.job }).await;
+    }
+}
+
+pub(crate) async fn folders_changed(ctx: &JobCtx) {
     if let Some(bus) = &ctx.events {
         bus.publish(&ctx.user_hash, MailEvent::FolderUpdated { folder: None }).await;
     }
@@ -246,6 +266,8 @@ async fn server_folders(ctx: &JobCtx) -> Result<Vec<crate::imap::client::ImapFol
         .into_iter()
         .filter(|f| {
             !f.attributes.iter().any(|a| a.eq_ignore_ascii_case("\\Noselect") || a.eq_ignore_ascii_case("\\NonExistent"))
+                // Tags are the user's own: a shared mailbox's keywords are not theirs to rewrite.
+                && !crate::shared_mailbox::is_shared(&f.name)
         })
         .collect())
 }
@@ -253,13 +275,14 @@ async fn server_folders(ctx: &JobCtx) -> Result<Vec<crate::imap::client::ImapFol
 /// After messages left `from` on the server (moved to `to`): their cache rows
 /// go (the server gives them new UIDs there), counts are refreshed and `to`
 /// is synced again.
-async fn moved_in_cache(ctx: &JobCtx, from: &str, to: &str, uids: Vec<u32>) -> Result<(), String> {
+pub(crate) async fn moved_in_cache(ctx: &JobCtx, from: &str, to: &str, uids: Vec<u32>) -> Result<(), String> {
     if let Some(search) = &ctx.search {
         crate::routes::messages::remove_from_search_index(search, &ctx.user_hash, from, uids.clone()).await;
     }
-    let (from, to) = (from.to_string(), to.to_string());
+    let (from, to, user) = (from.to_string(), to.to_string(), ctx.user_hash.clone());
     db_call(ctx, move |conn| {
-        let tx = conn.unchecked_transaction().map_err(|e| format!("Transaction error: {e}"))?;
+        crate::mute::note_move(conn, &user, &from, &uids, &to);
+        let tx = crate::db::write_tx(conn).map_err(|e| format!("Transaction error: {e}"))?;
         db::snooze::cancel_for_uids(&tx, &from, &uids)?;
         for uid in &uids {
             db::messages::delete_message(&tx, &from, *uid)?;
@@ -534,8 +557,12 @@ async fn merge(ctx: &JobCtx, job_id: &str, source_id: &str, target_id: &str, mut
     }
     // Every message has the target now: the source tag goes (its keyword is
     // off every folder already).
-    let sid = source.id.clone();
+    let (sid, tid) = (source.id.clone(), target.id.clone());
     db_call(ctx, move |c| {
+        // Files with the tag get the other one too (Files share mail's tags).
+        crate::files::db::merge_tag(c, &sid, &tid)?;
+        // And notes.
+        crate::notebook::db::merge_tag(c, &sid, &tid)?;
         if let Some(kw) = db::tags::start_tag_removal(c, &sid)? {
             db::tags::finish_tag_removal(c, &kw)?;
         }
@@ -613,6 +640,7 @@ pub fn is_special_folder(name: &str, flags: &str, archive: Option<&str>) -> bool
         || Some(name) == archive
         || flags.split([',', ' ']).any(|f| SPECIAL_USE.iter().any(|s| s.eq_ignore_ascii_case(f)))
         || crate::folder_kind::is_junk_or_trash_name(name)
+        || crate::shared_mailbox::is_shared(name)
 }
 
 /// `folder` and the folders below it (by the delimiter), in name order.

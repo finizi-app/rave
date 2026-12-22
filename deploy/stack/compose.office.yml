@@ -67,7 +67,7 @@ services:
       start_period: 20s
     # No published port and no internet: it converts untrusted files. A
     # network of its own that only Rave joins, so a compromised converter
-    # cannot reach Dovecot or Tika.
+    # cannot reach Dovecot.
     networks:
       - office
   rave:

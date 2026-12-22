@@ -79,11 +79,13 @@ class BridgeLoginTest {
         assertEquals("slack.com", BridgeLogin.domain(".Slack.com"))
         assertNull(BridgeLogin.domain("slack.com:443"))
         val src = BridgeLogin.Source("cookie", "d", "slack.com", null)
-        assertEquals(listOf("https://slack.com/"), BridgeLogin.cookieUrls(src, "app.slack.com", "https://example.com/"))
+        assertEquals(listOf("https://slack.com/"), BridgeLogin.cookieUrls(src, "app.slack.com", "https://example.com/", listOf("slack.com")))
         assertEquals(
             listOf("https://slack.com/", "https://app.slack.com/client/T1"),
-            BridgeLogin.cookieUrls(src, "app.slack.com", "https://app.slack.com/client/T1"),
+            BridgeLogin.cookieUrls(src, "app.slack.com", "https://app.slack.com/client/T1", listOf("slack.com")),
         )
+        // A cookie domain outside the allowed hosts is refused.
+        assertEquals(emptyList<String>(), BridgeLogin.cookieUrls(BridgeLogin.Source("cookie", "SID", "google.com", null), "app.slack.com", null, listOf("slack.com")))
         // No domain: the sign-in page's host.
         assertEquals(listOf("https://x.com/"), BridgeLogin.cookieUrls(BridgeLogin.Source("cookie", "ct0", null, null), "x.com", null))
     }
@@ -148,6 +150,23 @@ class BridgeLoginTest {
     }
 
     @Test
+    fun serverSuppliedSourcesCannotLeaveTheAllowedHosts() {
+        val r = BridgeLogin.parse(
+            JSONObject(
+                """{"id":"r5","network":"slack","url":"https://app.slack.com/","fields":[
+                {"id":"idp","sources":[{"type":"cookie","name":"SID","cookie_domain":"google.com"}]},
+                {"id":"hdr","sources":[{"type":"request_header","name":"Cookie","request_url_regex":"^https://accounts\.google\.com/.*"}]}]}""",
+            ),
+        )!!
+        val seen = BridgeLogin.Seen(
+            cookies = { url -> if (url.startsWith("https://google.com/") || url.startsWith("https://accounts.google.com/")) "SID=secret" else null },
+            headers = listOf("https://accounts.google.com/o/oauth2" to mapOf("cookie" to "SID=secret")),
+            allowedHosts = BridgeLogin.effectiveHosts(r),
+        )
+        assertTrue(BridgeLogin.collect(r, seen).isEmpty())
+    }
+
+    @Test
     fun noRequiredFieldsWaitsForDone() {
         val r = BridgeLogin.parse(JSONObject("""{"id":"r3","network":"x","url":"https://x.com/","fields":[{"id":"ct0","sources":[{"type":"cookie","name":"ct0"}]}]}"""))!!
         assertFalse(BridgeLogin.isComplete(r, mapOf("ct0" to "1")))
@@ -186,6 +205,30 @@ class BridgeLoginTest {
         org.junit.Assert.assertFalse(ua.contains("Android"))
         org.junit.Assert.assertFalse(ua.contains("Mobile"))
         org.junit.Assert.assertFalse(ua.contains("wv"))
+    }
+
+    @Test
+    fun bridgeScriptsOnlyRunOnTheSignInSite() {
+        val r = slack()
+        assertTrue(BridgeLogin.scriptAllowed(r, "https://app.slack.com/"))
+        assertTrue(BridgeLogin.scriptAllowed(r, "https://slack.com/signin"))
+        assertTrue(BridgeLogin.scriptAllowed(r, "https://team.slack.com/client"))
+        assertFalse(BridgeLogin.scriptAllowed(r, "https://accounts.google.com/o/oauth2"))
+        assertFalse(BridgeLogin.scriptAllowed(r, "https://notslack.com/"))
+        assertFalse(BridgeLogin.scriptAllowed(r, "https://slack.com.example.com/"))
+        assertFalse(BridgeLogin.scriptAllowed(r, "http://app.slack.com/"))
+        assertFalse(BridgeLogin.scriptAllowed(r, null))
+        // The parent-domain rule is gone: an unknown host is only itself (and its subdomains).
+        val example = BridgeLogin.parse(JSONObject("""{"id":"r4","network":"x","url":"https://login.example.co.uk/","fields":[{"id":"a","sources":[]}]}"""))!!
+        assertFalse(BridgeLogin.scriptAllowed(example, "https://example.co.uk/"))
+        assertFalse(BridgeLogin.scriptAllowed(example, "https://evil.co.uk/"))
+        assertFalse(BridgeLogin.scriptAllowed(example, "https://other.example.co.uk.evil.test/"))
+        assertTrue(BridgeLogin.scriptAllowed(example, "https://login.example.co.uk/"))
+        // The injected script itself also checks the real page host, not only pageUrl.
+        assertTrue(BridgeLogin.startScript(r, "__k")!!.contains("location.hostname"))
+        assertTrue(BridgeLogin.pollScript(r, "__k").contains("location.hostname"))
+        // mautrix-meta reports network "meta".
+        assertEquals(listOf("facebook.com", "messenger.com", "instagram.com"), BridgeLogin.knownHosts("meta"))
     }
 
     @Test

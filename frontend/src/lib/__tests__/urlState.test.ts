@@ -67,6 +67,9 @@ describe("urlState", () => {
   it("round-trips the other views", () => {
     expect(hashToView(viewToHash({ ...DEFAULT_VIEW, viewMode: "settings", settingsTab: "filters" }))?.settingsTab).toBe("filters");
     expect(hashToView("#/contacts")?.viewMode).toBe("contacts");
+    expect(hashToView("#/contacts")?.contactId).toBeNull();
+    expect(hashToView("#/contacts/a%2Fb")).toMatchObject({ viewMode: "contacts", contactId: "a/b" });
+    expect(viewToHash({ ...DEFAULT_VIEW, viewMode: "contacts", contactId: "a/b" })).toBe("#/contacts/a%2Fb");
     // Display was split up; its links open Appearance. Unmoved tabs stay.
     expect(hashToView("#/settings/display")?.settingsTab).toBe("appearance");
     expect(hashToView("#/settings/security")?.settingsTab).toBe("security");
@@ -101,5 +104,15 @@ describe("urlState", () => {
     expect(hashToView("#/tasks")).toEqual({ ...DEFAULT_VIEW, viewMode: "tasks" });
     // Not a list id: the Tasks view with its default list.
     expect(hashToView("#/tasks/x/y")).toEqual({ ...DEFAULT_VIEW, viewMode: "tasks" });
+  });
+  it("round-trips the Files view and its places", () => {
+    for (const place of [null, "12", "recent", "trash", "mail", "chat", "search:type:pdf tag:\"to do\" budget"]) {
+      const v = { ...DEFAULT_VIEW, viewMode: "files" as const, filesPlace: place };
+      expect(hashToView(viewToHash(v))).toEqual(v);
+    }
+    expect(viewToHash({ ...DEFAULT_VIEW, viewMode: "files", filesPlace: "12" })).toBe("#/files/12");
+    expect(viewToHash({ ...DEFAULT_VIEW, viewMode: "files", filesPlace: "search:a b" })).toBe("#/files/search?q=a%20b");
+    // Anything else: the top of My files.
+    expect(hashToView("#/files/x")).toEqual({ ...DEFAULT_VIEW, viewMode: "files" });
   });
 });

@@ -4,7 +4,10 @@
 //! Contract (the web app codes against it):
 //!
 //! - `GET /state` → `{mode: "internal"|"external", server_name, connected,
-//!   user_id, bridges_available, external_available, external}`; `external`
+//!   user_id, bridges_available, external_available, external,
+//!   server_chat_off}`; `server_chat_off`: this server's own chat was turned
+//!   off (no `MATRIX_MODE=internal`) while the user had it on, their account
+//!   kept for when it is on again (also with `mode: null`); `external`
 //!   (the user's own account on another homeserver, next to the internal
 //!   one) is null or `{user_id, device_id, homeserver, server_name, auth
 //!   ("password"|"oauth"), token_rejected}`.
@@ -31,7 +34,10 @@
 //!   inviter_name, direct, account, homeserver, network}`); `POST
 //!   /rooms/{id}/join` accepts, `POST /rooms/{id}/leave` declines (or leaves
 //!   a joined room).
-//! - `GET /rooms` → `{rooms: [Room], invites}`, newest first. `Room` =
+//! - `GET /rooms` → `{rooms: [Room], invites, bridge_rooms: [Room]}`,
+//!   newest first; `bridge_rooms` are the bridges' management rooms (the
+//!   bot's notices, `bridge_room` the bridge's id), kept out of `rooms`.
+//!   `Room` =
 //!   `{id, name, encrypted, direct, is_group, network (null for the internal
 //!   account's plain Matrix rooms, `matrix` for an external account's),
 //!   account ("main"|"external"), homeserver (the external account's server
@@ -50,12 +56,18 @@
 //!   in the timeline: `message`, `media`, `sticker`, `poll`, `call`, `utd`;
 //!   not reactions, state or redactions), or null. `is_group`: the
 //!   bridge's room type, else not when direct, else more than two joined
-//!   members besides bridge bots.
+//!   members besides bridge bots. `bridge_room`: the bridge id of a
+//!   management room, else null.
 //! - `GET /rooms/{id}/timeline?back=N` (older events loaded until there
 //!   are at least N messages or the room's start; a total, not a step) →
 //!   `{messages: [{event_id, sender, sender_name, sender_avatar, own, ts,
-//!   body, formatted, msgtype, filename, kind}], utd, prev_available}`,
-//!   oldest first. `sender_avatar` as `avatar` below, or null. `kind`:
+//!   body, formatted, msgtype, filename, kind}], utd, prev_available, stale,
+//!   as_of}`, oldest first. `stale`: answered from Rave's copy of the room's
+//!   newest page because the homeserver was slow (`as_of` when it was
+//!   rendered, ms; else null); the fresh page follows as `ChatTimelineFresh`,
+//!   see [`super::chat_timeline`]. Outgoing messages can include `delivery_status` with
+//!   state, delivered and read counts, and total (null when unknown).
+//!   `sender_avatar` as `avatar` below, or null. `kind`:
 //!   `message` (`body` the text), `media` (`msgtype` m.image/m.file/m.video/
 //!   m.audio, `filename`, `body` the caption or null), `sticker`, `poll`
 //!   (`body` the question or null), `call`, `redacted`, `other` (not shown
@@ -104,6 +116,8 @@
 //!   "queued"}`; see [`super::chat_compose`].
 //! - `GET /rooms/{id}/members` → `{members: [{user_id, name, avatar}]}`
 //!   (for mentions; `avatar` as in `Room`).
+//! - `GET /rooms/{id}/members/{user}` → one person's profile (name, picture,
+//!   network, bridge identifiers); see [`super::chat_profile`].
 //! - `GET /avatar?account=main|external&mxc=mxc://…&size=48|96` → a square
 //!   thumbnail (PNG/JPEG/WebP/GIF only) of an avatar, fetched by that
 //!   account's client; see [`super::chat_media::avatar`].
@@ -120,13 +134,15 @@
 //!   "error" | "cancelled", step (the last step, or `{type: "error",
 //!   errcode, error}`), at (ms)}}`; 404 when there was none.
 //! - WebSocket: `ChatMessage {room, room_name, sender, sender_name, own,
-//!   network, body, formatted, msgtype, kind, filename, event_id, ts}` for
-//!   new messages (`kind`: `message`, `media`, `edit` or `other`);
+//!   network, body, formatted, msgtype, kind, filename, event_id, ts,
+//!   bridge_room?}` for new messages (`bridge_room` in a management room) (`kind`: `message`, `media`, `edit` or `other`);
 //!   `ChatRoomUpdate {room: Room}` when what the list shows of a room changed
 //!   (at most one per room and second); `ChatBridgeLogin {bridge, login_id,
 //!   step}`; `ChatTimelineChange {room, kind}` when a reaction came or went
 //!   (`reaction`) or a message was deleted (`redaction`); `ChatTyping {room,
-//!   users}` (see [`super::chat_typing`]).
+//!   users}` (see [`super::chat_typing`]); `ChatTimelineFresh {room, back,
+//!   base, messages, utd, prev_available}` after a `stale` timeline (see
+//!   [`super::chat_timeline`]).
 //! - `PUT /rooms/{id}/typing` `{typing}`: see [`super::chat_typing`].
 //! - Reactions, edits, deletions, forwarding, marked unread and saved
 //!   messages: see [`super::chat_actions`].
@@ -186,6 +202,7 @@ pub(crate) async fn joined(user: &str, id: &str) -> Result<(std::sync::Arc<UserC
     }
     for c in clients {
         if let Ok(room) = joined_room(&c.client, rid.as_str()) {
+            matrix::timing::note(&c.client, c.account, Some(rid.as_str()));
             return Ok((c, room));
         }
     }
@@ -468,8 +485,10 @@ pub async fn state(Extension(session): Extension<SessionState>) -> Result<Respon
     };
     let c = m.get(&session.user_hash).await;
     let ext = m.get_account(&session.user_hash, Account::External).await;
+    // The user had this server's chat on and the administrator turned it off.
+    let server_chat_off = m.internal_off_for(&session.user_hash);
     let Some(mode) = chat_mode(m.internal().is_some(), m.ext.enabled, ext.is_some()) else {
-        return Ok(Json(json!({ "mode": null, "connected": false })).into_response());
+        return Ok(Json(json!({ "mode": null, "connected": false, "server_chat_off": server_chat_off })).into_response());
     };
     let external = ext.as_ref().map(|c| {
         let s = c.client.session();
@@ -490,6 +509,7 @@ pub async fn state(Extension(session): Extension<SessionState>) -> Result<Respon
         "bridges_available": m.bridges().is_some_and(|b| b.configs().next().is_some()),
         "external_available": m.ext.enabled,
         "external": external,
+        "server_chat_off": server_chat_off,
     }))
     .into_response())
 }
@@ -599,14 +619,53 @@ pub async fn rooms(Extension(session): Extension<SessionState>) -> Result<Respon
     }
     let (mut rooms, mut invite_list) = (Vec::new(), Vec::new());
     for c in &clients {
-        let joined = c.client.joined_rooms();
-        rooms.extend(futures::future::join_all(joined.iter().map(|r| c.meta.summary(r))).await);
-        for r in c.client.invited_rooms() {
-            invite_list.push(invite_json(c, &r).await);
+        let Some(identity) = c.client.user_id() else { continue };
+        // The external account's homeserver is the one a slow list waits on.
+        if c.account == Account::External || clients.len() == 1 {
+            matrix::timing::note(&c.client, c.account, None);
+        }
+        // When visibility is unavailable, skip this account rather than
+        // showing a removed conversation from its cached summary.
+        let histories = match matrix::timing::phase("history", crate::matrix::history::rooms(&session.user_hash, &c.client, None)).await {
+            Ok(histories) => histories,
+            Err(error) => {
+                tracing::warn!(%error, "Chat: could not read account visibility");
+                continue;
+            }
+        };
+        // Shared task boards are in Tasks, not here.
+        let joined: Vec<Room> = c.client.joined_rooms().into_iter().filter(|r| !crate::matrix::boards::is_board(r)).collect();
+        let hidden = matrix::timing::phase("db", crate::matrix::index::removed_or_empty(&session.user_hash, &c.client)).await;
+        let summaries = matrix::timing::phase(
+            if c.account == Account::External { "summaries_external" } else { "summaries_main" },
+            futures::future::join_all(joined.iter().map(|r| c.meta.summary(&session.user_hash, r, histories.get(r.room_id().as_str())))),
+        )
+        .await;
+        let summaries = match matrix::timing::phase("db", super::chat_history::observe(&session.user_hash, identity.to_string(), c.account.as_str(), summaries)).await {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                tracing::warn!(%error, "Chat: could not record account metadata");
+                continue;
+            }
+        };
+        for mut summary in summaries {
+            if hidden.contains(&(summary["id"].as_str().unwrap_or_default().into(), summary["last"]["event_id"].as_str().unwrap_or_default().into())) {
+                summary["last"] = serde_json::Value::Null;
+            }
+            rooms.push(summary);
+        }
+        for r in c.client.invited_rooms().into_iter().filter(|r| !crate::matrix::boards::is_board(r)) {
+            invite_list.push(matrix::timing::phase("invites", invite_json(c, &r)).await);
         }
     }
     rooms.sort_by_key(|r| std::cmp::Reverse(r["ts"].as_u64().unwrap_or(0)));
-    Ok(Json(json!({ "rooms": rooms, "invites": invite_list.len(), "invite_list": invite_list })).into_response())
+    // Status updates (WhatsApp's status broadcast) only when the user shows them (#152).
+    if !manager()?.shows_status_updates(&session.user_hash).await {
+        rooms.retain(|r| r["status_broadcast"] != true);
+    }
+    // The bridges' management rooms (their bots' notices) are not chats.
+    let (bridge_rooms, rooms): (Vec<_>, Vec<_>) = rooms.into_iter().partition(|r| r["bridge_room"].is_string());
+    Ok(Json(json!({ "rooms": rooms, "invites": invite_list.len(), "invite_list": invite_list, "bridge_rooms": bridge_rooms })).into_response())
 }
 
 /// An invite as `/rooms` lists it.
@@ -642,11 +701,12 @@ pub async fn join(Extension(session): Extension<SessionState>, Path(id): Path<St
 
 /// `POST /api/chat/rooms/{id}/leave`: decline an invite, or leave a chat.
 pub async fn leave(Extension(session): Extension<SessionState>, Path(id): Path<String>) -> Result<Response, AppError> {
-    let (_, room) = any_room(&session.user_hash, &id).await?;
+    let (c, room) = any_room(&session.user_hash, &id).await?;
     if !matches!(room.state(), matrix_sdk::RoomState::Invited | matrix_sdk::RoomState::Joined) {
         return Err(AppError::BadRequest("Not in this chat".to_string()));
     }
     room.leave().await.map_err(|e| AppError::InternalError(format!("leave: {e}")))?;
+    c.pages.forget(room.room_id().as_str()).await;
     Ok(Json(json!({ "status": "ok" })).into_response())
 }
 
@@ -676,15 +736,28 @@ fn listed(content: &TimelineItemContent) -> bool {
 /// `GET /api/chat/rooms/{id}/timeline?back=N`: the loaded timeline, messages
 /// only, oldest first, with why a message cannot be read. `back` is a total,
 /// not a step: asking for the same number again (a refetch after a new
-/// message) loads nothing more.
+/// message) loads nothing more. A room that takes long to load answers from
+/// its cached page (`stale: true`), see [`super::chat_timeline`].
 pub async fn timeline(
     Extension(session): Extension<SessionState>,
     Path(id): Path<String>,
     Query(q): Query<TimelineQuery>,
 ) -> Result<Response, AppError> {
     let (c, room) = joined(&session.user_hash, &id).await?;
-    let t = c.timeline(room.room_id()).await.map_err(AppError::InternalError)?;
     let want = usize::from(q.back).min(MAX_BACK);
+    let page = super::chat_timeline::open(&session.user_hash, c, room, want).await?;
+    Ok(Json(page).into_response())
+}
+
+/// The room's timeline rendered: at least `want` messages, or the room's
+/// start (older ones are paginated from the homeserver), filtered by what
+/// the user may see ([`visible_only`]).
+pub(crate) async fn render_page(user: &str, c: &UserClient, room: &Room, want: usize) -> Result<matrix::pages::Page, AppError> {
+    let id = room.room_id().to_string();
+    if let Err(error) = matrix::timing::phase("history", crate::matrix::history::refresh(user, room, c.account.as_str(), None)).await {
+        tracing::warn!(%error, "Chat: could not refresh timeline visibility");
+    }
+    let t = c.timeline(room.room_id()).await.map_err(AppError::InternalError)?;
     let mut hit_start = match t.live_back_pagination_status().await {
         Some((PaginationStatus::Idle { hit_timeline_start }, _)) => hit_timeline_start,
         _ => false,
@@ -703,14 +776,17 @@ pub async fn timeline(
         if listed_count(&before) >= want {
             break;
         }
-        hit_start = t.paginate_backwards(PAGE_EVENTS).await.map_err(|e| AppError::InternalError(e.to_string()))?;
+        hit_start = matrix::timing::homeserver("messages", t.paginate_backwards(PAGE_EVENTS)).await.map_err(|e| AppError::InternalError(e.to_string()))?;
         // The timeline takes the new events in a moment after the
         // pagination returns: wait for them (briefly), or the next round
         // would count too few and page further than asked.
         let settle = std::time::Instant::now() + SETTLE;
-        while t.items().await.len() == before.len() && std::time::Instant::now() < settle {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        matrix::timing::phase("settle", async {
+            while t.items().await.len() == before.len() && std::time::Instant::now() < settle {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
     if hit_start {
         // The last page, too.
@@ -720,14 +796,15 @@ pub async fn timeline(
     let missing = super::chat_compose::missing_replies(&t.items().await);
     if !missing.is_empty() {
         let fetch = missing.iter().take(10).map(|e| t.fetch_details_for_event(e));
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), futures::future::join_all(fetch)).await;
+        let _ = matrix::timing::homeserver("event", tokio::time::timeout(std::time::Duration::from_secs(2), futures::future::join_all(fetch))).await;
     }
-    let (mut messages, mut utd) = (Vec::new(), 0);
+    let (mut messages, mut utd) = (Vec::new(), 0usize);
     let other = |kind: &'static str| Shown { kind, ..Default::default() };
     let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut avatars: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
     // A room bridged to a network: its notices may say what they are only in their text.
-    let bridged = c.meta.network(&room).await.is_some_and(|n| n != "matrix");
+    let bridged = c.meta.network(room).await.is_some_and(|n| n != "matrix");
+    let render = std::time::Instant::now();
     for item in t.items().await {
         let Some(ev) = item.as_event() else { continue };
         let original: serde_json::Value = ev.original_json().and_then(|r| r.deserialize_as().ok()).unwrap_or_default();
@@ -775,16 +852,16 @@ pub async fn timeline(
         let sender_name = match (names.get(sender), ev.sender_profile()) {
             (Some(n), _) => n.clone(),
             // The user: their name on the room's network (RoomMeta::sender_name).
-            (None, _) if ev.is_own() => c.meta.sender_name(&room, sender).await,
+            (None, _) if ev.is_own() => c.meta.sender_name(room, sender).await,
             (None, TimelineDetails::Ready(p)) if p.display_name.is_some() => c.meta.contact_name(p.display_name.clone().unwrap_or_default(), Some(sender)).await,
-            (None, _) => c.meta.sender_name(&room, sender).await,
+            (None, _) => c.meta.sender_name(room, sender).await,
         };
         names.insert(sender.to_string(), sender_name.clone());
         let sender_avatar = match (avatars.get(sender), ev.sender_profile()) {
             (Some(a), _) => a.clone(),
-            (None, _) if ev.is_own() => c.meta.sender_avatar(&room, sender).await,
+            (None, _) if ev.is_own() => c.meta.sender_avatar(room, sender).await,
             (None, TimelineDetails::Ready(p)) if p.avatar_url.is_some() => p.avatar_url.as_ref().and_then(|u| c.meta.avatar_url(u.as_str())),
-            (None, _) => c.meta.sender_avatar(&room, sender).await,
+            (None, _) => c.meta.sender_avatar(room, sender).await,
         };
         avatars.insert(sender.to_string(), sender_avatar.clone());
         // A bot's or webhook's own name and picture for this message (Slack).
@@ -798,13 +875,13 @@ pub async fn timeline(
             Some(_) => c.meta.linked_name(sender).await.unwrap_or(sender_name),
             None => sender_name,
         };
-        let (in_reply_to, thread_root, thread_replies) = super::chat_compose::relations_json(&c, &room, ev).await;
+        let (in_reply_to, thread_root, thread_replies) = super::chat_compose::relations_json(c, room, ev).await;
         // The bridge's link previews, from the event as sent or its latest
         // edit (Slack adds unfurls by editing); their pictures are asked
         // for by that event's ID.
         let link_previews = crate::matrix::media::link_previews(crate::matrix::media::previews_content(&latest["content"]));
         let previews_event = latest["event_id"].as_str().filter(|_| !link_previews.is_empty()).map(str::to_string);
-        let reactions = super::chat_actions::reactions_json(&c, &room, ev, &mut names).await;
+        let reactions = super::chat_actions::reactions_json(c, room, ev, &mut names).await;
         messages.push(json!({
             "event_id": ev.event_id().map(|e| e.to_string()),
             "sender": sender,
@@ -837,14 +914,64 @@ pub async fn timeline(
             "redactable": super::chat_actions::redactable(ev),
         }));
     }
-    show_kept(&session.user_hash, c.account, &mut messages).await;
-    Ok(Json(json!({ "messages": messages, "utd": utd, "prev_available": !hit_start })).into_response())
+    matrix::timing::record("render", render.elapsed());
+    let mut page = matrix::pages::Page { messages, utd, prev_available: !hit_start, as_of: 0 };
+    visible_only(user, c, &id, &mut page).await?;
+    matrix::timing::phase("delivery", c.meta.add_delivery(room, bridged, &mut page.messages)).await;
+    matrix::timing::phase("db", show_kept(user, c.account, &mut page.messages)).await;
+    Ok(page)
+}
+
+/// Keep what the user may see of a page, fresh or cached: not removed
+/// messages, nothing from before a removal of the room's history (#82),
+/// no answers to or threads of hidden messages.
+pub(crate) async fn visible_only(user: &str, c: &UserClient, id: &str, page: &mut matrix::pages::Page) -> Result<(), AppError> {
+    let hidden = matrix::timing::phase("db", crate::matrix::index::removed_or_empty(user, &c.client)).await;
+    let candidates = page.messages.iter().flat_map(|message| [
+        message["event_id"].as_str(),
+        message["in_reply_to"]["event_id"].as_str(),
+        message["thread_root"].as_str(),
+    ]).flatten().map(str::to_owned).collect();
+    let histories = matrix::timing::phase("history", crate::matrix::history::for_events(user, &c.client, candidates)).await.map_err(AppError::InternalError)?;
+    filter_visible(page, id, histories.get(id), &hidden);
+    Ok(())
+}
+
+/// [`visible_only`] with what the database said: the room's visibility
+/// after a removal of its history (if any) and the removed messages.
+pub(crate) fn filter_visible(page: &mut matrix::pages::Page, id: &str, history: Option<&crate::matrix::history::Visibility>, hidden: &crate::matrix::index::Removed) {
+    let messages = &mut page.messages;
+    if let Some(history) = history {
+        let before = messages.len();
+        messages.retain(|m| crate::matrix::history::visible(Some(history), m["event_id"].as_str()));
+        if messages.len() < before { page.prev_available = false; }
+        for m in messages.iter_mut() {
+            if m["in_reply_to"]["event_id"].as_str().is_some_and(|event| !history.events.contains(event) || hidden.contains(&(id.to_string(), event.into()))) {
+                m["in_reply_to"] = serde_json::Value::Null;
+            }
+            if m["thread_root"].as_str().is_some_and(|event| !history.events.contains(event) || hidden.contains(&(id.to_string(), event.into()))) {
+                m["thread_root"] = serde_json::Value::Null;
+            }
+        }
+        page.utd = messages.iter().filter(|m| m["kind"].as_str().is_some_and(|s| s.starts_with("utd"))).count();
+    }
+    messages.retain_mut(|m| {
+        let removed = |field: &str| m[field].as_str().is_some_and(|event| hidden.contains(&(id.to_string(), event.into())));
+        if removed("event_id") {
+            return false;
+        }
+        // Replies remain readable even when the root was removed.
+        if removed("thread_root") {
+            m["thread_root"] = serde_json::Value::Null;
+        }
+        true
+    });
 }
 
 /// Deleted messages the user kept (Settings → Chat → "Keep messages others
 /// delete"; `db::chat_kept`) shown as they were, marked `deleted: {kind,
 /// at}` (`deleted` or `disappeared`, ms) and no longer editable.
-async fn show_kept(user: &str, account: Account, messages: &mut [serde_json::Value]) {
+pub(crate) async fn show_kept(user: &str, account: Account, messages: &mut [serde_json::Value]) {
     let ids: Vec<String> =
         messages.iter().filter(|m| m["kind"] == "redacted").filter_map(|m| m["event_id"].as_str().map(str::to_string)).collect();
     if ids.is_empty() {
@@ -909,7 +1036,7 @@ pub async fn read(
     let (_, room) = joined(&session.user_hash, &id).await?;
     let event_id = OwnedEventId::try_from(b.event_id.as_str()).map_err(|_| AppError::BadRequest("bad event id".to_string()))?;
     let receipts = Receipts::new().fully_read_marker(event_id.clone()).public_read_receipt(event_id);
-    match room.send_multiple_receipts(receipts).await {
+    match matrix::timing::homeserver("receipts", room.send_multiple_receipts(receipts)).await {
         Ok(()) => Ok(Json(json!({ "status": "ok" })).into_response()),
         // Removed from the room meanwhile (a bridge deleting its portal
         // right after a command): nothing to mark, the room leaves the list.
@@ -953,6 +1080,7 @@ pub async fn read_all(Extension(session): Extension<SessionState>) -> Result<Res
     let rooms: Vec<Room> = clients
         .iter()
         .flat_map(|c| c.client.joined_rooms())
+        .filter(|r| !crate::matrix::boards::is_board(r))
         .filter(|r| r.num_unread_messages() > 0 || r.num_unread_notifications() > 0)
         .collect();
     let results: Vec<bool> = futures::stream::iter(rooms)
@@ -998,7 +1126,7 @@ pub async fn viewing(Extension(session): Extension<SessionState>, Json(b): Json<
 }
 
 /// Internal mode with the user's chat on: the bridges and the user's Matrix id.
-async fn bridge_ctx(user: &str) -> Result<(&'static std::sync::Arc<BridgeLogins>, String), AppError> {
+pub(super) async fn bridge_ctx(user: &str) -> Result<(&'static std::sync::Arc<BridgeLogins>, String), AppError> {
     let m = manager()?;
     let bridges = m.bridges().ok_or_else(|| AppError::NotFound("This server has no bridges".to_string()))?;
     let c = client(user).await?;
@@ -1011,11 +1139,15 @@ pub(crate) fn login_error(e: LoginError) -> AppError {
         LoginError::UnknownBridge => AppError::NotFound("No such bridge".to_string()),
         LoginError::NoLogin => AppError::NotFound("No such login in progress".to_string()),
         LoginError::WrongStep => AppError::BadRequest("This login step takes no input".to_string()),
-        LoginError::Bridge(p) if p.is_client_error() => AppError::Status {
-            status: StatusCode::BAD_REQUEST,
-            code: CHAT_BRIDGE_FAILED,
-            message: p.message,
-        },
+        // The bridge's own errcode goes along as the detail, so the browser
+        // can put its own text on the ones it knows.
+        LoginError::Bridge(p) if p.is_client_error() => {
+            let refused = AppError::Status { status: StatusCode::BAD_REQUEST, code: CHAT_BRIDGE_FAILED, message: p.message };
+            match p.errcode {
+                Some(errcode) => refused.with_code(CHAT_BRIDGE_FAILED).with_detail(errcode),
+                None => refused,
+            }
+        }
         LoginError::Bridge(p) => {
             tracing::warn!(error = %p, "Bridge call failed");
             AppError::Status { status: StatusCode::BAD_GATEWAY, code: CHAT_BRIDGE_FAILED, message: p.message }
@@ -1029,6 +1161,16 @@ pub(crate) fn login_error(e: LoginError) -> AppError {
 pub async fn bridges(Extension(session): Extension<SessionState>) -> Result<Response, AppError> {
     let (bridges, mxid) = bridge_ctx(&session.user_hash).await?;
     let user = session.user_hash.as_str();
+    // The management rooms Rave recognised (whoami may not name one).
+    let mut found_rooms: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Ok(c) = client(user).await {
+        for r in c.client.joined_rooms() {
+            if let Some(b) = c.meta.bridge_room(&r).await {
+                found_rooms.entry(b).or_insert_with(|| r.room_id().to_string());
+            }
+        }
+    }
+    let found_rooms = &found_rooms;
     let out = futures::future::join_all(bridges.configs().map(|b| {
         let mxid = mxid.clone();
         async move {
@@ -1057,6 +1199,9 @@ pub async fn bridges(Extension(session): Extension<SessionState>) -> Result<Resp
                         // (CONNECTED, BAD_CREDENTIALS, ...), not its state object.
                         "logins": with_mute_keys(login_list(&w["logins"]), w["network"]["network_id"].as_str().unwrap_or(&b.id)),
                         "active_login": active,
+                        // The user's room with the bridge's bot (its notices and
+                        // commands), for "Open bridge chat"; null without one.
+                        "management_room": found_rooms.get(&b.id).cloned().or_else(|| crate::matrix::bridges::management_room(&w)),
                     })
                 }
                 Err(e) => {
@@ -1110,6 +1255,8 @@ pub async fn bridge_login_current(
 
 /// `POST /api/chat/bridges/{id}/login/{login_id}/input`: the answer to a
 /// `user_input` or `cookies` step (field id → value), passed to the bridge.
+/// A refusal is a 400 `CHAT_BRIDGE_FAILED` with the bridge's message and,
+/// when it gave one, its errcode as `detail`.
 pub async fn bridge_login_input(
     Extension(session): Extension<SessionState>,
     Path((id, login_id)): Path<(String, String)>,
@@ -1149,9 +1296,96 @@ pub async fn bridge_logout(
     Ok(Json(json!({ "status": "ok" })).into_response())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones
+/// logged (`matrix::timing`). The OAuth callback without either.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, delete};
+
+    // The homeserver's redirect back from an external account's sign-in: no
+    // session (SameSite=Strict) and no CSRF header; the state and the nonce
+    // cookie find and check the sign-in.
+    let oauth_return = Routes::new().route("/chat/connect/oauth/callback", get(connect_oauth_callback)).demo_hidden();
+
+    Routes::new()
+        .route("/chat/connect/password", post(connect_password))
+        .demo_hidden()
+        // The demo turns chat on for its login on its own homeserver: the seed
+        // does it once; later it is a no-op.
+        .route("/chat/connect/internal", post(connect_internal))
+        .demo(Method::POST, Demo::Write)
+        .demo_hidden()
+        .route("/chat/state", get(state))
+        .route("/chat/bridges", get(bridges))
+        .demo_hidden()
+        .route("/chat/bridges/{id}/login", post(bridge_login_start).get(bridge_login_current))
+        .demo_hidden()
+        .route("/chat/bridges/{id}/login/{login_id}", delete(bridge_login_cancel))
+        .demo_hidden()
+        .route("/chat/bridges/{id}/login/{login_id}/input", post(bridge_login_input))
+        .demo_hidden()
+        .route("/chat/bridges/{id}/logins/{user_login_id}", delete(bridge_logout))
+        .demo_hidden()
+        .route("/chat/connect", delete(disconnect))
+        .demo_hidden()
+        .route("/chat/crypto/recover", post(recover))
+        .route("/chat/crypto/state", get(crypto_state))
+        .route("/chat/rooms", get(rooms))
+        .route("/chat/rooms/{id}/timeline", get(timeline))
+        .route("/chat/rooms/{id}/messages", post(send))
+        .demo(Method::POST, Demo::Chat)
+        .route("/chat/rooms/{id}/read", post(read))
+        .demo(Method::POST, Demo::Write)
+        .route("/chat/viewing", post(viewing))
+        .demo(Method::POST, Demo::Write)
+        .route("/chat/read-all", post(read_all))
+        .demo(Method::POST, Demo::Write)
+        .route("/chat/connect/discover", post(connect_discover))
+        .demo_hidden()
+        .route("/chat/connect/oauth/start", post(connect_oauth_start))
+        .demo_hidden()
+        .route(
+            "/chat/connect/device-code",
+            post(connect_device_code_start).get(connect_device_code_status).delete(connect_device_code_cancel),
+        )
+        .demo_hidden()
+        .route("/chat/connect/external", delete(disconnect_external))
+        .demo_hidden()
+        .route("/chat/crypto/verify", get(verify_state).post(verify_action))
+        .route("/chat/rooms/{id}/join", post(join))
+        .route("/chat/rooms/{id}/leave", post(leave))
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
+        .merge(oauth_return)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_login_step_carries_the_bridge_errcode_as_detail() {
+        use crate::matrix::bridges::ProvisionError;
+        let refused = |errcode: Option<&str>, status| {
+            login_error(LoginError::Bridge(ProvisionError {
+                status: Some(status),
+                errcode: errcode.map(str::to_string),
+                message: "Google asked for an extra security check".into(),
+            }))
+        };
+        let coded = refused(Some("FI.MAU.GMESSAGES.PAIR_ATTESTATION_REQUIRED"), 400);
+        assert_eq!((coded.status_code(), coded.error_code()), (StatusCode::BAD_REQUEST, CHAT_BRIDGE_FAILED));
+        assert!(matches!(coded, AppError::Coded { detail: Some(ref d), .. } if d == "FI.MAU.GMESSAGES.PAIR_ATTESTATION_REQUIRED"));
+        assert_eq!(coded.message(), "Google asked for an extra security check");
+        // No errcode: as before, no detail.
+        assert!(matches!(refused(None, 400), AppError::Status { .. }));
+        // A failing bridge (5xx) is a bad gateway whatever its errcode.
+        let failed = refused(Some("M_UNKNOWN"), 500);
+        assert_eq!((failed.status_code(), failed.error_code()), (StatusCode::BAD_GATEWAY, CHAT_BRIDGE_FAILED));
+    }
 
     #[test]
     fn connect_tries_are_limited_per_window() {
@@ -1182,18 +1416,31 @@ mod tests {
     }
 }
 
-/// whoami's logins as the web app reads them: `{id, name, state, phone}`.
+/// Longest bridge state message passed on, in bytes.
+const MAX_STATE_MESSAGE: usize = 300;
+
+/// whoami's logins as the web app reads them: `{id, name, state, phone,
+/// state_error, state_message, state_ts}`. `state` is the bridge state
+/// (CONNECTED, TRANSIENT_DISCONNECT, BAD_CREDENTIALS, UNKNOWN_ERROR, ...),
+/// `state_error` its error code and `state_message` what the bridge says of
+/// it (null when it says nothing), `state_ts` when it was set (s).
 fn login_list(v: &serde_json::Value) -> serde_json::Value {
     let list = v.as_array().map(|a| a.as_slice()).unwrap_or_default();
     serde_json::Value::Array(
         list.iter()
             .map(|l| {
                 let state = l["state_event"].as_str().or_else(|| l["state"]["state_event"].as_str()).or_else(|| l["state"].as_str());
+                let text = |v: &serde_json::Value| {
+                    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| crate::matrix::rooms::cap(s, MAX_STATE_MESSAGE))
+                };
                 json!({
                     "id": l["id"],
                     "name": l["name"].as_str().or_else(|| l["profile"]["name"].as_str()),
                     "state": state.unwrap_or("UNKNOWN"),
                     "phone": l["profile"]["phone"],
+                    "state_error": text(&l["state"]["error"]).or_else(|| text(&l["state_reason"])),
+                    "state_message": text(&l["state"]["message"]),
+                    "state_ts": l["state_ts"].as_u64().or_else(|| l["state"]["timestamp"].as_u64()),
                 })
             })
             .collect(),
@@ -1225,7 +1472,24 @@ mod login_list_tests {
             "state": {"state_event": "CONNECTED", "timestamp": 1, "ttl": 3600, "source": "bridge"},
             "id": "123", "name": "+1 555 0100", "profile": {"phone": "+15550100", "name": "Alice", "avatar": ""}
         }]);
-        assert_eq!(login_list(&w), json!([{"id": "123", "name": "+1 555 0100", "state": "CONNECTED", "phone": "+15550100"}]));
+        assert_eq!(
+            login_list(&w),
+            json!([{"id": "123", "name": "+1 555 0100", "state": "CONNECTED", "phone": "+15550100", "state_error": null, "state_message": null, "state_ts": 1}])
+        );
+    }
+
+    #[test]
+    fn passes_on_what_the_bridge_says_of_an_error() {
+        let w = json!([{
+            "state_event": "BAD_CREDENTIALS", "state_ts": 5, "state_reason": "wa-logged-out",
+            "state": {"state_event": "BAD_CREDENTIALS", "timestamp": 5, "error": "wa-logged-out", "message": "  You were logged out from another device  "},
+            "id": "1", "name": "Test"
+        }]);
+        let l = &login_list(&w)[0];
+        assert_eq!((l["state"].as_str(), l["state_error"].as_str()), (Some("BAD_CREDENTIALS"), Some("wa-logged-out")));
+        assert_eq!(l["state_message"], "You were logged out from another device");
+        let long = json!([{"id": "1", "state": {"state_event": "UNKNOWN_ERROR", "message": "x".repeat(2000)}}]);
+        assert!(login_list(&long)[0]["state_message"].as_str().unwrap().len() <= super::MAX_STATE_MESSAGE);
     }
 
     #[test]

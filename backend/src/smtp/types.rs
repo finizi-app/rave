@@ -11,6 +11,9 @@ pub struct SmtpCredentials {
     /// TCP connect address. May differ from host to avoid hairpin NAT.
     /// When equal to host, behaves identically to the original single-host design.
     pub connect_host: String,
+    /// All checked addresses to try (first is `connect_host`); empty means just
+    /// `connect_host`. Set when a custom server was resolved and pinned.
+    pub connect_hosts: Vec<String>,
     pub port: u16,
     pub tls: bool,
     pub email: String,
@@ -64,6 +67,28 @@ pub struct PgpSendParams {
     /// sends from then): the part is rebuilt from the text body.
     #[serde(default)]
     pub signed_part: Option<String>,
+    /// Inline PGP instead of PGP/MIME: the message goes as plain text whose
+    /// text is the armored message (encrypt, `ciphertext`) or the
+    /// cleartext-signed text (sign, `signature`), with `files` as its
+    /// attachments (each encrypted as `name.pgp`, or the files and a
+    /// detached `name.sig` for each). See `routes::send::inline_pgp_parts`.
+    #[serde(default)]
+    pub inline: bool,
+    /// Inline PGP: the attachments, as the client made them.
+    #[serde(default)]
+    pub files: Vec<PgpInlineFile>,
+}
+
+/// An attachment of an inline-PGP message, made in the browser: a file
+/// encrypted on its own, or a file and its detached signature.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
+pub struct PgpInlineFile {
+    pub filename: String,
+    pub content_type: String,
+    /// The bytes, base64.
+    pub data: String,
 }
 
 /// A message ready to be sent via SMTP.

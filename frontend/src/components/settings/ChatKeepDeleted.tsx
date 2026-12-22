@@ -8,6 +8,7 @@ import { useDemo } from "@/components/shared/DemoLocked";
 import { apiDelete, apiGet, apiPut } from "@/lib/api";
 import { useTranslations } from "@/lib/i18n";
 import { SettingsRow, SettingsSection } from "./SettingsUi";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
 
 /** `GET /api/chat/keep-deleted`. */
 export interface KeepDeletedState {
@@ -25,6 +26,7 @@ export const KEEP_DELETED_KEY = ["chat", "keep-deleted"] as const;
  */
 export function ChatKeepDeletedSetting() {
   const t = useTranslations("settings.chat");
+  const tc = useTranslations("common");
   const demo = useDemo();
   const qc = useQueryClient();
   const state = useQuery({ queryKey: KEEP_DELETED_KEY, queryFn: () => apiGet<KeepDeletedState>("/chat/keep-deleted"), enabled: !demo });
@@ -44,8 +46,8 @@ export function ChatKeepDeletedSetting() {
   });
   if (demo || state.isError || !state.data) return null;
   const { enabled, kept } = state.data;
-  const onPurge = () => {
-    if (window.confirm(t("keepDeletedPurgeConfirm", { count: kept }))) purge.mutate();
+  const onPurge = async () => {
+    if (await confirmDialog({ message: t("keepDeletedPurgeConfirm", { count: kept }), confirmLabel: tc("delete"), destructive: true })) purge.mutate();
   };
   return (
     <SettingsSection id="setting-chat-keep-deleted">
@@ -54,7 +56,7 @@ export function ChatKeepDeletedSetting() {
       </SettingsRow>
       {kept > 0 && (
         <SettingsRow label={<span className="font-normal">{t("keepDeletedCount", { count: kept })}</span>} className="py-3 pl-8">
-          <Button variant="outline" size="sm" onClick={onPurge} disabled={purge.isPending} data-testid="chat-kept-purge">
+          <Button variant="outline" size="sm" onClick={() => void onPurge()} disabled={purge.isPending} data-testid="chat-kept-purge">
             {t("keepDeletedPurge")}
           </Button>
         </SettingsRow>

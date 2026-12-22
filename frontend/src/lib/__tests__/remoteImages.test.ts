@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeSenderEntry, remoteImageView } from "../remoteImages";
-import { hasRemoteResources, stripRemoteResources } from "../remoteResources";
+import { hasRemoteResources, stripMetaRefresh, stripRemoteResources } from "../remoteResources";
 
 describe("remote images in the reader", () => {
   it("loads through the proxy when the setting lets it (today's default)", () => {
@@ -50,6 +50,63 @@ describe("images through the proxy held back", () => {
   it("counts them for the banner only when held back", () => {
     expect(hasRemoteResources('<img src="/api/img/u/1/s/x">')).toBe(false);
     expect(hasRemoteResources('<img src="/api/img/u/1/s/x">', { proxied: true })).toBe(true);
+  });
+});
+
+describe("meta refresh in mail HTML", () => {
+  // The reader's final cleanup also removes html/head/base tags; removals
+  // can stitch a meta tag together from fragments.
+  const finalCleanup = (html: string) =>
+    stripMetaRefresh(
+      html
+        .replace(/<html[^>]*>/gi, "")
+        .replace(/<\/html>/gi, "")
+        .replace(/<head[^>]*>/gi, "")
+        .replace(/<\/head>/gi, "")
+        .replace(/<base\b[^>]*>/gi, ""),
+    );
+
+  it("strips it in every spelling", () => {
+    for (const html of [
+      '<meta http-equiv="refresh" content="0;url=https://evil.example/">',
+      `<META HTTP-EQUIV='Refresh' CONTENT='0; url=https://evil.example/'>`,
+      '<meta http-equiv=refresh content="0;url=https://evil.example/">',
+      '<meta content="0;url=https://evil.example/" http-equiv=" refresh ">',
+      '<meta http-equiv="&#114;efresh" content="0;url=https://evil.example/">',
+      '<meta name="a>b" http-equiv="refresh" content="0;url=https://evil.example/">',
+      '<me</head>ta http-equiv="refresh" content="0;url=https://evil.example/">',
+      '<meta http-equiv="re<base>fresh" content="0;url=https://evil.example/">',
+      '<p>hi</p><meta http-equiv=refresh content=0;url=https://evil.example/">',
+      "<base href=//evil.example/'>",
+    ]) {
+      expect(finalCleanup(html), html).not.toMatch(/<meta|<base|http-equiv/i);
+    }
+    expect(finalCleanup("<p>keep</p>")).toBe("<p>keep</p>");
+    // An Outlook conditional comment is not closed early by a removed meta tag.
+    expect(finalCleanup('<!--[if mso]><meta http-equiv="refresh" content="0"><![endif]--><p>ok</p>')).toBe(
+      "<!--[if mso]><![endif]--><p>ok</p>",
+    );
+  });
+
+  it("strips a tag left open at the end of the HTML", () => {
+    expect(finalCleanup('<p>hi</p><meta http-equiv="refresh" content="0;url=https://evil.example/"')).toBe("<p>hi</p>");
+    expect(finalCleanup("<p>hi</p><base href='//evil.example/")).toBe("<p>hi</p>");
+    expect(finalCleanup('<p>hi</p><meta "" "" ')).toBe("<p>hi</p>");
+  });
+
+  it("takes linear time on long runs of quotes", () => {
+    const inputs = [
+      "<p>x</p><meta " + '"'.repeat(20000),
+      "<p>x</p><meta " + "\"\"".repeat(20000),
+      "<p>x</p><meta " + "'".repeat(20001),
+      '<meta "" '.repeat(3000),
+    ];
+    for (const html of inputs) {
+      const start = performance.now();
+      const out = stripMetaRefresh(html);
+      expect(performance.now() - start).toBeLessThan(100);
+      expect(out).not.toMatch(/<meta/i);
+    }
   });
 });
 

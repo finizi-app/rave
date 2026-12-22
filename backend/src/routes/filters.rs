@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ use crate::smtp::types::FILTER_FORWARD_HEADER;
 /// `'static`, so it can't hold borrows into the message list).
 struct OwnedMessageContext {
     from_address: String,
+    from_name: String,
     to_addresses: String,
     cc_addresses: String,
     subject: String,
@@ -130,18 +131,35 @@ fn refuse_forward_in_demo(config: &AppConfig, actions: Option<&[FilterAction]>) 
     Ok(())
 }
 
+/// The account's trash folder (its IMAP name): where Delete files mail.
+pub(crate) fn trash_folder(conn: &rusqlite::Connection) -> String {
+    db::folders::find_folder_by_attribute(conn, "\\Trash").ok().flatten().unwrap_or_else(|| "Trash".to_string())
+}
+
 /// Spawn a background task to push the given filter set to ManageSieve.
-/// No-op if sieve_host is not configured. Failures are logged, not propagated.
-fn push_sieve_async(config: &Arc<AppConfig>, session: &SessionState, rules: Vec<db::filters::FilterRule>) {
+/// No-op if sieve_host is not configured. A failure is logged; until a push
+/// succeeds, Rave runs every rule on new mail itself (`crate::sieve::pushed`),
+/// and pushes again when new mail comes. Pushes run in the order they were
+/// asked for: an older rule set never overwrites a newer one.
+pub(crate) async fn push_sieve_async(
+    config: &Arc<AppConfig>,
+    session: &SessionState,
+    db_pool_manager: &db::pool::DbPoolManager,
+    rules: Vec<db::filters::FilterRule>,
+) {
     if config.sieve_host.is_none() {
         return;
     }
+    let ticket = crate::sieve::push_ticket(&session.email);
+    let trash = db::pool::with_user_db(db_pool_manager, &session.user_hash, |conn| Ok(trash_folder(conn)))
+        .await
+        .unwrap_or_else(|_| "Trash".to_string());
     let config = Arc::clone(config);
     let email = session.email.clone();
     let password = session.password.clone();
     let imap = session.imap_endpoint();
     tokio::spawn(async move {
-        crate::sieve::push_filters(&config, &imap, &email, &password, &rules).await;
+        let _ = crate::sieve::push_filters(&config, &imap, &email, &password, &rules, &trash, Some(ticket)).await;
     });
 }
 
@@ -149,18 +167,48 @@ fn push_sieve_async(config: &Arc<AppConfig>, session: &SessionState, rules: Vec<
 #[derive(Deserialize)]
 pub struct CreateBody {
     #[serde(flatten)]
-    rule: CreateFilterRule,
+    pub(crate) rule: CreateFilterRule,
     #[serde(default)]
-    raw: Option<String>,
+    pub(crate) raw: Option<String>,
+    /// Run the rule before every other one (a rule made from a search or a
+    /// message, #88): first in the list, or at the top of the Sieve script
+    /// (after the junk senders' rule). Otherwise it goes last. Not for agents.
+    #[serde(default)]
+    pub(crate) first: bool,
 }
 
 /// Update body: changed rule fields, or (server-side Sieve mode) raw Sieve text.
 #[derive(Deserialize)]
 pub struct UpdateBody {
     #[serde(flatten)]
-    rule: UpdateFilterRule,
+    pub(crate) rule: UpdateFilterRule,
     #[serde(default)]
-    raw: Option<String>,
+    pub(crate) raw: Option<String>,
+    /// Server-side Sieve mode: the rule's `version` as listed; refused
+    /// (`FILTER_CHANGED`) when the rule at that place is another one now.
+    #[serde(default)]
+    pub(crate) version: Option<String>,
+}
+
+/// `DELETE /api/filters/{id}?version=`: see [`UpdateBody::version`].
+#[derive(Deserialize, Default)]
+pub struct DeleteQuery {
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Refuse a change to a server script's rule the client listed as another
+/// version: its id (a place in the script) now names another rule.
+fn check_version(current: &FilterRule, expected: Option<&str>) -> Result<(), AppError> {
+    match (expected, current.version.as_deref()) {
+        (Some(want), Some(have)) if want != have => Err(AppError::Status {
+            status: axum::http::StatusCode::CONFLICT,
+            code: crate::error::codes::FILTER_CHANGED,
+            message: "The filters on the mail server have changed since they were listed; reload them and try again".into(),
+        }
+        .with_code(crate::error::codes::FILTER_CHANGED)),
+        _ => Ok(()),
+    }
 }
 
 async fn open_script(config: &AppConfig, session: &SessionState) -> Result<ServerScript, AppError> {
@@ -187,17 +235,37 @@ async fn save_script(s: ServerScript) -> Result<(), AppError> {
     })
 }
 
-fn rules_response(rules: Vec<FilterRule>, config: &AppConfig) -> Response {
-    Json(serde_json::json!({ "rules": rules, "source": if server_mode(config) { "sieve" } else { "local" } })).into_response()
+/// The rules, where they live (`source`), and whether Rave's own rules are
+/// handed to the mail server's Sieve too (`sieve_push`, see
+/// [`crate::sieve::pushes_filters`]).
+fn rules_response(rules: Vec<FilterRule>, config: &AppConfig, session: &SessionState) -> Response {
+    Json(serde_json::json!({
+        "rules": rules,
+        "source": if server_mode(config) { "sieve" } else { "local" },
+        "sieve_push": crate::sieve::pushes_filters(config, &session.imap_endpoint()),
+    }))
+    .into_response()
 }
 
 /// Server-side Sieve rules tag with keywords; the editor works with tag ids.
-/// Give each "tag" action the id of its keyword's tag.
+/// Give each "tag" action the id of its keyword's tag. Filing into the trash
+/// folder is the editor's Delete (which a server script holds as that, not
+/// as `discard`: see [`actions_with_keywords`]).
 async fn sieve_rules_with_tag_ids(
     db_pool_manager: &db::pool::DbPoolManager,
     user_hash: &str,
     mut rules: Vec<FilterRule>,
 ) -> Result<Vec<FilterRule>, AppError> {
+    if rules.iter().flat_map(|r| r.actions.iter()).any(|a| a.action_type == "move") {
+        let trash = db::pool::with_user_db(db_pool_manager, user_hash, |conn| Ok(trash_folder(conn)))
+            .await
+            .map_err(AppError::InternalError)?;
+        for a in rules.iter_mut().flat_map(|r| r.actions.iter_mut()) {
+            if a.action_type == "move" && a.action_value.as_deref() == Some(trash.as_str()) {
+                *a = FilterAction { action_type: "delete".into(), action_value: None };
+            }
+        }
+    }
     let keywords: Vec<String> = rules
         .iter()
         .flat_map(|r| r.actions.iter())
@@ -220,13 +288,16 @@ async fn sieve_rules_with_tag_ids(
     Ok(rules)
 }
 
-/// The editor's tag ids in "tag" actions as the keywords a Sieve script sets.
+/// The editor's tag ids in "tag" actions as the keywords a Sieve script sets,
+/// and Delete as filing into the trash folder: mail a filter deletes goes to
+/// the Trash, as with Rave's own filters and "Also apply", not discarded for
+/// good at delivery.
 async fn actions_with_keywords(
     db_pool_manager: &db::pool::DbPoolManager,
     user_hash: &str,
     actions: Vec<FilterAction>,
 ) -> Result<Vec<FilterAction>, AppError> {
-    if !actions.iter().any(|a| a.action_type == "tag") {
+    if !actions.iter().any(|a| a.action_type == "tag" || a.action_type == "delete") {
         return Ok(actions);
     }
     db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
@@ -236,6 +307,8 @@ async fn actions_with_keywords(
                 if a.action_type == "tag" {
                     let value = a.action_value.as_deref().filter(|v| !v.is_empty()).ok_or("Choose a tag for the Tag action")?;
                     a.action_value = Some(db::tags::keyword_for_tag_value(conn, value)?);
+                } else if a.action_type == "delete" {
+                    a = FilterAction { action_type: "move".into(), action_value: Some(trash_folder(conn)) };
                 }
                 Ok(a)
             })
@@ -262,19 +335,77 @@ pub async fn list_filters_handler(
     Extension(config): Extension<Arc<AppConfig>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
 ) -> Result<Response, AppError> {
-    if server_mode(&config) {
-        let s = open_script(&config, &session).await?;
+    let rules = current_rules(&config, &session, &db_pool_manager).await?;
+    Ok(rules_response(rules, &config, &session))
+}
+
+/// The user's rules as the editor lists them: Rave's own, or those of the
+/// server's Sieve script (tag actions as tag ids).
+pub(crate) async fn current_rules(
+    config: &AppConfig,
+    session: &SessionState,
+    db_pool_manager: &db::pool::DbPoolManager,
+) -> Result<Vec<FilterRule>, AppError> {
+    if server_mode(config) {
+        let s = open_script(config, session).await?;
         let rules = s.script.rules();
         s.close().await;
-        let rules = sieve_rules_with_tag_ids(&db_pool_manager, &session.user_hash, rules).await?;
-        return Ok(rules_response(rules, &config));
+        return sieve_rules_with_tag_ids(db_pool_manager, &session.user_hash, rules).await;
     }
-    let rules = db::pool::with_user_db(&db_pool_manager, &session.user_hash, |conn| {
-        db::filters::list_filters(conn)
-    })
-    .await
-    .map_err(AppError::InternalError)?;
-    Ok(rules_response(rules, &config))
+    db::pool::with_user_db(db_pool_manager, &session.user_hash, db::filters::list_filters)
+        .await
+        .map_err(AppError::InternalError)
+}
+
+/// Who writes a filter: the user (the web), or an AI agent (MCP
+/// `filters.write`, `crate::mcp`), which may only file and tag and only
+/// change or delete filters agents made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writer {
+    User,
+    Agent,
+}
+
+/// Most filters agents may have made at once (per user).
+pub(crate) const MAX_AGENT_FILTERS: usize = 50;
+
+/// What an agent's filter may do: file and tag. Never forward, discard or
+/// anything else that sends mail out or destroys it.
+pub(crate) const AGENT_ACTIONS: &[&str] = &["tag", "mark_read", "mark_starred", "move"];
+
+/// An agent's request refused by Rave's own rules (the agent gets the text).
+fn agent_refused(message: impl Into<String>) -> AppError {
+    AppError::Status { status: axum::http::StatusCode::FORBIDDEN, code: crate::error::codes::MCP_REFUSED, message: message.into() }
+}
+
+/// An agent may write only filing and tagging actions, never raw Sieve.
+fn agent_actions_allowed(raw: bool, actions: &[FilterAction]) -> Result<(), AppError> {
+    if raw {
+        return Err(agent_refused("Agents cannot write Sieve text"));
+    }
+    if let Some(a) = actions.iter().find(|a| !AGENT_ACTIONS.contains(&a.action_type.as_str())) {
+        return Err(agent_refused(format!(
+            "Agents' filters can only file and tag (move to a folder, tag, mark read, star); \"{}\" is not allowed",
+            a.action_type
+        )));
+    }
+    Ok(())
+}
+
+/// An agent may change or delete only a filter an agent made, and change it
+/// only while it still just files and tags (the user may have added more).
+fn agent_may_touch(rule: &FilterRule, changing: bool) -> Result<(), AppError> {
+    if !rule.agent {
+        return Err(agent_refused("This filter is the user's own; agents can change or delete only filters an agent made"));
+    }
+    if changing && (rule.raw.is_some() || !rule.actions.iter().all(|a| AGENT_ACTIONS.contains(&a.action_type.as_str()))) {
+        return Err(agent_refused("The user has changed this filter to do more than file and tag; agents can no longer change it"));
+    }
+    Ok(())
+}
+
+fn agent_limit() -> AppError {
+    agent_refused(format!("Agents have made {MAX_AGENT_FILTERS} filters already, the most allowed; change or delete one of them first"))
 }
 
 /// `POST /api/filters`
@@ -282,13 +413,34 @@ pub async fn create_filter_handler(
     Extension(session): Extension<SessionState>,
     Extension(config): Extension<Arc<AppConfig>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
-    Json(CreateBody { rule: body, raw }): Json<CreateBody>,
+    Json(body): Json<CreateBody>,
 ) -> Result<Response, AppError> {
-    refuse_forward_in_demo(&config, Some(&body.actions))?;
+    let created = create_filter(&session, &config, &db_pool_manager, body, Writer::User).await;
+    if created.is_ok() {
+        db_pool_manager.stats().bump(&session.user_hash, crate::internal_stats::Key::FiltersCreated);
+    }
+    created
+}
+
+/// Create a filter as the web does; an agent's is marked as such and goes last.
+pub(crate) async fn create_filter(
+    session: &SessionState,
+    config: &Arc<AppConfig>,
+    db_pool_manager: &db::pool::DbPoolManager,
+    CreateBody { rule: mut body, raw, first }: CreateBody,
+    writer: Writer,
+) -> Result<Response, AppError> {
+    let agent = writer == Writer::Agent;
+    // Agents' rules always go last: the user's run first.
+    let first = first && !agent;
+    if agent {
+        agent_actions_allowed(raw.is_some(), &body.actions)?;
+    }
+    refuse_forward_in_demo(config, Some(&body.actions))?;
     if config.demo.mode && raw.is_some() {
         return Err(demo_refused("Not available in the demo"));
     }
-    if server_mode(&config) {
+    if server_mode(config) {
         let edit = match raw {
             Some(text) => RuleEdit::Raw { name: body.name, text },
             None => RuleEdit::Structured {
@@ -297,26 +449,44 @@ pub async fn create_filter_handler(
                     enabled: body.enabled,
                     match_mode: body.match_mode,
                     conditions: body.conditions,
-                    actions: actions_with_keywords(&db_pool_manager, &session.user_hash, body.actions).await?,
+                    actions: actions_with_keywords(db_pool_manager, &session.user_hash, body.actions).await?,
                     stop_processing: body.stop_processing,
                 },
             },
         };
-        let mut s = open_script(&config, &session).await?;
-        let id = s.script.add(edit).map_err(invalid_filter)?;
+        let mut s = open_script(config, session).await?;
+        if agent && s.script.rules().iter().filter(|r| r.agent).count() >= MAX_AGENT_FILTERS {
+            s.close().await;
+            return Err(agent_limit());
+        }
+        let id = if first { s.script.add_first(edit, Some(JUNK_SENDERS_RULE)) } else { s.script.add(edit) }.map_err(invalid_filter)?;
+        if agent {
+            s.script.mark_agent(&id).map_err(invalid_filter)?;
+        }
         let rules = s.script.rules();
-        let rule = sieve_rule(&db_pool_manager, &session.user_hash, rules, &id).await?;
+        let rule = sieve_rule(db_pool_manager, &session.user_hash, rules, &id).await?;
         save_script(s).await?;
         return Ok(Json(rule).into_response());
     }
-    let (rule, rules) = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        let rule = db::filters::create_filter(conn, &body)?;
+    let created = db::pool::with_user_db(db_pool_manager, &session.user_hash, move |conn| {
+        if agent {
+            let rules = db::filters::list_filters(conn)?;
+            if rules.iter().filter(|r| r.agent).count() >= MAX_AGENT_FILTERS {
+                return Ok(None);
+            }
+            // After every other filter: the user's run first.
+            body.priority = rules.iter().map(|r| r.priority).max().map_or(0, |p| p + 1);
+        } else if first {
+            body.priority = db::filters::list_filters(conn)?.iter().map(|r| r.priority).min().map_or(0, |p| p - 1);
+        }
+        let rule = db::filters::create_filter_by(conn, &body, agent)?;
         let rules = db::filters::list_filters(conn).unwrap_or_default();
-        Ok((rule, rules))
+        Ok(Some((rule, rules)))
     })
     .await
     .map_err(invalid_filter)?;
-    push_sieve_async(&config, &session, rules);
+    let (rule, rules) = created.ok_or_else(agent_limit)?;
+    push_sieve_async(config, session, db_pool_manager, rules).await;
     Ok(Json(rule).into_response())
 }
 
@@ -326,20 +496,45 @@ pub async fn update_filter_handler(
     Extension(config): Extension<Arc<AppConfig>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(id): Path<String>,
-    Json(UpdateBody { rule: body, raw }): Json<UpdateBody>,
+    Json(body): Json<UpdateBody>,
 ) -> Result<Response, AppError> {
-    refuse_forward_in_demo(&config, body.actions.as_deref())?;
+    update_filter(&session, &config, &db_pool_manager, id, body, Writer::User).await
+}
+
+/// Change a filter as the web does; an agent only one an agent made (checked
+/// while the script is open or in the same database call, so a filter cannot
+/// change hands in between).
+pub(crate) async fn update_filter(
+    session: &SessionState,
+    config: &Arc<AppConfig>,
+    db_pool_manager: &db::pool::DbPoolManager,
+    id: String,
+    UpdateBody { rule: body, raw, version }: UpdateBody,
+    writer: Writer,
+) -> Result<Response, AppError> {
+    let agent = writer == Writer::Agent;
+    if agent {
+        agent_actions_allowed(raw.is_some(), body.actions.as_deref().unwrap_or_default())?;
+        if body.priority.is_some() {
+            return Err(agent_refused("Agents cannot reorder filters"));
+        }
+    }
+    refuse_forward_in_demo(config, body.actions.as_deref())?;
     if config.demo.mode && raw.is_some() {
         return Err(demo_refused("Not available in the demo"));
     }
-    if server_mode(&config) {
-        let mut s = open_script(&config, &session).await?;
+    if server_mode(config) {
+        let mut s = open_script(config, session).await?;
         let current = s
             .script
             .rules()
             .into_iter()
             .find(|r| r.id == id)
             .ok_or_else(|| AppError::NotFound("Filter rule not found".to_string()))?;
+        check_version(&current, version.as_deref())?;
+        if agent {
+            agent_may_touch(&current, true)?;
+        }
         let name = body.name.unwrap_or(current.name);
         let edit = match (raw, current.raw) {
             (Some(text), _) => RuleEdit::Raw { name, text },
@@ -352,7 +547,7 @@ pub async fn update_filter_handler(
                     match_mode: body.match_mode.unwrap_or(current.match_mode),
                     conditions: body.conditions.unwrap_or(current.conditions),
                     actions: match body.actions {
-                        Some(actions) => actions_with_keywords(&db_pool_manager, &session.user_hash, actions).await?,
+                        Some(actions) => actions_with_keywords(db_pool_manager, &session.user_hash, actions).await?,
                         None => current.actions,
                     },
                     stop_processing: body.stop_processing.unwrap_or(current.stop_processing),
@@ -361,19 +556,29 @@ pub async fn update_filter_handler(
         };
         s.script.update(&id, edit).map_err(invalid_filter)?;
         let rules = s.script.rules();
-        let rule = sieve_rule(&db_pool_manager, &session.user_hash, rules, &id).await?;
+        let rule = sieve_rule(db_pool_manager, &session.user_hash, rules, &id).await?;
         save_script(s).await?;
         return Ok(Json(rule).into_response());
     }
-    let (rule, rules) = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+    let changed = db::pool::with_user_db(db_pool_manager, &session.user_hash, move |conn| {
+        if agent {
+            match db::filters::get_filter(conn, &id)? {
+                None => return Ok(Ok(None)),
+                Some(current) => {
+                    if let Err(e) = agent_may_touch(&current, true) {
+                        return Ok(Err(e));
+                    }
+                }
+            }
+        }
         let rule = db::filters::update_filter(conn, &id, &body)?;
         let rules = db::filters::list_filters(conn).unwrap_or_default();
-        Ok((rule, rules))
+        Ok(Ok(rule.map(|rule| (rule, rules))))
     })
     .await
-    .map_err(invalid_filter)?;
-    let rule = rule.ok_or_else(|| AppError::NotFound("Filter rule not found".to_string()))?;
-    push_sieve_async(&config, &session, rules);
+    .map_err(invalid_filter)??;
+    let (rule, rules) = changed.ok_or_else(|| AppError::NotFound("Filter rule not found".to_string()))?;
+    push_sieve_async(config, session, db_pool_manager, rules).await;
     Ok(Json(rule).into_response())
 }
 
@@ -383,24 +588,50 @@ pub async fn delete_filter_handler(
     Extension(config): Extension<Arc<AppConfig>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(id): Path<String>,
+    Query(q): Query<DeleteQuery>,
 ) -> Result<Response, AppError> {
-    if server_mode(&config) {
-        let mut s = open_script(&config, &session).await?;
+    delete_filter(&session, &config, &db_pool_manager, id, q.version, Writer::User).await
+}
+
+/// Delete a filter as the web does; an agent only one an agent made.
+pub(crate) async fn delete_filter(
+    session: &SessionState,
+    config: &Arc<AppConfig>,
+    db_pool_manager: &db::pool::DbPoolManager,
+    id: String,
+    version: Option<String>,
+    writer: Writer,
+) -> Result<Response, AppError> {
+    let agent = writer == Writer::Agent;
+    if server_mode(config) {
+        let mut s = open_script(config, session).await?;
+        let current = s.script.rules().into_iter().find(|r| r.id == id).ok_or_else(|| AppError::NotFound("Filter rule not found".to_string()))?;
+        check_version(&current, version.as_deref())?;
+        if agent {
+            agent_may_touch(&current, false)?;
+        }
         s.script.delete(&id).map_err(AppError::NotFound)?;
         save_script(s).await?;
         return Ok(Json(serde_json::json!({ "status": "ok" })).into_response());
     }
-    let (deleted, rules) = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+    let deleted = db::pool::with_user_db(db_pool_manager, &session.user_hash, move |conn| {
+        if agent
+            && let Some(current) = db::filters::get_filter(conn, &id)?
+            && let Err(e) = agent_may_touch(&current, false)
+        {
+            return Ok(Err(e));
+        }
         let deleted = db::filters::delete_filter(conn, &id)?;
         let rules = db::filters::list_filters(conn).unwrap_or_default();
-        Ok((deleted, rules))
+        Ok(Ok((deleted, rules)))
     })
     .await
-    .map_err(AppError::InternalError)?;
+    .map_err(AppError::InternalError)??;
+    let (deleted, rules) = deleted;
     if !deleted {
         return Err(AppError::NotFound("Filter rule not found".to_string()));
     }
-    push_sieve_async(&config, &session, rules);
+    push_sieve_async(config, session, db_pool_manager, rules).await;
     Ok(Json(serde_json::json!({ "status": "ok" })).into_response())
 }
 
@@ -423,7 +654,7 @@ pub async fn reorder_filters_handler(
         let rules = s.script.rules();
         save_script(s).await?;
         let rules = sieve_rules_with_tag_ids(&db_pool_manager, &session.user_hash, rules).await?;
-        return Ok(rules_response(rules, &config));
+        return Ok(rules_response(rules, &config, &session));
     }
     let rules = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
         db::filters::reorder_filters(conn, &body.ids)?;
@@ -431,8 +662,8 @@ pub async fn reorder_filters_handler(
     })
     .await
     .map_err(AppError::InternalError)?;
-    push_sieve_async(&config, &session, rules.clone());
-    Ok(rules_response(rules, &config))
+    push_sieve_async(&config, &session, &db_pool_manager, rules.clone()).await;
+    Ok(rules_response(rules, &config, &session))
 }
 
 /// Name of the Sieve rule that holds senders marked "always junk".
@@ -501,13 +732,15 @@ pub async fn apply_filters_handler(
 
     let creds = session.imap_creds();
 
-    let smtp_creds_opt: Option<SmtpCredentials> = transport.smtp_login(
-        &config,
-        &session.imap_endpoint(),
-        Some(&session.smtp_endpoint()),
-        &session.email,
-        &session.password,
-    );
+    let smtp_creds_opt: Option<SmtpCredentials> = transport
+        .smtp_login(
+            &config,
+            &session.imap_endpoint(),
+            Some(&session.smtp_endpoint()),
+            &session.email,
+            &session.password,
+        )
+        .await?;
 
     let server_rules: Option<Vec<FilterRule>> = if server_mode(&config) {
         let s = open_script(&config, &session).await?;
@@ -519,12 +752,14 @@ pub async fn apply_filters_handler(
     };
 
     let mut applied = 0u32;
+    let mut moved = 0u64;
     let mut errors: Vec<String> = Vec::new();
     let mut forward_guard = ForwardGuard::new(&config, &session.email, &session.user_hash);
 
     'msg: for msg in &messages {
         let owned_ctx = OwnedMessageContext {
             from_address: msg.from_address.clone(),
+            from_name: msg.from_name.clone(),
             to_addresses: msg.to_addresses.clone(),
             cc_addresses: msg.cc_addresses.clone(),
             subject: msg.subject.clone(),
@@ -537,6 +772,7 @@ pub async fn apply_filters_handler(
         let matched = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
             let ctx = MessageContext {
                 from_address: &owned_ctx.from_address,
+                from_name: &owned_ctx.from_name,
                 to_addresses: &owned_ctx.to_addresses,
                 cc_addresses: &owned_ctx.cc_addresses,
                 subject: &owned_ctx.subject,
@@ -591,9 +827,13 @@ pub async fn apply_filters_handler(
                             match imap_client.move_message(&creds, "INBOX", msg.uid, target).await {
                                 Ok(_) => {
                                     let uid = msg.uid;
+                                    let user = session.user_hash.clone();
                                     let _ = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+                                        // Run by hand on mail already there: no new mail where it goes.
+                                        crate::webhooks::note_left(conn, &user, "INBOX", &[uid]);
                                         db::messages::delete_message(conn, "INBOX", uid)
                                     }).await;
+                                    moved += 1;
                                     continue 'msg;
                                 }
                                 Err(e) => errors.push(format!("uid {} move: {e}", msg.uid)),
@@ -607,6 +847,7 @@ pub async fn apply_filters_handler(
                                 let _ = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
                                     db::messages::delete_message(conn, "INBOX", uid)
                                 }).await;
+                                moved += 1;
                                 continue 'msg;
                             }
                             Err(e) => errors.push(format!("uid {} delete: {e}", msg.uid)),
@@ -655,12 +896,49 @@ pub async fn apply_filters_handler(
         }
     }
 
+    db_pool_manager.stats().add(&session.user_hash, crate::internal_stats::Key::FilterMoved, moved);
     Ok(Json(serde_json::json!({ "applied": applied, "errors": errors })).into_response())
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, put};
+
+    Routes::new()
+        .route("/filters", get(list_filters_handler).post(create_filter_handler))
+        .demo_capped(Method::POST, Demo::Write, "filter_rules", 20)
+        .route("/filters/reorder", put(reorder_filters_handler))
+        .demo(Method::PUT, Demo::Write)
+        .route("/filters/apply", post(apply_filters_handler))
+        .demo(Method::POST, Demo::Write)
+        .route("/filters/junk-sender", post(junk_sender_handler))
+        .demo(Method::POST, Demo::Write)
+        .route("/filters/{id}", put(update_filter_handler).delete(delete_filter_handler))
+        .demo(Method::PUT, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        .authed()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_version_is_refused() {
+        let rule = |version: Option<&str>| FilterRule {
+            id: "s3".into(), name: "R".into(), enabled: true, priority: 0, conditions: vec![], match_mode: "all".into(),
+            actions: vec![], stop_processing: false, created_at: String::new(), updated_at: String::new(), raw: None, agent: false,
+            version: version.map(str::to_string),
+        };
+        assert!(check_version(&rule(Some("a")), Some("a")).is_ok());
+        assert!(check_version(&rule(Some("a")), None).is_ok(), "an agent or older client sends none");
+        assert!(check_version(&rule(None), Some("a")).is_ok(), "Rave's own rules have stable ids");
+        let err = check_version(&rule(Some("b")), Some("a")).unwrap_err();
+        assert!(format!("{err:?}").contains("FILTER_CHANGED"), "{err:?}");
+    }
 
     #[test]
     fn own_addresses_are_recognised() {
@@ -702,10 +980,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_forward_guard_stops_loops() {
-        let pool = db::pool::DbPoolManager::new("/tmp/rav-test-forward".into(), 1, std::time::Duration::from_secs(60), 10);
+        let data = tempfile::TempDir::new().unwrap();
+        let pool = db::pool::DbPoolManager::new(data.path().to_str().unwrap().into(), 1, std::time::Duration::from_secs(60), 10);
         let imap = crate::imap::client::mock::MockImapClient::new();
         let creds = ImapCredentials { host: "imap.example.com".into(), port: 993, tls: true, email: "alex@example.com".into(), password: "x".into() };
-        let mut config: AppConfig = figment::Figment::new().extract().unwrap();
+        let mut config = crate::config::AppConfig::test_defaults();
         let mut guard = ForwardGuard::new(&config, "alex@example.com", "h");
         guard.own = Some(vec!["alex@example.com".into()]);
         guard.forwarded = Some([7].into_iter().collect());

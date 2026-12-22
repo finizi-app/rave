@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { createContext, useContext, useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { SELECTED_BG_INTERACTIVE } from "@/lib/selectionTint";
 import {
   Inbox,
   Send,
@@ -35,19 +36,26 @@ import { formatFileSize, formatNumber } from "@/lib/i18n/format";
 import { decodeImapUtf7, encodeImapUtf7 } from "@/lib/imapUtf7";
 import { TagSection } from "@/components/mail/TagSection";
 import { UnreadBadge } from "@/components/mail/UnreadBadge";
+import { FolderPinIcon } from "@/components/mail/FolderPinIcon";
 import { ArchiveAsTagsDialog } from "@/components/mail/ArchiveAsTagsDialog";
 import { SavedSearchSection } from "@/components/mail/SavedSearchSection";
 import { OutboxFolderRow } from "@/components/shared/OutboxFolderRow";
 import type { Folder as FolderType } from "@/types/folder";
+import { buildFolderTree, filterFolderTree, isDraftsFolder, splitShared, type SharedGroup, type TreeNode } from "@/components/mail/folderTreeModel";
 import { translate, useTranslations } from "@/lib/i18n";
 import { useSnoozedFolder } from "@/hooks/useSnooze";
 import { snoozedFolderName } from "@/lib/snoozedFolder";
 import { emptiableKind, findSpecialFolder } from "@/lib/swipe";
+import { useSavePrefs } from "@/components/settings/useSavePrefs";
 import { useDisplayPreferences } from "@/hooks/useDisplayPreferences";
 import { useFolderYears } from "@/hooks/useFolderYears";
 import { useFolderSources } from "@/hooks/useFolderSources";
 import { ProviderIcon } from "@/components/settings/accounts/ProviderIcon";
 import { accountLabels, providerOf, withAddress } from "@/components/settings/accounts/model";
+import { useMailSourcesState } from "@/hooks/useMailSources";
+import { fetchedFromValue } from "@/lib/replyIdentity";
+import { ACCOUNT_DOT_CLASS, type AccountColour } from "@/lib/accountColours";
+import { SearchEverythingItem } from "@/components/shared/TabDrawer";
 
 // ---------------------------------------------------------------------------
 // Public helpers (used by MessageList and other components)
@@ -78,111 +86,34 @@ function specialFolderKey(name: string): "inbox" | "drafts" | "sent" | "trash" |
   return null;
 }
 
-/** Returns true when the folder name refers to the Drafts mailbox. */
-export function isDraftsFolder(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower === "drafts" || lower === "[gmail]/drafts";
-}
+export { isDraftsFolder } from "@/components/mail/folderTreeModel";
 
-// ---------------------------------------------------------------------------
-// Folder tree builder
-// ---------------------------------------------------------------------------
+const SidebarContext = createContext<{
+  filtered: boolean;
+  /** Folders pinned by hand. */
+  pins: ReadonlySet<string>;
+  /** Inbox, Sent and Trash: always pinned, never unpinned. */
+  alwaysPinned: ReadonlySet<string>;
+  togglePin: (name: string) => void;
+} | null>(null);
 
-/** Sort priority for well-known folders — lower value sorts higher. */
-function folderSortOrder(folder: FolderType, displayName: string): number {
-  if (folder.name.toLowerCase() === "inbox") return 0;
-  // Use IMAP special-use attributes first — more reliable than name matching.
-  const attrs = folder.attributes.map((a) => a.toLowerCase());
-  if (attrs.includes("\\drafts")) return 1;
-  if (attrs.includes("\\sent")) return 2;
-  if (attrs.includes("\\junk")) return 3;
-  if (attrs.includes("\\trash")) return 4;
-  if (attrs.includes("\\archive") || attrs.includes("\\all")) return 5;
-  // Name-based fallback for servers that don't set special-use attributes.
-  const lower = displayName.toLowerCase();
-  if (lower === "drafts" || lower === "draft") return 1;
-  if (lower === "sent" || lower === "sent mail" || lower === "sent items") return 2;
-  if (lower === "junk" || lower === "spam") return 3;
-  if (lower === "trash" || lower === "deleted" || lower === "deleted items") return 4;
-  if (lower === "archive" || lower === "all mail") return 5;
-  // Snoozed mail, right after Inbox and Drafts.
-  if (lower === "snoozed") return 1.5;
-  return 6;
-}
-
-type TreeNode = {
-  folder: FolderType;
-  /** Last path segment shown in the sidebar (e.g. "Work" for "Projects/Work"). */
-  displayName: string;
-  /**
-   * Parent path prefix *including* the trailing delimiter (e.g. "Projects/").
-   * Empty string for top-level folders.
-   */
-  parentPath: string;
-  /** 0-based nesting depth. */
-  depth: number;
-  children: TreeNode[];
-};
+const SENT_NAMES = ["sent", "sent mail", "[gmail]/sent mail", "sent items", "sent messages"];
 
 /**
- * Converts a flat Folder[] (as returned by GET /api/folders) into a sorted tree.
- *
- * The tree respects the IMAP delimiter character (usually "/") stored on each
- * folder.  Folders without a matching parent in the list are treated as roots —
- * this handles edge cases where Dovecot doesn't emit a \Noselect ancestor.
+ * Inbox, Sent and Trash, which the Unread & pinned view always shows: they
+ * count as pinned and cannot be unpinned. Drafts and Spam stay optional.
  */
-function buildFolderTree(folders: FolderType[]): TreeNode[] {
-  if (folders.length === 0) return [];
-
-  // Use the first non-null delimiter found; fall back to "/".
-  const delimiter = folders.find((f) => f.delimiter)?.delimiter ?? "/";
-
-  // Build a node for every folder.
-  const nodeMap = new Map<string, TreeNode>();
-  for (const folder of folders) {
-    const parts = folder.name.split(delimiter);
-    const displayName = decodeImapUtf7(parts[parts.length - 1]);
-    const parentPath =
-      parts.length > 1 ? parts.slice(0, -1).join(delimiter) + delimiter : "";
-    nodeMap.set(folder.name, {
-      folder,
-      displayName,
-      parentPath,
-      depth: parts.length - 1,
-      children: [],
-    });
-  }
-
-  // Link each node to its parent, or add it as a root.
-  const roots: TreeNode[] = [];
-  for (const folder of folders) {
-    const delimIdx = folder.name.lastIndexOf(delimiter);
-    if (delimIdx === -1) {
-      roots.push(nodeMap.get(folder.name)!);
-    } else {
-      const parentName = folder.name.slice(0, delimIdx);
-      const parent = nodeMap.get(parentName);
-      if (parent) {
-        parent.children.push(nodeMap.get(folder.name)!);
-      } else {
-        // Parent not in list — treat as a root (shouldn't normally happen with Dovecot).
-        roots.push(nodeMap.get(folder.name)!);
-      }
-    }
-  }
-
-  // Sort all levels: well-known order first, then alphabetically within siblings.
-  function sortNodes(nodes: TreeNode[]): TreeNode[] {
-    return nodes
-      .sort(
-        (a, b) =>
-          folderSortOrder(a.folder, a.displayName) - folderSortOrder(b.folder, b.displayName) ||
-          a.displayName.localeCompare(b.displayName),
-      )
-      .map((n) => ({ ...n, children: sortNodes(n.children) }));
-  }
-
-  return sortNodes(roots);
+export function alwaysPinnedFolders(folders: FolderType[]): Set<string> {
+  const names = new Set<string>();
+  const inbox = folders.find((f) => f.name.toLowerCase() === "inbox");
+  if (inbox) names.add(inbox.name);
+  const sent = folders.find((f) => f.name === "Sent")
+    ?? folders.find((f) => f.attributes.some((a) => a.toLowerCase() === "\\sent"))
+    ?? folders.find((f) => SENT_NAMES.includes(f.name.toLowerCase()));
+  if (sent) names.add(sent.name);
+  const trash = findSpecialFolder(folders, "trash");
+  if (trash) names.add(trash);
+  return names;
 }
 
 // ---------------------------------------------------------------------------
@@ -194,17 +125,25 @@ export function folderIndentPx(depth: number): number {
   return 8 + depth * 8;
 }
 
-function getFolderIcon(name: string) {
+/**
+ * The folder's icon. A folder pinned by hand says so to screen readers; an
+ * ordinary folder also shows it, as a pin in its folder icon. The special
+ * folders' own icons never change.
+ */
+function getFolderIcon(name: string, pinnedLabel?: string) {
+  const props = pinnedLabel
+    ? { className: "size-4 shrink-0", role: "img", "aria-label": pinnedLabel }
+    : { className: "size-4 shrink-0", "aria-hidden": true };
   const lower = name.toLowerCase();
-  if (lower === "inbox") return <Inbox className="size-4 shrink-0" />;
-  if (lower === "sent" || lower.includes("sent")) return <Send className="size-4 shrink-0" />;
-  if (lower === "drafts" || lower.includes("draft")) return <FileText className="size-4 shrink-0" />;
-  if (lower === "trash" || lower.includes("trash")) return <Trash2 className="size-4 shrink-0" />;
+  if (lower === "inbox") return <Inbox {...props} />;
+  if (lower === "sent" || lower.includes("sent")) return <Send {...props} />;
+  if (lower === "drafts" || lower.includes("draft")) return <FileText {...props} />;
+  if (lower === "trash" || lower.includes("trash")) return <Trash2 {...props} />;
   if (lower === "junk" || lower === "spam" || lower.includes("junk") || lower.includes("spam"))
-    return <AlertCircle className="size-4 shrink-0" />;
-  if (lower === "starred" || lower === "flagged") return <Star className="size-4 shrink-0" />;
-  if (lower === "snoozed" || /[/.]snoozed$/.test(lower)) return <AlarmClock className="size-4 shrink-0" />;
-  return <Folder className="size-4 shrink-0" />;
+    return <AlertCircle {...props} />;
+  if (lower === "starred" || lower === "flagged") return <Star {...props} />;
+  if (lower === "snoozed" || /[/.]snoozed$/.test(lower)) return <AlarmClock {...props} />;
+  return pinnedLabel ? <FolderPinIcon {...props} /> : <Folder {...props} />;
 }
 
 function SkeletonList() {
@@ -339,8 +278,10 @@ function FolderItem({
   onStartRename,
   onEndRename,
   emptyKind,
+  parentPath,
 }: {
   folder: FolderType;
+  parentPath: string;
   /** Last path segment to display in the sidebar. */
   displayName: string;
   /** 0-based nesting depth — controls left indentation. */
@@ -355,6 +296,10 @@ function FolderItem({
   emptyKind: "trash" | "spam" | null;
 }) {
   const t = useTranslations("folderTree");
+  const sidebar = useContext(SidebarContext);
+  // Inbox, Sent and Trash are always pinned: no Unpin, and nothing marks them.
+  const alwaysPinned = !!sidebar?.alwaysPinned.has(folder.name);
+  const pinned = !alwaysPinned && !!sidebar?.pins.has(folder.name);
   // Re-render once the server has said which folder is the Snoozed one (its label).
   useSnoozedFolder();
   const openMenuRef = useRef<((pos: { x: number; y: number }) => void) | null>(null);
@@ -379,6 +324,8 @@ function FolderItem({
   const isNoSelect = folder.attributes.some(
     (a) => a.toLowerCase() === "\\noselect",
   );
+  // A shared mailbox the user may only read: no menus, nothing dropped in.
+  const readOnly = folder.shared?.rights === "read";
 
   // Subfolders need the server's delimiter, and none under a \NoInferiors folder.
   const canHaveSubfolders =
@@ -446,11 +393,11 @@ function FolderItem({
       >
         {/* Same-width spacer as the chevron so the icon aligns with the normal state. */}
         <span className="size-6 shrink-0" aria-hidden />
-        {getFolderIcon(folder.name)}
+        {getFolderIcon(folder.shared?.kind === "inbox" ? "inbox" : folder.name, pinned ? t("pinned") : undefined)}
         <InlineRenameInput
           currentName={folder.name}
           displayName={displayName}
-          parentPath={folder.name.slice(0, folder.name.length - displayName.length)}
+          parentPath={parentPath}
           onDone={onEndRename}
         />
       </div>
@@ -465,7 +412,7 @@ function FolderItem({
       className={cn(
         "flex items-center rounded-md transition-colors",
         isDragOver || isActive
-          ? "bg-primary/10 active:bg-primary/15"
+          ? SELECTED_BG_INTERACTIVE
           : "hover:bg-sidebar-foreground/10 active:bg-sidebar-foreground/15",
       )}
       style={{ paddingLeft: `${indentPx}px` }}
@@ -511,7 +458,7 @@ function FolderItem({
               : "font-medium text-sidebar-foreground",
         )}
       >
-        {getFolderIcon(folder.name)}
+        {getFolderIcon(folder.shared?.kind === "inbox" ? "inbox" : folder.name, pinned ? t("pinned") : undefined)}
         <span className="flex-1 truncate text-left">
           {/*
            * Use formatFolderName on the full IMAP name first — this handles nested
@@ -527,17 +474,17 @@ function FolderItem({
           <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
         ) : null}
       </button>
-      {!isNoSelect && (
+      {!isNoSelect && !readOnly && (
         <FolderRowMenu
-          folder={folder}
           onOpen={(pos) => openMenuRef.current?.(pos)}
         />
       )}
     </div>
   );
 
-  // \Noselect folders cannot receive drag-drops and have no context menu.
-  if (isNoSelect) return row;
+  // \Noselect folders (and a shared mailbox's the user only reads) cannot
+  // receive drag-drops and have no context menu.
+  if (isNoSelect || readOnly) return row;
 
   return (
     <FolderContextMenu
@@ -545,6 +492,8 @@ function FolderItem({
       emptyKind={emptyKind}
       folderLabel={formatFolderName(folder.name)}
       folderTotal={folder.total_count}
+      pinned={pinned}
+      onTogglePin={sidebar && !alwaysPinned ? () => sidebar.togglePin(folder.name) : undefined}
       onRename={onStartRename}
       subfolderParent={
         canHaveSubfolders && folder.delimiter
@@ -557,7 +506,7 @@ function FolderItem({
       }
       onSubfolderCreated={(name) => {
         // Open the parent so the new folder shows, and go to it.
-        if (isCollapsed) onToggleCollapse();
+        if (isCollapsed && !sidebar?.filtered) onToggleCollapse();
         clearSearch();
         setActiveFolder(name);
       }}
@@ -606,6 +555,7 @@ function FolderTreeNodeItem({
   /** The trash and the spam folder by name (see `emptiableKind`). */
   emptyKinds: ReadonlyMap<string, "trash" | "spam">;
 }) {
+  const filtered = useContext(SidebarContext)?.filtered;
   const withYears = node.folder.name === yearsFolder;
   const withSources = !withYears && node.folder.name === sourcesFolder;
   // The archive's years start collapsed; opening a year (a link, Back) shows them.
@@ -634,12 +584,13 @@ function FolderTreeNodeItem({
       if (!rememberedOpen) toggleRemembered();
     }
   };
-  const hasChildren = node.children.length > 0 || withYears || withSources;
+  const hasChildren = (!filtered && node.children.length > 0) || withYears || withSources;
 
   return (
     <>
       <FolderItem
         folder={node.folder}
+        parentPath={node.parentPath}
         displayName={node.displayName}
         depth={node.depth}
         hasChildren={hasChildren}
@@ -652,7 +603,7 @@ function FolderTreeNodeItem({
       />
       {!isCollapsed && withYears && <ArchiveYears folder={node.folder.name} depth={node.depth + 1} />}
       {!isCollapsed && withSources && <InboxSources folder={node.folder.name} depth={node.depth + 1} />}
-      {!isCollapsed &&
+      {(filtered || !isCollapsed) &&
         node.children.map((child) => (
           <FolderTreeNodeItem
             key={child.folder.name}
@@ -723,7 +674,7 @@ function ArchiveYears({ folder, depth }: { folder: string; depth: number }) {
             className={cn(
               "flex items-center gap-2 rounded-md py-1.5 pr-3 text-sm transition-colors",
               isActive
-                ? "bg-primary/10 font-semibold text-primary active:bg-primary/15"
+                ? cn(SELECTED_BG_INTERACTIVE, "font-semibold text-primary")
                 : "text-sidebar-foreground/80 hover:bg-sidebar-foreground/10 active:bg-sidebar-foreground/15",
             )}
             style={{ paddingLeft: `${indentPx + 24}px` }}
@@ -793,15 +744,22 @@ function InboxSources({ folder, depth }: { folder: string; depth: number }) {
   const clearSearch = useUiStore((s) => s.clearSearch);
   const mailbox = useAuthStore((s) => s.activeAccount()?.email);
   const { data } = useFolderSources(folder, true);
+  const sources = useMailSourcesState();
   const indentPx = folderIndentPx(depth);
   if (!data) return null;
   const labelOf = accountLabels(data.accounts);
+  // The same colour dots as the merged inbox's rows (Settings → Reading →
+  // Account colours), so each entry shows which colour is its mail.
+  const dots = sources.dots;
+  const dotOf = (a: { name: string }): AccountColour | null =>
+    dots ? (sources.accounts.get(fetchedFromValue(a.name))?.colour ?? null) : null;
 
   // Each connected account, then "Other": the mailbox's own mail that came
   // through no connected account (its address in the tooltip).
-  const rows: { key: string; label: string; title: string; unread: number; icon: React.ReactNode }[] = [
+  const rows: { key: string; label: string; title: string; unread: number; icon: React.ReactNode; colour: AccountColour | null }[] = [
     ...data.accounts.map((a) => ({
       key: String(a.id),
+      colour: dotOf(a),
       label: labelOf(a),
       // The address in the tooltip when the label is a name.
       title: withAddress(labelOf(a), a.username),
@@ -810,6 +768,7 @@ function InboxSources({ folder, depth }: { folder: string; depth: number }) {
     })),
     {
       key: "direct",
+      colour: dots?.mailbox.colour ?? null,
       label: t("otherMail"),
       title: t("otherMailTitle", { address: mailbox ?? t("thisMailbox") }),
       unread: data.direct_unread,
@@ -819,7 +778,7 @@ function InboxSources({ folder, depth }: { folder: string; depth: number }) {
 
   return (
     <div role="group" aria-label={t("inboxAccounts", { folder: formatFolderName(folder) })} className="flex flex-col gap-0.5">
-      {rows.map(({ key, label, title, unread, icon }) => {
+      {rows.map(({ key, label, title, unread, icon, colour }) => {
         const isActive = activeFolder === folder && activeSource === key;
         return (
           <button
@@ -834,13 +793,22 @@ function InboxSources({ folder, depth }: { folder: string; depth: number }) {
               setActiveSource(folder, key);
             }}
             className={cn(
-              "flex items-center gap-2 rounded-md py-1.5 pr-3 text-sm transition-colors",
+              "relative flex items-center gap-2 rounded-md py-1.5 pr-3 text-sm transition-colors",
               isActive
-                ? "bg-primary/10 font-semibold text-primary active:bg-primary/15"
+                ? cn(SELECTED_BG_INTERACTIVE, "font-semibold text-primary")
                 : "text-sidebar-foreground/80 hover:bg-sidebar-foreground/10 active:bg-sidebar-foreground/15",
             )}
             style={{ paddingLeft: `${indentPx + 24}px` }}
           >
+            {colour && (
+              <span
+                data-testid="account-dot"
+                data-colour={colour}
+                aria-hidden
+                className={cn("absolute top-1/2 size-2 -translate-y-1/2 rounded-full", ACCOUNT_DOT_CLASS[colour])}
+                style={{ left: `${indentPx + 10}px` }}
+              />
+            )}
             {icon}
             <span className="flex-1 truncate text-left">{label}</span>
             {unread > 0 && (
@@ -1020,14 +988,34 @@ export function FolderTree() {
     });
   }, []);
 
-  // Build the folder tree only when the API data changes.
-  const tree = useMemo(
-    () => (data ? buildFolderTree(data.folders) : []),
-    [data],
-  );
+  // Build the folder tree only when the API data changes: the user's own
+  // folders, then each shared mailbox's under its name.
+  const { tree, sharedGroups } = useMemo(() => {
+    const { own, shared } = splitShared(data?.folders ?? []);
+    return { tree: buildFolderTree(own), sharedGroups: shared };
+  }, [data]);
+
+  const active = useUiStore((s) => s.activeFolder);
+  const save = useSavePrefs();
+  const filtered = prefs?.folder_view === "unread_pinned";
+  const pins = useMemo(() => new Set(prefs?.pinned_folders), [prefs?.pinned_folders]);
+  const alwaysPinned = useMemo(() => alwaysPinnedFolders(data?.folders ?? []), [data]);
+  const visible = useMemo(
+    () => filtered ? filterFolderTree(tree, new Set([...pins, ...alwaysPinned]), active) : tree,
+    [tree, filtered, pins, alwaysPinned, active]);
+  const visibleShared = useMemo(
+    () =>
+      sharedGroups
+        .map((g) => ({ ...g, nodes: filtered ? filterFolderTree(g.nodes, pins, active) : g.nodes }))
+        .filter((g) => g.nodes.length > 0),
+    [sharedGroups, filtered, pins, active]);
+  const sidebar = { filtered, pins, alwaysPinned, togglePin: (name: string) =>
+    save({ folder_pin: { name, pinned: !pins.has(name) } }) };
 
   return (
     <div className="flex h-full flex-col">
+      {/* Phones and the compact layout have no rail: the global search from here. */}
+      <SearchEverythingItem className="border-b border-sidebar-border p-2 lg:hidden" />
       {/* Account switcher (only with several accounts; otherwise no empty bar) */}
       {accountCount > 1 && (
         <div className="border-b border-sidebar-border p-2">
@@ -1035,6 +1023,14 @@ export function FolderTree() {
         </div>
       )}
 
+      <div className="px-2 pt-2">
+        <select aria-label={t("folderView")} value={filtered ? "unread_pinned" : "all"}
+          className="w-full rounded border border-sidebar-border bg-sidebar px-2 py-1 text-sm"
+          onChange={(e) => save({ folder_view: e.target.value === "all" ? "all" : "unread_pinned" })}>
+          <option value="all">{t("allFolders")}</option>
+          <option value="unread_pinned">{t("unreadPinned")}</option>
+        </select>
+      </div>
       {/* Folder list */}
       <nav className="flex-1 overflow-y-auto">
         {isLoading && <SkeletonList />}
@@ -1054,23 +1050,51 @@ export function FolderTree() {
 
         {data && (
           <div className="flex flex-col gap-0.5 px-1 py-1">
-            {tree.map((node) => (
-              <FolderTreeNodeItem
-                key={node.folder.name}
-                node={node}
-                renamingFolder={renamingFolder}
-                setRenamingFolder={setRenamingFolder}
-                collapsed={collapsed}
-                onToggle={toggleCollapsed}
-                yearsFolder={yearsFolder}
-                yearsOpen={yearsOpen}
-                onToggleYears={toggleYearsOpen}
-                sourcesFolder={sourcesFolder}
-                sourcesOpen={sourcesOpen}
-                onToggleSources={toggleSourcesOpen}
-                emptyKinds={emptyKinds}
-              />
-            ))}
+            {filtered && !visible.length && <p className="px-2 text-sm text-muted-foreground">{t("noMatches")}</p>}
+            <SidebarContext.Provider value={sidebar}>
+              {visible.map((node) => (
+                <FolderTreeNodeItem
+                  key={node.folder.name}
+                  node={node}
+                  renamingFolder={renamingFolder}
+                  setRenamingFolder={setRenamingFolder}
+                  collapsed={collapsed}
+                  onToggle={toggleCollapsed}
+                  yearsFolder={yearsFolder}
+                  yearsOpen={yearsOpen}
+                  onToggleYears={toggleYearsOpen}
+                  sourcesFolder={sourcesFolder}
+                  sourcesOpen={sourcesOpen}
+                  onToggleSources={toggleSourcesOpen}
+                  emptyKinds={emptyKinds}
+                />
+              ))}
+              {visibleShared.map((g: SharedGroup) => (
+                <div key={g.mailboxId} role="group" aria-label={t("sharedMailbox", { name: g.name })} data-testid="shared-mailbox-tree" className="mt-2 flex flex-col gap-0.5">
+                  <div className="flex items-center gap-1.5 px-2 pb-0.5 text-xs font-medium text-muted-foreground">
+                    <span className="truncate">{g.name}</span>
+                    {g.readOnly && <span className="shrink-0 font-normal">· {t("readOnly")}</span>}
+                  </div>
+                  {g.nodes.map((node: TreeNode) => (
+                    <FolderTreeNodeItem
+                      key={node.folder.name}
+                      node={node}
+                      renamingFolder={renamingFolder}
+                      setRenamingFolder={setRenamingFolder}
+                      collapsed={collapsed}
+                      onToggle={toggleCollapsed}
+                      yearsFolder={null}
+                      yearsOpen={false}
+                      onToggleYears={toggleYearsOpen}
+                      sourcesFolder={null}
+                      sourcesOpen={false}
+                      onToggleSources={toggleSourcesOpen}
+                      emptyKinds={emptyKinds}
+                    />
+                  ))}
+                </div>
+              ))}
+            </SidebarContext.Provider>
           </div>
         )}
 

@@ -36,3 +36,16 @@ pub async fn dismiss_notice(Extension(session): Extension<SessionState>, service
         }
     }
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post};
+
+    Routes::new()
+        .route("/account/export-notice", get(get_notice))
+        .route("/account/export-notice/dismiss", post(dismiss_notice))
+        .demo(Method::POST, Demo::Write)
+        .authed()
+}

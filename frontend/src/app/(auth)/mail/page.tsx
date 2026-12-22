@@ -5,6 +5,7 @@ import { useMailtoLaunch } from "@/hooks/useMailtoLaunch";
 import { useShareLaunch } from "@/hooks/useShareLaunch";
 import { useWebcalLaunch } from "@/hooks/useWebcalLaunch";
 import { SubscriptionDialog } from "@/components/calendar/SubscriptionDialog";
+import { OAuthConsentDialog } from "@/components/shared/OAuthConsentDialog";
 import { MakeTaskDialog } from "@/components/tasks/MakeTaskDialog";
 import dynamic from "next/dynamic";
 import { useChatShareStore } from "@/stores/useChatShareStore";
@@ -17,12 +18,18 @@ import { BottomTabBar, useBottomTabs } from "@/components/shared/BottomTabBar";
 import { ComposeFab } from "@/components/shared/ComposeFab";
 import { FolderTree } from "@/components/mail/FolderTree";
 import { MessageList } from "@/components/mail/MessageList";
+import { MailWarnings } from "@/components/mail/MailWarnings";
+import { BulkJobProgress } from "@/components/mail/BulkJobProgress";
+import { FilterSuggestionPrompt } from "@/components/mail/FilterSuggestionPrompt";
 import { ReadingPane } from "@/components/mail/ReadingPane";
 import {
   CalendarPanel,
   ChatPanel,
   CommandPalette,
   ContactsPanel,
+  FilesPanel,
+  GlobalSearch,
+  NotesPanel,
   SettingsPanel,
   TasksPanel,
   usePreloadLazyPanels,
@@ -39,6 +46,7 @@ import { LiveUpdatesNotice } from "@/components/shared/LiveUpdatesNotice";
 import { KeyboardShortcuts } from "@/components/shared/KeyboardShortcuts";
 import { PreferencesLoader } from "@/components/PreferencesLoader";
 import { ErrorBoundary } from "@/components/shared/ErrorBoundary";
+import { EditorSlot } from "@/components/files/EditorSlot";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useUrlSync } from "@/hooks/useUrlSync";
 
@@ -89,6 +97,18 @@ export default function MailPage() {
         <TasksPanel />
       </div>
     );
+  } else if (viewMode === "files") {
+    viewContent = (
+      <div className="flex h-full min-h-0 w-full overflow-hidden">
+        <FilesPanel />
+      </div>
+    );
+  } else if (viewMode === "notes") {
+    viewContent = (
+      <div className="flex h-full min-h-0 w-full overflow-hidden">
+        <NotesPanel />
+      </div>
+    );
   } else if (viewMode === "chat") {
     viewContent = (
       <div className="flex h-full min-h-0 w-full overflow-hidden">
@@ -105,7 +125,7 @@ export default function MailPage() {
     viewContent = (
       <ThreePanelLayout
         sidebar={<FolderTree />}
-        messageList={<MessageList />}
+        messageList={<MessageList banner={<MailWarnings />} />}
         readingPane={<ReadingPane />}
       />
     );
@@ -145,13 +165,18 @@ export default function MailPage() {
         <NavRail />
         <div className="relative min-w-0 flex-1">
           <ErrorBoundary>{content}</ErrorBoundary>
+          <EditorSlot />
         </div>
         <BottomTabBar />
         <ComposeFab />
       </div>
+      <BulkJobProgress />
+      <FilterSuggestionPrompt />
       <KeyboardShortcuts />
       <CommandPalette />
+      <GlobalSearch />
       <SubscriptionDialog />
+      <OAuthConsentDialog />
       <MakeTaskDialog />
       {shareChoice && <ShareToChat />}
     </WsContext.Provider>

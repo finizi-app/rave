@@ -3,7 +3,9 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { apiPost } from "@/lib/api";
+import { translate } from "@/lib/i18n";
 import { pushEndpointHeader, unsubscribeThisBrowser } from "@/lib/pushSignOut";
 import { useAuthStore } from "@/stores/useAuthStore";
 
@@ -22,13 +24,19 @@ export function useSignOut() {
     setSigningOut(true);
     try {
       await apiPost("/auth/logout", {}, await pushEndpointHeader());
+    } catch {
+      // Even if the call fails, clear local state and go to the login page;
+      // say the server session may still be active.
+      toast.error(translate("accounts")("signOutServerUnreachable"));
+    }
+    try {
       await unsubscribeThisBrowser();
     } catch {
-      // Even if the call fails, go to the login page.
+      // Local caches are cleared as far as the browser allows.
     }
     setAccounts([]);
     queryClient.clear();
-    router.push("/");
+    router.push("/?signed_out=1");
   };
 
   return { signOut, signingOut };

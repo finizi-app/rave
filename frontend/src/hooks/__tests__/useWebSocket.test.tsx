@@ -5,6 +5,7 @@ import { createElement, type ReactNode } from "react";
 
 import { useWebSocket } from "../useWebSocket";
 import { signalResume } from "@/lib/mailResume";
+import { useAuthStore } from "@/stores/useAuthStore";
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
@@ -39,8 +40,7 @@ function setVisibility(state: DocumentVisibilityState) {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 
-function setup() {
-  const queryClient = new QueryClient();
+function setup(queryClient = new QueryClient()) {
   const invalidate = vi.spyOn(queryClient, "invalidateQueries");
   const wrapper = ({ children }: { children: ReactNode }) =>
     createElement(QueryClientProvider, { client: queryClient }, children);
@@ -48,6 +48,9 @@ function setup() {
   const invalidatedKeys = () => invalidate.mock.calls.map(([filters]) => filters?.queryKey);
   return { ...hook, invalidate, invalidatedKeys };
 }
+
+/** After missed events every query is invalidated (no filter, so no key). */
+const ALL = [undefined];
 
 describe("useWebSocket recovery", () => {
   beforeEach(() => {
@@ -70,7 +73,7 @@ describe("useWebSocket recovery", () => {
   });
 
   it("refetches mail after reconnecting from a dropped connection", () => {
-    const { invalidatedKeys } = setup();
+    const { invalidate, invalidatedKeys } = setup();
     act(() => latestSocket().open());
     act(() => latestSocket().drop());
     expect(invalidatedKeys()).toEqual([]);
@@ -79,7 +82,11 @@ describe("useWebSocket recovery", () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
     act(() => latestSocket().open());
 
-    expect(invalidatedKeys()).toEqual([["messages"], ["folders"], ["outbox"], ["chat", "rooms"], ["chat", "timeline"]]);
+    expect(invalidatedKeys()).toEqual(ALL);
+    // The board visit is left alone: refetching it would post a new visit.
+    const { predicate } = invalidate.mock.calls[0][0] as unknown as { predicate: (q: { queryKey: unknown[] }) => boolean };
+    expect(predicate({ queryKey: ["board-visit", 4] })).toBe(false);
+    expect(predicate({ queryKey: ["messages"] })).toBe(true);
   });
 
   it("reconnects immediately when coming back online instead of waiting out the backoff", () => {
@@ -122,12 +129,12 @@ describe("useWebSocket recovery", () => {
     expect(invalidatedKeys()).toEqual([]);
 
     act(() => latestSocket().open());
-    expect(invalidatedKeys()).toEqual([["messages"], ["folders"], ["outbox"], ["chat", "rooms"], ["chat", "timeline"]]);
+    expect(invalidatedKeys()).toEqual(ALL);
 
     // The fallback refetch is not needed any more; the old socket's close is ignored.
     act(() => vi.advanceTimersByTime(10_000));
     act(() => old.drop());
-    expect(invalidatedKeys()).toHaveLength(5);
+    expect(invalidatedKeys()).toHaveLength(1);
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
@@ -141,7 +148,7 @@ describe("useWebSocket recovery", () => {
     act(() => vi.advanceTimersByTime(3_000));
     expect(invalidatedKeys()).toEqual([]);
     act(() => vi.advanceTimersByTime(1_500));
-    expect(invalidatedKeys()).toEqual([["messages"], ["folders"], ["outbox"], ["chat", "rooms"], ["chat", "timeline"]]);
+    expect(invalidatedKeys()).toEqual(ALL);
   });
 
   it("counts resume signals close together once (visible, online, app resume)", () => {
@@ -167,7 +174,7 @@ describe("useWebSocket recovery", () => {
     act(() => signalResume());
     expect(FakeWebSocket.instances).toHaveLength(2);
     act(() => latestSocket().open());
-    expect(invalidatedKeys()).toEqual([["messages"], ["folders"], ["outbox"], ["chat", "rooms"], ["chat", "timeline"]]);
+    expect(invalidatedKeys()).toEqual(ALL);
   });
 
   it("resumes when the page comes back from the back/forward cache, not on a normal load", () => {
@@ -282,5 +289,56 @@ describe("useWebSocket: live updates that never work", () => {
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
     act(() => latestSocket().drop());
     expect(result.current.liveUpdatesFailing).toBe(false);
+  });
+});
+
+describe("useWebSocket: a message sent from the outbox", () => {
+  const ACCOUNT = { id: "acc-1", email: "alice@example.com", imapHost: "imap", smtpHost: "smtp" };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    useAuthStore.setState({ accounts: [ACCOUNT], activeAccountId: ACCOUNT.id });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function outboxState(state: string) {
+    const event = { type: "OutboxStateChanged", data: { id: "out-1", state } };
+    act(() => latestSocket().onmessage?.({ data: JSON.stringify({ accountId: ACCOUNT.id, event }) }));
+    act(() => vi.advanceTimersByTime(300));
+  }
+
+  /** A folder list whose sent folder is "Sent Items" (marked \Sent). */
+  function withFolders() {
+    const queryClient = new QueryClient();
+    const folder = (name: string, attributes: string[]) => ({ name, attributes, recent_messages: [] });
+    queryClient.setQueryData(["folders"], { folders: [folder("INBOX", []), folder("Sent Items", ["\\Sent"])] });
+    return setup(queryClient);
+  }
+
+  it("refreshes the sent folder's list and the folder counts once it went out", () => {
+    const { invalidatedKeys } = withFolders();
+    act(() => latestSocket().open());
+    outboxState("sent");
+    expect(invalidatedKeys()).toEqual([["outbox"], ["messages", "Sent Items"], ["folders"]]);
+  });
+
+  it("leaves Sent alone while the message waits or is being sent", () => {
+    const { invalidatedKeys } = withFolders();
+    act(() => latestSocket().open());
+    for (const state of ["scheduled", "sending", "failed", "cancelled"]) outboxState(state);
+    expect(invalidatedKeys()).toEqual([["outbox"], ["outbox"], ["outbox"], ["outbox"]]);
+  });
+
+  it("refreshes \"Sent\" when no folder is marked as the sent one, as the server files it there", () => {
+    const { invalidatedKeys } = setup();
+    act(() => latestSocket().open());
+    outboxState("sent");
+    expect(invalidatedKeys()).toContainEqual(["messages", "Sent"]);
   });
 });

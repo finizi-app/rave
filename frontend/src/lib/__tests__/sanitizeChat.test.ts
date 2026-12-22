@@ -18,8 +18,19 @@ describe("sanitizeChatHtml", () => {
   it("keeps code blocks and simple formatting", () => {
     const d = dom('<pre><code class="language-rust">fn main() {}\n</code></pre><b>bold</b> <em>em</em> <del>gone</del><ul><li>one</li></ul><blockquote>q</blockquote>');
     expect(d.querySelector("pre > code")?.textContent).toBe("fn main() {}\n");
-    expect(d.querySelector("code")?.hasAttribute("class")).toBe(false);
+    // A code block keeps only its language (for colours); no other class anywhere.
+    expect(d.querySelector("code")?.getAttribute("class")).toBe("language-rust");
+    expect(d.querySelectorAll("[class]")).toHaveLength(1);
     expect(d.querySelectorAll("b, em, del, ul li, blockquote")).toHaveLength(5);
+  });
+
+  it("drops classes but a code block's language", () => {
+    const d = dom('<pre><code class="hljs language-py evil">x</code></pre><code class="language-js">y</code><b class="language-js">b</b><span class="x">s</span><code class="xlanguage-js">z</code>');
+    const codes = d.querySelectorAll("code");
+    expect(codes[0].getAttribute("class")).toBe("language-py");
+    expect(codes[1].getAttribute("class")).toBe("language-js");
+    expect(codes[2].hasAttribute("class")).toBe(false);
+    expect(d.querySelector("b")?.hasAttribute("class")).toBe(false);
   });
 
   it("keeps a bridged card's fields table, without its attributes", () => {
@@ -70,6 +81,6 @@ describe("sanitizeChatHtml", () => {
 
   it("does not change how mail HTML is sanitized", () => {
     sanitizeChatHtml('<a href="https://example.com">x</a>');
-    expect(sanitizeHtml('<a href="https://example.com" style="color:red">x</a>')).toBe('<a href="https://example.com" style="color:red">x</a>');
+    expect(sanitizeHtml('<a href="https://example.com" style="color:red">x</a>')).toBe('<a href="https://example.com" style="color: red">x</a>');
   });
 });

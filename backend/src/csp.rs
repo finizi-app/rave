@@ -76,6 +76,15 @@ impl AppCsp {
         Some(Self::new(&hashes, !config.image_proxy_enabled))
     }
 
+    /// The editors' origin (`OFFICE_EDITOR_URL`) may be framed: Files opens
+    /// its bridge page in an iframe.
+    pub fn with_frame_src(mut self, origin: Option<&str>) -> Self {
+        if let Some(o) = origin {
+            self.after_connect = self.after_connect.replace("frame-src 'self' blob: data:", &format!("frame-src 'self' blob: data: {o}"));
+        }
+        self
+    }
+
     /// Allow framing (DEMO_MODE): `frame-ancestors 'self' <origins>` instead of `'none'`.
     pub fn with_frame_ancestors(mut self, directive: Option<&str>) -> Self {
         if let Some(d) = directive {
@@ -112,7 +121,10 @@ fn is_host(h: &str) -> bool {
 /// sw.js, whose own fetches it governs).
 pub async fn apply(csp: Option<Arc<AppCsp>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     let Some(csp) = csp else { return next.run(req).await };
-    if req.uri().path().contains("/api/") {
+    // The API, and WebDAV (`crate::webdav`), which sets a sandboxing
+    // policy of its own on the files it serves: no pages of the app there.
+    let path = req.uri().path();
+    if path.contains("/api/") || crate::webdav::is_dav_path(path) {
         return next.run(req).await;
     }
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string);
@@ -146,6 +158,14 @@ mod tests {
         let v = AppCsp::new(&[], true).header_value(None);
         assert!(v.to_str().unwrap().contains("img-src 'self' data: blob: https: http:;"));
         assert!(v.to_str().unwrap().contains("; connect-src 'self' blob:;"));
+    }
+
+    #[test]
+    fn the_editors_origin_may_be_framed() {
+        let v = AppCsp::new(&[], false).with_frame_src(Some("https://office.example.com")).header_value(None);
+        assert!(v.to_str().unwrap().contains("frame-src 'self' blob: data: https://office.example.com;"));
+        let v = AppCsp::new(&[], false).with_frame_src(None).header_value(None);
+        assert!(v.to_str().unwrap().contains("frame-src 'self' blob: data:;"));
     }
 
     #[test]

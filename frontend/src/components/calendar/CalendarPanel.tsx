@@ -15,11 +15,15 @@ import { MonthView } from "./MonthView";
 import { WeekView } from "./WeekView";
 import { DayView } from "./DayView";
 import { EventForm } from "./EventForm";
+import { OwnCalendarEditorHost } from "./OwnCalendarDialog";
+import { CalendarShareHost } from "./CalendarShareDialog";
 import { EventDetail } from "./EventDetail";
 import { createFadeSlideVariants } from "@/lib/motion/variants";
 import { getMotionTokens } from "@/lib/motion/config";
 import { FEATURES } from "@/lib/features";
 import type { StickerDef } from "@/types/sticker";
+import { SyncWarnings } from "@/components/shared/SyncWarnings";
+import { sendHeldInvitations } from "@/lib/calendarInvitations";
 
 /** Where the day and week time grids start scrolled to (08:00, 60 px per hour). */
 const DEFAULT_SCROLL_TOP = 8 * 60;
@@ -74,6 +78,11 @@ export function CalendarPanel() {
       .then((r) => r.json())
       .then(setStickerCatalog)
       .catch(() => {});
+  }, []);
+
+  // Invitations a phone's meetings left waiting for a sign-in go out now.
+  useEffect(() => {
+    void sendHeldInvitations();
   }, []);
 
   useEffect(() => {
@@ -314,6 +323,7 @@ export function CalendarPanel() {
       onTouchEnd={carousel ? undefined : handleTouchEnd}
     >
       <CalendarHeader onPrev={handlePrev} onNext={handleNext} onToday={handleToday} />
+      <SyncWarnings area="calendar" />
 
       {/* viewRef: target for the desktop slide, swipe area on phones */}
       <div
@@ -355,6 +365,8 @@ export function CalendarPanel() {
       </div>
 
       <EventForm />
+      <OwnCalendarEditorHost />
+      <CalendarShareHost />
       <EventDetail timeFormat={timeFormat} />
     </AnimatedDiv>
   );

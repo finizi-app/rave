@@ -6,7 +6,7 @@ import type { JobFailure } from "./JobFailure";
  */
 export type TagJob = { id: string, 
 /**
- * `archive_folder` | `merge` | `restore`
+ * `archive_folder` | `merge` | `restore` | `bulk:<action>` (see `crate::bulk_jobs`)
  */
 kind: string, 
 /**
@@ -32,4 +32,17 @@ current: string | null,
 /**
  * Why the job stopped (`failed`); it can be resumed.
  */
-error: string | null, failures: Array<JobFailure>, cancel_requested: boolean, created_at: string, finished_at: string | null, };
+error: string | null, failures: Array<JobFailure>, cancel_requested: boolean, created_at: string, finished_at: string | null, 
+/**
+ * A bulk move that has ended and can be moved back (`POST /api/tag-jobs/{id}/undo`).
+ */
+undoable: boolean, 
+/**
+ * A bulk move: messages its undo would move back, of `moved`. Fewer
+ * when the server did not say where some of them went (no COPYUID).
+ */
+undo_count: number, 
+/**
+ * A bulk move: messages it moved.
+ */
+moved: number, };

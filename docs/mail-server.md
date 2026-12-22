@@ -8,10 +8,11 @@ its own: people sign in with their normal mail login.
 |---|---|---|
 | IMAP `IDLE` | New mail in the open folder within a second | Checked every 30 s |
 | IMAP `NOTIFY` (RFC 5465) | New mail in *every* folder at once (mail that server filters file into a folder shows up immediately) | Other folders are checked every 30 s |
-| Full-text search (FTS) | Search also finds mail Rave has not indexed yet, and words inside attachments (unless Rave reads them itself with `TIKA_URL`) | Rave's own index only (it fills in the background) |
+| Full-text search (FTS) | Search also finds mail Rave has not indexed yet, and words inside attachments (Rave reads them itself) | Rave's own index only (it fills in the background) |
 | ManageSieve | Filters and the vacation responder run on the server, also when no Rave window is open | Rules are kept in Rave and applied while Rave is watching the mailbox |
 | Special-use folders (`\Sent`, `\Drafts`, `\Junk`, `\Trash`, `\Archive`) | Rave finds them whatever they are called | Common names are guessed |
 | LMTP | Mail fetched from other accounts is delivered like incoming mail (Sieve, quota, duplicates) | It is appended to Inbox / Junk without server-side filters |
+| ACL + shared namespace (bundled Dovecot) | [Shared mailboxes](shared-mailboxes.md) | No shared mailboxes |
 
 ## Dovecot 2.4
 
@@ -33,11 +34,11 @@ namespace inbox {
 }
 ```
 
-### Full-text search (flatcurve), with attachments through Apache Tika
+### Full-text search (flatcurve)
 
-Optional with Rave: with `TIKA_URL` set, Rave indexes attachment contents itself and stops asking
+Optional with Rave: Rave indexes attachment contents itself and stops asking
 the server once its own index covers the mailbox (`SERVER_SEARCH=auto`).
-[attachment-search.md](attachment-search.md) explains how to switch Dovecot's FTS off then, and
+[search.md](search.md) explains how to switch Dovecot's FTS off then, and
 what other mail programs lose. Keep it if they rely on server-side search.
 
 ```
@@ -56,13 +57,6 @@ language_filters = normalizer-icu snowball stopwords
 
 fts flatcurve {
 }
-
-# Optional: text from PDFs, Office documents etc. (a Tika server, e.g. the
-# apache/tika Docker image on port 9998)
-fts_decoder_driver = tika
-fts_decoder_tika {
-  url = http://tika.example.internal:9998/tika/
-}
 ```
 
 Build the index for existing mail once (it then stays up to date by itself):
@@ -71,7 +65,7 @@ Build the index for existing mail once (it then stays up to date by itself):
 doveadm index -A -q '*'
 ```
 
-To rebuild after adding Tika, remove the old index first: `doveadm fts flatcurve remove -A '*'`.
+To rebuild it from scratch, remove the old index first: `doveadm fts flatcurve remove -A '*'`.
 
 ### ManageSieve
 
@@ -112,6 +106,48 @@ the move with IMAPSieve, for example to pipe the message to `rspamc learn_spam` 
 `learn_ham` when it is moved out of Junk again). See the
 [Dovecot IMAPSieve documentation](https://doc.dovecot.org/main/core/plugins/imap_sieve.html).
 With `RSPAMD_URL` set, Rave trains Rspamd itself (spam and ham).
+
+### Shared mailboxes
+
+[Shared mailboxes](shared-mailboxes.md) use Dovecot's `acl` plugin and a `shared/` namespace.
+The bundled server (Docker stack, all-in-one image, LXC install) is set up for them; Rave sets
+every right itself with `doveadm acl`, per user. With one mail path for every user (a
+`MAIL_HOME` or `MAIL_PATH` without the user in it) the stack leaves them off, and so do the
+stack and `rave-admin migrate` while a user has a folder of their own named `shared` (the
+namespace would hide it): the log names the Maildir; rename the folder and restart Dovecot (or
+run `rave-admin migrate` again). From then on Rave does not let anyone name a folder `shared`.
+When a member's rights shrink (removed, or *Read and send* → *Read*), Rave closes their open
+IMAP connections with `doveadm kick`. What the stack writes:
+
+```
+mail_plugins {
+  acl = yes
+}
+acl_driver = vfile
+namespace shared {
+  type = shared
+  separator = /
+  prefix = shared/$user/
+  mail_path = %{owner_home}/Maildir
+  subscriptions = no
+  list = children
+}
+acl_sharing_map {
+  dict file {
+    path = /srv/vmail/.rave/acl-sharing.db
+  }
+}
+# A member's IMAP process looks up the owner's home; it needs the uid to.
+userdb passwd-file {
+  fields {
+    uid = 1000
+    gid = 1000
+  }
+}
+```
+
+With the `fs` layout (`MAIL_INBOX_DIR`), the namespace also needs
+`mail_inbox_path = %{owner_home}/Maildir/<inbox dir>`.
 
 ## Other servers
 

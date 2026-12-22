@@ -17,325 +17,86 @@
     use crate::smtp::client::SmtpError;
     use crate::smtp::client::mock::MockSmtpClient;
 
-    /// Helper: create a test AppConfig with the given static dir.
-    fn test_config(static_dir: &str) -> Arc<AppConfig> {
-        Arc::new(AppConfig {
+    /// Helper: the settings the route tests start from: the defaults
+    /// (`AppConfig::test_defaults`) with what these tests were written against.
+    fn base_test_config(static_dir: &str, data_dir: &str) -> AppConfig {
+        AppConfig {
             host: "127.0.0.1".to_string(),
             port: 3100,
-            imap_host: None,
-            imap_port: 993,
-            smtp_host: None,
-            smtp_port: 587,
-            tls_enabled: true,
-            tls_ca_cert_path: None,
-            imap_connect_host: None,
-            smtp_connect_host: None,
-            mail_webhook_url: None,
-            mail_webhook_secret: None,
-            data_dir: "/tmp/rav-test".to_string(),
-            session_timeout_hours: 24,
+            data_dir: data_dir.to_string(),
             static_dir: static_dir.to_string(),
-            environment: "development".to_string(),
-            base_path: None,
             allow_custom_mail_servers: true,
-            custom_servers_allow_plain_imap: false,
-            rspamd_url: None,
-            link_proxy_enabled: false,
-            image_proxy_enabled: false,
             avatars_enabled: false,
-            csp_enabled: true,
-            session_persist: false,
-            background_watch: true,
-            image_prefetch_days: 14,
             push_subject: String::new(),
-            native_push_relay: None,
-            google_client_id: None,
-            google_client_secret: None,
-            google_redirect_uri: None,
-            pgp_enabled: true,
-            webauthn_rp_id: None,
-            webauthn_rp_origin: None,
-            trusted_proxies: String::new(),
-            client_ip_header: String::new(),
-            sieve_host: None,
-            sieve_port: 4190,
-            sieve_script: None,
-            db_pool_max_connections_per_user: 4,
-            db_pool_idle_timeout_secs: 600,
-            db_pool_max_users: 500,
-            password_change_command: None,
-            password_min_length: 8,
-            password_change_timeout_secs: 10,
-            user_directory_command: None,
-            rave_admins: String::new(),
-            rave_admin_require_2fa: true,
-            doveadm_api_url: None,
-            doveadm_api_key_file: None,
-            doveadm_api_key: None,
-            user_delete_grace_days: 30,
-            login_case: "exact".to_string(),
-            login_require_address: false,
-            fetch_accounts_enabled: true,
-            fetch_allowed_ports: "993,143".to_string(),
-            fetch_allow_private_hosts: false,
-            fetch_max_message_mb: 50,
-            fetch_max_accounts: 10,
-            fetch_import_daily_mb: 2048,
-            fetch_max_parallel_downloads: 4,
-            fetch_allow_plain_imap: false,
-            calendar_allowed_private_hosts: String::new(),
-            webhooks_enabled: true,
-            webhook_allowed_private_hosts: String::new(),
-            lmtp_host: None,
-            lmtp_port: 24,
-            lmtp_recipient: "{login}".to_string(),
-            mail_proxy_login: String::new(),
-            mail_proxy_user: String::new(),
-            microsoft_client_id: None,
-            microsoft_client_secret: None,
-            microsoft_redirect_uri: None,
-            microsoft_tenant: None,
-            tika_url: None,
-            tika_max_bytes: 20 * 1024 * 1024,
-            tika_timeout_secs: None,
-            tika_content_types: None,
-            tika_ocr: false,
-            tika_min_image_bytes: 30 * 1024,
-            tika_generation: 0,
-            office_converter_url: None,
-            office_preview_max_mb: 25,
-            office_preview_timeout_secs: 60,
-            office_preview_cache_mb: 500,
-            office_preview_concurrency: 2,
-            office_preview_cache_only: false,
-            server_search: "auto".into(),
-            body_cache_days: "30".into(),
-            body_cache_recent_open_days: 14,
-            body_cache_vacuum_hours: "2-5".into(),
-            demo: Default::default(),
-            cookie_secure: "auto".to_string(),
-            first_admin: Default::default(),
-            identity_smtp_enabled: true,
-            mcp_enabled: true,
+            ocr_enabled: false,
+            files_public_links: true,
+            mcp_oauth_enabled: true,
+            ..AppConfig::test_defaults()
+        }
+    }
+
+    /// Helper: the data directory of the services and configs a test does
+    /// not point at a directory of its own: one per test process, removed
+    /// when the process exits, so no test writes to a fixed shared path.
+    fn shared_data_dir() -> &'static str {
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        extern "C" fn remove() {
+            if let Some(dir) = DIR.get() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        DIR.get_or_init(|| {
+            let dir = tempfile::Builder::new().prefix("rav-test-").tempdir().expect("shared test data dir").keep();
+            // SAFETY: registers a plain function without arguments; it only
+            // reads the OnceLock set here.
+            unsafe { libc::atexit(remove) };
+            dir
         })
+        .to_str()
+        .expect("utf-8 temp dir")
+    }
+
+    /// Helper: create a test AppConfig with the given static dir.
+    fn test_config(static_dir: &str) -> Arc<AppConfig> {
+        Arc::new(base_test_config(static_dir, shared_data_dir()))
     }
 
     /// Helper: create a test AppConfig with IMAP host configured and a custom data dir.
     fn test_config_with_imap(static_dir: &str, data_dir: &str) -> Arc<AppConfig> {
         Arc::new(AppConfig {
-            host: "127.0.0.1".to_string(),
-            port: 3100,
             imap_host: Some("imap.example.com".to_string()),
-            imap_port: 993,
-            smtp_host: None,
-            smtp_port: 587,
-            tls_enabled: true,
-            tls_ca_cert_path: None,
-            imap_connect_host: None,
-            smtp_connect_host: None,
-            mail_webhook_url: None,
-            mail_webhook_secret: None,
-            data_dir: data_dir.to_string(),
-            session_timeout_hours: 24,
-            static_dir: static_dir.to_string(),
-            environment: "development".to_string(),
-            base_path: None,
-            allow_custom_mail_servers: true,
-            custom_servers_allow_plain_imap: false,
-            rspamd_url: None,
-            link_proxy_enabled: false,
-            image_proxy_enabled: false,
-            avatars_enabled: false,
-            csp_enabled: true,
-            session_persist: false,
-            background_watch: true,
-            image_prefetch_days: 14,
-            push_subject: String::new(),
-            native_push_relay: None,
-            google_client_id: None,
-            google_client_secret: None,
-            google_redirect_uri: None,
-            pgp_enabled: true,
-            webauthn_rp_id: None,
-            webauthn_rp_origin: None,
-            trusted_proxies: String::new(),
-            client_ip_header: String::new(),
-            sieve_host: None,
-            sieve_port: 4190,
-            sieve_script: None,
-            db_pool_max_connections_per_user: 4,
-            db_pool_idle_timeout_secs: 600,
-            db_pool_max_users: 500,
-            password_change_command: None,
-            password_min_length: 8,
-            password_change_timeout_secs: 10,
-            user_directory_command: None,
-            rave_admins: String::new(),
-            rave_admin_require_2fa: true,
-            doveadm_api_url: None,
-            doveadm_api_key_file: None,
-            doveadm_api_key: None,
-            user_delete_grace_days: 30,
-            login_case: "exact".to_string(),
-            login_require_address: false,
-            fetch_accounts_enabled: true,
-            fetch_allowed_ports: "993,143".to_string(),
-            fetch_allow_private_hosts: false,
-            fetch_max_message_mb: 50,
-            fetch_max_accounts: 10,
-            fetch_import_daily_mb: 2048,
-            fetch_max_parallel_downloads: 4,
-            fetch_allow_plain_imap: false,
-            calendar_allowed_private_hosts: String::new(),
-            webhooks_enabled: true,
-            webhook_allowed_private_hosts: String::new(),
-            lmtp_host: None,
-            lmtp_port: 24,
-            lmtp_recipient: "{login}".to_string(),
-            mail_proxy_login: String::new(),
-            mail_proxy_user: String::new(),
-            microsoft_client_id: None,
-            microsoft_client_secret: None,
-            microsoft_redirect_uri: None,
-            microsoft_tenant: None,
-            tika_url: None,
-            tika_max_bytes: 20 * 1024 * 1024,
-            tika_timeout_secs: None,
-            tika_content_types: None,
-            tika_ocr: false,
-            tika_min_image_bytes: 30 * 1024,
-            tika_generation: 0,
-            office_converter_url: None,
-            office_preview_max_mb: 25,
-            office_preview_timeout_secs: 60,
-            office_preview_cache_mb: 500,
-            office_preview_concurrency: 2,
-            office_preview_cache_only: false,
-            server_search: "auto".into(),
-            body_cache_days: "30".into(),
-            body_cache_recent_open_days: 14,
-            body_cache_vacuum_hours: "2-5".into(),
-            demo: Default::default(),
-            cookie_secure: "auto".to_string(),
-            first_admin: Default::default(),
-            identity_smtp_enabled: true,
-            mcp_enabled: true,
+            ..base_test_config(static_dir, data_dir)
         })
     }
 
     /// Helper: create a test AppConfig with IMAP + SMTP hosts configured.
     fn test_config_with_smtp(static_dir: &str, data_dir: &str) -> Arc<AppConfig> {
         Arc::new(AppConfig {
-            host: "127.0.0.1".to_string(),
             port: 3001,
             imap_host: Some("imap.example.com".to_string()),
-            imap_port: 993,
             smtp_host: Some("smtp.example.com".to_string()),
-            smtp_port: 587,
-            tls_enabled: true,
-            tls_ca_cert_path: None,
-            imap_connect_host: None,
-            smtp_connect_host: None,
-            mail_webhook_url: None,
-            mail_webhook_secret: None,
-            data_dir: data_dir.to_string(),
-            session_timeout_hours: 24,
-            static_dir: static_dir.to_string(),
-            environment: "development".to_string(),
-            base_path: None,
-            allow_custom_mail_servers: true,
-            custom_servers_allow_plain_imap: false,
-            rspamd_url: None,
-            link_proxy_enabled: false,
-            image_proxy_enabled: false,
-            avatars_enabled: false,
-            csp_enabled: true,
-            session_persist: false,
-            background_watch: true,
-            image_prefetch_days: 14,
-            push_subject: String::new(),
-            native_push_relay: None,
-            google_client_id: None,
-            google_client_secret: None,
-            google_redirect_uri: None,
-            pgp_enabled: true,
-            webauthn_rp_id: None,
-            webauthn_rp_origin: None,
-            trusted_proxies: String::new(),
-            client_ip_header: String::new(),
-            sieve_host: None,
-            sieve_port: 4190,
-            sieve_script: None,
-            db_pool_max_connections_per_user: 4,
-            db_pool_idle_timeout_secs: 600,
-            db_pool_max_users: 500,
-            password_change_command: None,
-            password_min_length: 8,
-            password_change_timeout_secs: 10,
-            user_directory_command: None,
-            rave_admins: String::new(),
-            rave_admin_require_2fa: true,
-            doveadm_api_url: None,
-            doveadm_api_key_file: None,
-            doveadm_api_key: None,
-            user_delete_grace_days: 30,
-            login_case: "exact".to_string(),
-            login_require_address: false,
-            fetch_accounts_enabled: true,
-            fetch_allowed_ports: "993,143".to_string(),
-            fetch_allow_private_hosts: false,
-            fetch_max_message_mb: 50,
-            fetch_max_accounts: 10,
-            fetch_import_daily_mb: 2048,
-            fetch_max_parallel_downloads: 4,
-            fetch_allow_plain_imap: false,
-            calendar_allowed_private_hosts: String::new(),
-            webhooks_enabled: true,
-            webhook_allowed_private_hosts: String::new(),
-            lmtp_host: None,
-            lmtp_port: 24,
-            lmtp_recipient: "{login}".to_string(),
-            mail_proxy_login: String::new(),
-            mail_proxy_user: String::new(),
-            microsoft_client_id: None,
-            microsoft_client_secret: None,
-            microsoft_redirect_uri: None,
-            microsoft_tenant: None,
-            tika_url: None,
-            tika_max_bytes: 20 * 1024 * 1024,
-            tika_timeout_secs: None,
-            tika_content_types: None,
-            tika_ocr: false,
-            tika_min_image_bytes: 30 * 1024,
-            tika_generation: 0,
-            office_converter_url: None,
-            office_preview_max_mb: 25,
-            office_preview_timeout_secs: 60,
-            office_preview_cache_mb: 500,
-            office_preview_concurrency: 2,
-            office_preview_cache_only: false,
-            server_search: "auto".into(),
-            body_cache_days: "30".into(),
-            body_cache_recent_open_days: 14,
-            body_cache_vacuum_hours: "2-5".into(),
-            demo: Default::default(),
-            cookie_secure: "auto".to_string(),
-            first_admin: Default::default(),
-            identity_smtp_enabled: true,
-            mcp_enabled: true,
+            ..base_test_config(static_dir, data_dir)
         })
     }
 
     /// Helper: a MailTransport with system CA roots whose connect address,
-    /// 127.0.0.1, stands in for the test configs' imap.example.com and smtp.example.com.
-    fn test_transport() -> Arc<crate::mail_transport::MailTransport> {
+    /// 127.0.0.1, stands in for `config`'s IMAP and SMTP hosts. The configured
+    /// server's host, port and TLS settings follow `config` so those always
+    /// match it, whatever port and TLS setting a test config uses.
+    fn test_transport_for(config: &AppConfig) -> Arc<crate::mail_transport::MailTransport> {
         Arc::new(crate::mail_transport::MailTransport {
             imap_connector: async_native_tls::TlsConnector::new(),
             imap_connect_host: "127.0.0.1".to_string(),
             smtp_connect_host: "127.0.0.1".to_string(),
             smtp_tls_params: None,
-            imap_host: Some("imap.example.com".to_string()),
-            smtp_host: Some("smtp.example.com".to_string()),
+            imap_host: config.imap_host.clone(),
+            imap_port: config.imap_port,
+            imap_tls: config.tls_enabled,
+            smtp_host: config.smtp_host.clone().or_else(|| config.imap_host.clone()),
+            smtp_port: config.smtp_port,
+            smtp_tls: config.tls_enabled,
+            allow_private_hosts: config.fetch_allow_private_hosts,
+            imap_allowed_ports: crate::config::parse_ports(&config.fetch_allowed_ports),
         })
     }
 
@@ -435,10 +196,13 @@
         Arc::new(crate::realtime::idle::IdleManager::new())
     }
 
-    /// Helper: create an in-memory MfaCrypto using a fixed test key.
+    /// Helper: an MfaCrypto with a new key.
     fn test_mfa_crypto() -> Arc<crate::mfa::crypto::MfaCrypto> {
+        // A directory of its own: one shared by the tests running at once
+        // raced on creating the key file.
+        let dir = TempDir::new().expect("temp dir for the MFA key");
         Arc::new(
-            crate::mfa::crypto::MfaCrypto::from_data_dir("/tmp/rav-test-mfa")
+            crate::mfa::crypto::MfaCrypto::from_data_dir(dir.path().to_str().unwrap())
                 .expect("test MfaCrypto"),
         )
     }
@@ -446,242 +210,51 @@
     /// Helper: create a PasskeyService with WebAuthn enabled (localhost RP).
     fn test_passkey_service_with_webauthn() -> Arc<PasskeyService> {
         Arc::new(PasskeyService::from_config(&AppConfig {
-            host: "127.0.0.1".to_string(),
-            port: 3100,
-            imap_host: None,
-            imap_port: 993,
-            smtp_host: None,
-            smtp_port: 587,
             tls_enabled: false,
-            tls_ca_cert_path: None,
-            imap_connect_host: None,
-            smtp_connect_host: None,
-            mail_webhook_url: None,
-            mail_webhook_secret: None,
-            data_dir: "/tmp/rav-test".to_string(),
-            session_timeout_hours: 24,
-            static_dir: "/tmp".to_string(),
-            environment: "development".to_string(),
-            base_path: None,
-            allow_custom_mail_servers: true,
-            custom_servers_allow_plain_imap: false,
-            rspamd_url: None,
-            link_proxy_enabled: false,
-            image_proxy_enabled: false,
-            avatars_enabled: false,
-            csp_enabled: true,
-            session_persist: false,
-            background_watch: true,
-            image_prefetch_days: 14,
-            push_subject: String::new(),
-            native_push_relay: None,
-            google_client_id: None,
-            google_client_secret: None,
-            google_redirect_uri: None,
-            pgp_enabled: true,
             webauthn_rp_id: Some("localhost".to_string()),
             webauthn_rp_origin: Some("http://localhost:3100".to_string()),
-            trusted_proxies: String::new(),
-            client_ip_header: String::new(),
-            sieve_host: None,
-            sieve_port: 4190,
-            sieve_script: None,
-            db_pool_max_connections_per_user: 4,
-            db_pool_idle_timeout_secs: 600,
-            db_pool_max_users: 500,
-            password_change_command: None,
-            password_min_length: 8,
-            password_change_timeout_secs: 10,
-            user_directory_command: None,
-            rave_admins: String::new(),
-            rave_admin_require_2fa: true,
-            doveadm_api_url: None,
-            doveadm_api_key_file: None,
-            doveadm_api_key: None,
-            user_delete_grace_days: 30,
-            login_case: "exact".to_string(),
-            login_require_address: false,
-            fetch_accounts_enabled: true,
-            fetch_allowed_ports: "993,143".to_string(),
-            fetch_allow_private_hosts: false,
-            fetch_max_message_mb: 50,
-            fetch_max_accounts: 10,
-            fetch_import_daily_mb: 2048,
-            fetch_max_parallel_downloads: 4,
-            fetch_allow_plain_imap: false,
-            calendar_allowed_private_hosts: String::new(),
-            webhooks_enabled: true,
-            webhook_allowed_private_hosts: String::new(),
-            lmtp_host: None,
-            lmtp_port: 24,
-            lmtp_recipient: "{login}".to_string(),
-            mail_proxy_login: String::new(),
-            mail_proxy_user: String::new(),
-            microsoft_client_id: None,
-            microsoft_client_secret: None,
-            microsoft_redirect_uri: None,
-            microsoft_tenant: None,
-            tika_url: None,
-            tika_max_bytes: 20 * 1024 * 1024,
-            tika_timeout_secs: None,
-            tika_content_types: None,
-            tika_ocr: false,
-            tika_min_image_bytes: 30 * 1024,
-            tika_generation: 0,
-            office_converter_url: None,
-            office_preview_max_mb: 25,
-            office_preview_timeout_secs: 60,
-            office_preview_cache_mb: 500,
-            office_preview_concurrency: 2,
-            office_preview_cache_only: false,
-            server_search: "auto".into(),
-            body_cache_days: "30".into(),
-            body_cache_recent_open_days: 14,
-            body_cache_vacuum_hours: "2-5".into(),
-            demo: Default::default(),
-            cookie_secure: "auto".to_string(),
-            first_admin: Default::default(),
-            identity_smtp_enabled: true,
-            mcp_enabled: true,
+            ..base_test_config("/tmp", shared_data_dir())
         }).expect("test PasskeyService with WebAuthn"))
     }
 
     /// Helper: create a PasskeyService with WebAuthn disabled (no RP configured).
     fn test_passkey_service() -> Arc<PasskeyService> {
         Arc::new(PasskeyService::from_config(&AppConfig {
-            host: "127.0.0.1".to_string(),
-            port: 3100,
-            imap_host: None,
-            imap_port: 993,
-            smtp_host: None,
-            smtp_port: 587,
             tls_enabled: false,
-            tls_ca_cert_path: None,
-            imap_connect_host: None,
-            smtp_connect_host: None,
-            mail_webhook_url: None,
-            mail_webhook_secret: None,
-            data_dir: "/tmp/rav-test".to_string(),
-            session_timeout_hours: 24,
-            static_dir: "/tmp".to_string(),
-            environment: "development".to_string(),
-            base_path: None,
-            allow_custom_mail_servers: true,
-            custom_servers_allow_plain_imap: false,
-            rspamd_url: None,
-            link_proxy_enabled: false,
-            image_proxy_enabled: false,
-            avatars_enabled: false,
-            csp_enabled: true,
-            session_persist: false,
-            background_watch: true,
-            image_prefetch_days: 14,
-            push_subject: String::new(),
-            native_push_relay: None,
-            google_client_id: None,
-            google_client_secret: None,
-            google_redirect_uri: None,
-            pgp_enabled: true,
-            webauthn_rp_id: None,
-            webauthn_rp_origin: None,
-            trusted_proxies: String::new(),
-            client_ip_header: String::new(),
-            sieve_host: None,
-            sieve_port: 4190,
-            sieve_script: None,
-            db_pool_max_connections_per_user: 4,
-            db_pool_idle_timeout_secs: 600,
-            db_pool_max_users: 500,
-            password_change_command: None,
-            password_min_length: 8,
-            password_change_timeout_secs: 10,
-            user_directory_command: None,
-            rave_admins: String::new(),
-            rave_admin_require_2fa: true,
-            doveadm_api_url: None,
-            doveadm_api_key_file: None,
-            doveadm_api_key: None,
-            user_delete_grace_days: 30,
-            login_case: "exact".to_string(),
-            login_require_address: false,
-            fetch_accounts_enabled: true,
-            fetch_allowed_ports: "993,143".to_string(),
-            fetch_allow_private_hosts: false,
-            fetch_max_message_mb: 50,
-            fetch_max_accounts: 10,
-            fetch_import_daily_mb: 2048,
-            fetch_max_parallel_downloads: 4,
-            fetch_allow_plain_imap: false,
-            calendar_allowed_private_hosts: String::new(),
-            webhooks_enabled: true,
-            webhook_allowed_private_hosts: String::new(),
-            lmtp_host: None,
-            lmtp_port: 24,
-            lmtp_recipient: "{login}".to_string(),
-            mail_proxy_login: String::new(),
-            mail_proxy_user: String::new(),
-            microsoft_client_id: None,
-            microsoft_client_secret: None,
-            microsoft_redirect_uri: None,
-            microsoft_tenant: None,
-            tika_url: None,
-            tika_max_bytes: 20 * 1024 * 1024,
-            tika_timeout_secs: None,
-            tika_content_types: None,
-            tika_ocr: false,
-            tika_min_image_bytes: 30 * 1024,
-            tika_generation: 0,
-            office_converter_url: None,
-            office_preview_max_mb: 25,
-            office_preview_timeout_secs: 60,
-            office_preview_cache_mb: 500,
-            office_preview_concurrency: 2,
-            office_preview_cache_only: false,
-            server_search: "auto".into(),
-            body_cache_days: "30".into(),
-            body_cache_recent_open_days: 14,
-            body_cache_vacuum_hours: "2-5".into(),
-            demo: Default::default(),
-            cookie_secure: "auto".to_string(),
-            first_admin: Default::default(),
-            identity_smtp_enabled: true,
-            mcp_enabled: true,
+            ..base_test_config("/tmp", shared_data_dir())
         }).expect("test PasskeyService"))
     }
 
     /// Helper: build a default AppServices for tests using the given static dir.
     /// Override individual fields with struct update syntax for custom behaviour.
     fn test_services(static_dir: &str) -> AppServices {
-        let db_pool_manager = Arc::new(crate::db::pool::DbPoolManager::new(
-            "/tmp/rav-test".to_string(),
-            4,
-            std::time::Duration::from_secs(600),
-            500,
-        ));
+        let db_pool_manager = test_db_pool_manager(shared_data_dir());
+        let config = test_config(static_dir);
+        let transport = test_transport_for(&config);
         AppServices {
-            config: test_config(static_dir),
-            transport: test_transport(),
+            config: config.clone(),
+            transport: transport.clone(),
             store: test_store(),
             imap_client: test_imap_client(),
             smtp_client: test_smtp_client(),
             http_client: test_http_client(),
-            search_engine: test_search_engine("/tmp/rav-test"),
+            search_engine: test_search_engine(shared_data_dir()),
             event_bus: test_event_bus(),
             idle_manager: test_idle_manager(),
             sync_worker_manager: Arc::new(crate::realtime::worker::SyncWorkerManager::new(
-                test_config(static_dir),
+                config.clone(),
                 test_imap_client(),
                 test_event_bus(),
-                test_search_engine("/tmp/rav-test"),
+                test_search_engine(shared_data_dir()),
                 test_smtp_client(),
-                test_transport(),
+                transport.clone(),
                 db_pool_manager.clone(),
             )),
             outbox_worker_manager: Arc::new(crate::realtime::outbox_worker::OutboxWorkerManager::new(
-                test_config(static_dir),
+                config.clone(),
                 test_imap_client(),
                 test_smtp_client(),
-                test_transport(),
+                transport,
                 test_event_bus(),
                 db_pool_manager.clone(),
             )),
@@ -695,6 +268,86 @@
             admin: Default::default(),
             office_preview: None,
             mcp: Default::default(),
+        }
+    }
+
+    /// The route tests' common setup: data and static directories of their
+    /// own, the config (`test_config_with_imap` and the test's changes), the
+    /// user signed in to a session store, their database provisioned, and
+    /// the services pointed at the data directory. Modules seed fixtures
+    /// through `data`/`hash` and build the router from `services`.
+    struct TestEnv {
+        data_dir: TempDir,
+        static_dir: TempDir,
+        /// `data_dir` as a string.
+        data: String,
+        hash: String,
+        /// (browser id, account id, session token) of the user's session.
+        auth: (String, String, String),
+        services: AppServices,
+    }
+
+    struct TestEnvBuilder {
+        data_dir: TempDir,
+        static_dir: TempDir,
+        data: String,
+        login: String,
+        config: AppConfig,
+        imap: Arc<dyn ImapClient>,
+    }
+
+    impl TestEnv {
+        /// A setup for `login`; change it with the builder's methods.
+        fn builder(login: &str) -> TestEnvBuilder {
+            let data_dir = TempDir::new().expect("data dir");
+            let static_dir = setup_static_dir();
+            let data = data_dir.path().to_str().unwrap().to_string();
+            let config = (*test_config_with_imap(static_dir.path().to_str().unwrap(), &data)).clone();
+            TestEnvBuilder { data_dir, static_dir, data, login: login.to_string(), config, imap: test_imap_client() }
+        }
+
+        /// Request headers that carry the user's session.
+        fn auth_headers(&self) -> Vec<(&'static str, String)> {
+            auth_headers(&self.auth.0, &self.auth.1, &self.auth.2)
+        }
+
+        /// Another user beside `login`: their database provisioned and a
+        /// session in the same store. Returns (session, user hash).
+        fn add_user(&self, login: &str) -> ((String, String, String), String) {
+            let hash = crate::auth::user_data::hash_email(login);
+            provision_user_db(&self.data, &hash);
+            (setup_test_account(&self.services.store, login), hash)
+        }
+    }
+
+    impl TestEnvBuilder {
+        fn config(mut self, change: impl FnOnce(&mut AppConfig)) -> Self {
+            change(&mut self.config);
+            self
+        }
+
+        fn imap(mut self, imap: Arc<dyn ImapClient>) -> Self {
+            self.imap = imap;
+            self
+        }
+
+        fn build(self) -> TestEnv {
+            let TestEnvBuilder { data_dir, static_dir, data, login, config, imap } = self;
+            let store = test_store();
+            let auth = setup_test_account(&store, &login);
+            let hash = crate::auth::user_data::hash_email(&login);
+            provision_user_db(&data, &hash);
+            let config = Arc::new(config);
+            let services = AppServices {
+                transport: test_transport_for(&config),
+                config,
+                store,
+                imap_client: imap,
+                search_engine: test_search_engine(&data),
+                db_pool_manager: test_db_pool_manager(&data),
+                ..test_services("/tmp")
+            };
+            TestEnv { data_dir, static_dir, data, hash, auth, services }
         }
     }
 
@@ -819,6 +472,65 @@
             .to_bytes();
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("SPA"));
+    }
+
+    /// GET `uri` from a router over `dir`, with BASE_PATH `base` (if any).
+    async fn get_static(dir: &TempDir, base: Option<&str>, uri: &str) -> (StatusCode, Option<String>, String) {
+        let config = Arc::new(AppConfig {
+            base_path: base.map(str::to_string),
+            ..base_test_config(dir.path().to_str().unwrap(), shared_data_dir())
+        });
+        let app = create_router(AppServices { config, store: test_store(), ..test_services("/tmp") });
+        let response = app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let cache = response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, cache, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn missing_build_file_is_404_not_the_app_page() {
+        let dir = setup_static_dir();
+        fs::create_dir_all(dir.path().join("_next/static/chunks")).unwrap();
+        fs::write(dir.path().join("_next/static/chunks/present.js"), "console.log(1)").unwrap();
+        for base in [None, Some("/rave")] {
+            let p = base.unwrap_or("");
+            // A chunk an older build asked for: 404, and not kept as immutable.
+            let (status, cache, body) = get_static(&dir, base, &format!("{p}/_next/static/chunks/missing.js")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "base {base:?}");
+            assert!(!body.contains("SPA"));
+            assert_ne!(cache.as_deref(), Some("public, max-age=31536000, immutable"));
+            // Other assets, and anything else below /_next/.
+            for path in ["/_next/static/css/gone.css", "/_next/data/x", "/icon-gone.png", "/gone.txt"] {
+                let (status, _, _) = get_static(&dir, base, &format!("{p}{path}")).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path} with base {base:?}");
+            }
+            // A build file that is there is still served for good.
+            let (status, cache, _) = get_static(&dir, base, &format!("{p}/_next/static/chunks/present.js")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(cache.as_deref(), Some("public, max-age=31536000, immutable"));
+            // A page route the app handles still gets the app.
+            // (BASE_PATH's own root is the nesting's business, not the fallback's.)
+            let start: &[&str] = if base.is_some() { &[] } else { &["/"] };
+            for path in ["/settings", "/some/view"].iter().chain(start) {
+                let (status, _, body) = get_static(&dir, base, &format!("{p}{path}")).await;
+                assert_eq!(status, StatusCode::OK, "{path} with base {base:?}");
+                assert!(body.contains("SPA"), "{path} with base {base:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn asset_paths() {
+        for p in ["/_next/static/chunks/a.js", "/_next/x", "/a/b.CSS", "/x.js.map", "/manifest.webmanifest", "/f.woff2"] {
+            assert!(is_asset_path(p), "{p}");
+        }
+        for p in ["/", "/mail", "/settings/", "/onboarding.html", "/s/abc", "/contacts/a.b"] {
+            assert!(!is_asset_path(p), "{p}");
+        }
     }
 
     #[tokio::test]
@@ -1316,18 +1028,95 @@
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn get_folders_returns_200_with_folder_list() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+    async fn pgp_keyserver_lookup_off_and_bad_addresses() {
+        // PGP_KEYSERVERS=off: nobody is asked (no network), nothing found.
+        let t = TestEnv::builder("alice@example.com")
+            .config(|c| {
+                c.pgp_enabled = true;
+                c.pgp_keyservers = "off".into();
+            })
+            .build();
+        let ask = |uri: &'static str| {
+            let app = create_router(t.services.clone());
+            let mut req = Request::builder().uri(uri).header("x-requested-with", "XMLHttpRequest");
+            for (name, value) in t.auth_headers() {
+                req = req.header(name, value);
+            }
+            async move {
+                let response = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default())
+            }
+        };
+        let (status, json) = ask("/api/pgp/keyserver?email=bob%40example.com").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["found"], false);
+        assert!(json["public_key"].is_null() && json["source"].is_null());
+        for bad in ["/api/pgp/keyserver?email=bob", "/api/pgp/keyserver?email=a%20b%40example.com"] {
+            assert_eq!(ask(bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
 
-        // Provision user database.
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
+        // Without PGP the route is not there.
+        let t = TestEnv::builder("alice@example.com").config(|c| c.pgp_enabled = false).build();
+        let app = create_router(t.services.clone());
+        let mut req = Request::builder()
+            .uri("/api/pgp/keyserver?email=bob%40example.com")
+            .header("x-requested-with", "XMLHttpRequest");
+        for (name, value) in t.auth_headers() {
+            req = req.header(name, value);
+        }
+        let response = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pgp_keyserver_lookup_only_for_users_with_keys_and_cached() {
+        use crate::pgp_keyserver::{cache, Lookup};
+        // An address only this test uses, its key already in the shared
+        // cache: nothing here goes to the network.
+        let email = "keyserver-cache-test@example.com";
+        let key = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\ncached\n-----END PGP PUBLIC KEY BLOCK-----";
+        cache().put(email, &Lookup::Found { key: key.into(), source: "keys.openpgp.org" }, std::time::Instant::now());
+        let t = TestEnv::builder("alice@example.com")
+            .config(|c| {
+                c.pgp_enabled = true;
+                c.pgp_keyservers = "keys.openpgp.org".into();
+            })
+            .build();
+        let ask = || {
+            let app = create_router(t.services.clone());
+            let mut req = Request::builder()
+                .uri(format!("/api/pgp/keyserver?email={}", email.replace('@', "%40")))
+                .header("x-requested-with", "XMLHttpRequest");
+            for (name, value) in t.auth_headers() {
+                req = req.header(name, value);
+            }
+            async move {
+                let response = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        // No keys of her own: the key servers are not asked (nor the cache).
+        let json = ask().await;
+        assert_eq!(json["found"], false, "{json}");
+
+        // With a key: the cached answer.
+        let conn = test_open_db(&t.data, &t.hash);
+        crate::db::pgp::upsert_key(&conn, "k1", None, "FPR", "PUB", "PRIV").unwrap();
+        drop(conn);
+        let json = ask().await;
+        assert_eq!(json["found"], true, "{json}");
+        assert_eq!(json["public_key"], key);
+        assert_eq!(json["source"], "keys.openpgp.org");
+    }
+
+    #[tokio::test]
+    async fn get_folders_returns_200_with_folder_list() {
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
         let mock = MockImapClient::new().with_folders(vec![
             ImapFolder {
@@ -1342,7 +1131,7 @@
             },
         ]);
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri("/api/folders")
@@ -1421,22 +1210,54 @@
         assert_eq!(recent[0]["uid"], 1);
     }
 
+    /// The previews seed the folder's list, which counts conversations:
+    /// their count comes along (the folder's own counts messages, #84).
     #[tokio::test]
-    async fn get_folders_returns_503_when_imap_fails() {
+    async fn get_folders_counts_the_conversations_of_the_previews() {
         let static_dir = setup_static_dir();
         let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
+        let dir = data_dir.path().to_str().unwrap();
+        let config = test_config_with_imap(static_dir.path().to_str().unwrap(), dir);
         let store = test_store();
         let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
+        let user_hash = crate::auth::user_data::hash_email("alice@example.com");
+        provision_user_db(dir, &user_hash);
+
+        // Three messages: a question and its answer, and one on its own.
+        let conn = test_open_db(dir, &user_hash);
+        crate::db::folders::upsert_folder(&conn, UpsertFolderParams { name: "Sent", delimiter: None, parent: None, flags_csv: "\\Sent", is_subscribed: true, total_count: 3, unread_count: 0, uid_validity: 1, highest_modseq: 0 }).unwrap();
+        for (uid, mid, refs) in [(1, "<q@example.com>", None), (2, "<a@example.com>", Some("<q@example.com>")), (3, "<other@example.com>", None)] {
+            crate::db::messages::upsert_message(&conn, "Sent", uid, UpsertMessageParams { message_id: Some(mid), in_reply_to: refs, references_header: refs, subject: "Hello", from_address: "alice@example.com", from_name: "Alice", to_json: "[]", cc_json: "[]", date: "2024-01-01", date_epoch: i64::from(uid), flags_csv: "\\Seen", size: 0, has_attachments: false, snippet: "", reaction: None }).unwrap();
+        }
+        drop(conn);
+
+        let mock = MockImapClient::new().with_folders(vec![ImapFolder { name: "Sent".to_string(), delimiter: Some("/".to_string()), attributes: vec!["\\Sent".to_string()] }]);
+        let app = create_router(AppServices { config, store, imap_client: Arc::new(mock), search_engine: test_search_engine(dir), db_pool_manager: test_db_pool_manager(dir), ..test_services("/tmp") });
+
+        for (uri, threads) in [("/api/folders", serde_json::json!(2)), ("/api/folders?previews=false", serde_json::Value::Null)] {
+            let mut req = Request::builder().uri(uri).header("x-requested-with", "XMLHttpRequest");
+            for (name, value) in auth_headers(&browser_id, &account_id, &token) {
+                req = req.header(name, value);
+            }
+            let response = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let sent = &json["folders"][0];
+            assert_eq!(sent["total_count"], 3, "{uri}");
+            assert_eq!(sent["thread_total"], threads, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_folders_returns_503_when_imap_fails() {
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
         let mock = MockImapClient::new()
             .with_error(ImapError::ConnectionFailed(crate::error::ConnectError::Unreachable));
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri("/api/folders")
@@ -1478,18 +1299,10 @@
 
     #[tokio::test]
     async fn get_messages_returns_200_with_paginated_list() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
         let inbox_id = cipher.encrypt("INBOX");
-
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
 
         let mock = MockImapClient::new().with_headers(vec![
             ImapMessageHeader {
@@ -1512,7 +1325,7 @@
                 in_reply_to: None,
                 references: None,
                 cc: vec![],
-                reaction: None, fetched_from: None, delivered_to: vec![],
+                reaction: None, fetched_from: None, delivered_to: vec![], arrived: None,
             },
             ImapMessageHeader {
                 uid: 2,
@@ -1534,11 +1347,11 @@
                 in_reply_to: None,
                 references: None,
                 cc: vec![],
-                reaction: None, fetched_from: None, delivered_to: vec![],
+                reaction: None, fetched_from: None, delivered_to: vec![], arrived: None,
             },
         ]);
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri(format!("/api/folders/{inbox_id}/messages?page=0&per_page=50"))
@@ -1999,7 +1812,7 @@
             let fields = |name: &str, deliver_folder: Option<&str>| crate::db::fetch_accounts::AccountFields {
                 name: name.into(), host: "imap.example.com".into(), port: 993, security: "tls".into(), username: format!("{}@example.com", name.to_lowercase()),
                 auth: "password".into(), fetch_spam: false, enabled: true, apply_filters: false, cleanup_days: None, backfill_days: None,
-                local_login: "alice@example.com".into(), deliver_folder: deliver_folder.map(str::to_string),
+                local_login: "alice@example.com".into(), deliver_folder: deliver_folder.map(str::to_string), mirror_deletes: None,
             };
             let work = crate::db::fetch_accounts::insert_account(&conn, &fields("Work", None), b"x", 1).unwrap();
             let elsewhere = crate::db::fetch_accounts::insert_account(&conn, &fields("Lists", Some("Lists")), b"x", 1).unwrap();
@@ -2121,7 +1934,7 @@
             let fields = |name: &str, deliver_folder: Option<&str>| crate::db::fetch_accounts::AccountFields {
                 name: name.into(), host: "imap.example.com".into(), port: 993, security: "tls".into(), username: format!("{}@example.com", name.to_lowercase()),
                 auth: "password".into(), fetch_spam: false, enabled: true, apply_filters: false, cleanup_days: None, backfill_days: None,
-                local_login: "alice@example.com".into(), deliver_folder: deliver_folder.map(str::to_string),
+                local_login: "alice@example.com".into(), deliver_folder: deliver_folder.map(str::to_string), mirror_deletes: None,
             };
             let work = crate::db::fetch_accounts::insert_account(&conn, &fields("Work", None), b"x", 1).unwrap();
             crate::db::fetch_accounts::insert_account(&conn, &fields("Lists", Some("Lists")), b"x", 1).unwrap();
@@ -2143,7 +1956,7 @@
                 cc: vec![],
                 reaction: None,
                 fetched_from: fetched_from.map(str::to_string),
-                delivered_to: delivered_to.iter().map(|a| a.to_string()).collect(),
+                delivered_to: delivered_to.iter().map(|a| a.to_string()).collect(), arrived: None,
             };
             let headers = vec![
                 // Forwarded: Delivered-To names the account.
@@ -2215,6 +2028,23 @@
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (_, prefs) = t.call("GET", "/api/settings/display", None).await;
         assert_eq!(prefs["keyboard_shortcuts"], "thunderbird");
+
+        // The user's own keys, per set; a refused change says which setting.
+        assert_eq!(prefs["keyboard_shortcut_overrides"], serde_json::json!({}));
+        let (status, prefs) = t
+            .call(
+                "PUT",
+                "/api/settings/display",
+                Some(serde_json::json!({ "shortcut_overrides": { "preset": "thunderbird", "actions": { "archive": ["y"], "spam": [] } } })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(prefs["keyboard_shortcut_overrides"], serde_json::json!({ "thunderbird": { "archive": ["y"], "spam": [] } }));
+        let (status, body) = t
+            .call("PUT", "/api/settings/display", Some(serde_json::json!({ "shortcut_overrides": { "preset": "off", "actions": { "archive": ["y"] } } })))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "INVALID_SETTING", "{body}");
 
         // Quick filter chips: null = all (the default), "" = none, a subset;
         // an unknown chip is refused.
@@ -2303,7 +2133,7 @@
                 in_reply_to: None,
                 references: None,
                 cc: vec![],
-                reaction: None, fetched_from: None, delivered_to: vec![],
+                reaction: None, fetched_from: None, delivered_to: vec![], arrived: None,
             }])
             .with_bodies(vec![ImapMessageBody {
                 uid: 42,
@@ -2371,23 +2201,16 @@
 
     #[tokio::test]
     async fn update_flags_returns_200() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
         let inbox_id = cipher.encrypt("INBOX");
 
         let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
 
         // Seed a message in the cache.
         let conn = test_open_db(
-            data_dir.path().to_str().unwrap(),
+            t.data.as_str(),
             &user_hash,
         );
         crate::db::folders::upsert_folder(&conn, UpsertFolderParams { name: "INBOX", delimiter: None, parent: None, flags_csv: "", is_subscribed: true, total_count: 0, unread_count: 0, uid_validity: 0, highest_modseq: 0 })
@@ -2398,7 +2221,7 @@
 
         let mock = MockImapClient::new();
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .method("PATCH")
@@ -2662,6 +2485,14 @@
         data_dir: &TempDir,
         folder: &str,
     ) -> (axum::Router, crate::folder_cipher::FolderId, String, String, String, String) {
+        setup_bulk_test_messages_with(data_dir, folder, MockImapClient::new())
+    }
+
+    fn setup_bulk_test_messages_with(
+        data_dir: &TempDir,
+        folder: &str,
+        mock: MockImapClient,
+    ) -> (axum::Router, crate::folder_cipher::FolderId, String, String, String, String) {
         let static_dir = setup_static_dir();
         let config = test_config_with_imap(
             static_dir.path().to_str().unwrap(),
@@ -2684,7 +2515,6 @@
         .unwrap();
         drop(conn);
 
-        let mock = MockImapClient::new();
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
         let app = create_router(AppServices {
             config,
@@ -2916,6 +2746,56 @@
             needle_hits(data_dir.path().to_str().unwrap(), &user_hash),
             vec![("INBOX".to_string(), 2)]
         );
+    }
+
+    #[tokio::test]
+    async fn bulk_move_messages_reports_uids_the_server_no_longer_has() {
+        // The server moved only uid 1 (COPYUID 1 -> 7); uid 2 was still in the
+        // cache but gone from the server: not found, and its row is dropped.
+        let data_dir = TempDir::new().unwrap();
+        let (app, inbox_id, browser_id, account_id, token, user_hash) =
+            setup_bulk_test_messages_with(&data_dir, "INBOX", MockImapClient::new().with_copyuid(vec![(1, 7)]));
+        let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
+        let trash_id = cipher.encrypt("Trash");
+        let body = format!(r#"{{"from_folder":"{inbox_id}","to_folder":"{trash_id}","uids":[1,2]}}"#);
+        let (status, json) = post_json(app, "/api/messages/move/bulk", body, (&browser_id, &account_id, &token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["failed_uids"], serde_json::json!([2]));
+        let conn = test_open_db(data_dir.path().to_str().unwrap(), &user_hash);
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE folder='INBOX'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn conversation_uids_resolve_a_rows_whole_conversation_in_the_list() {
+        let data_dir = TempDir::new().unwrap();
+        let (app, folder_id, browser_id, account_id, token, user_hash) = setup_bulk_test_messages(&data_dir, "Homelab");
+        let conn = test_open_db(data_dir.path().to_str().unwrap(), &user_hash);
+        // uids 1 and 2 are messages of their own; 10..=14 one conversation of alerts.
+        for uid in 10..=14u32 {
+            let mid = format!("<alert{uid}@example.com>");
+            crate::db::messages::upsert_message(&conn, "Homelab", uid, UpsertMessageParams { message_id: Some(&mid), in_reply_to: Some("<alerts@example.com>"), references_header: Some("<alerts@example.com>"), subject: "Alert", from_address: "a@b.com", from_name: "A", to_json: "[]", cc_json: "[]", date: "", date_epoch: i64::from(uid), flags_csv: if uid == 14 { "" } else { "\\Seen" }, size: 0, has_attachments: false, snippet: "", reaction: None })
+                .unwrap();
+        }
+        drop(conn);
+        let auth = (browser_id.as_str(), account_id.as_str(), token.as_str());
+        let uri = format!("/api/messages/{folder_id}/conversations");
+
+        let (status, json) = post_json(app.clone(), &uri, r#"{"uids":[14,1,99]}"#.into(), auth).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut uids: Vec<u32> = serde_json::from_value(json["uids"].clone()).unwrap();
+        uids.sort_unstable();
+        assert_eq!(uids, vec![1, 10, 11, 12, 13, 14]);
+        assert_eq!(json["missing"], serde_json::json!([99]));
+
+        // In the Unread list the row stands for the unread messages only.
+        let (_, json) = post_json(app.clone(), &uri, r#"{"uids":[14],"list":"unread=1"}"#.into(), auth).await;
+        assert_eq!(json["uids"], serde_json::json!([14]));
+
+        let (status, _) = post_json(app, &uri, r#"{"uids":[14],"list":"year=abc"}"#.into(), auth).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     async fn post_json(app: axum::Router, uri: &str, body: String, auth: (&str, &str, &str)) -> (StatusCode, serde_json::Value) {
@@ -3365,7 +3245,7 @@
                 in_reply_to: None,
                 references: None,
                 cc: vec![],
-                reaction: None, fetched_from: None, delivered_to: vec![],
+                reaction: None, fetched_from: None, delivered_to: vec![], arrived: None,
             }])
             .with_bodies(vec![ImapMessageBody {
                 uid: 42,
@@ -3469,7 +3349,7 @@
                     in_reply_to: None,
                     references: None,
                     cc: vec![],
-                    reaction: None, fetched_from: None, delivered_to: vec![],
+                    reaction: None, fetched_from: None, delivered_to: vec![], arrived: None,
                 }])
                 .with_bodies(vec![ImapMessageBody {
                     uid: 42,
@@ -3546,19 +3426,11 @@
 
     #[tokio::test]
     async fn download_attachment_returns_binary_with_correct_headers() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
         let inbox_id = cipher.encrypt("INBOX");
 
-        let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
 
         let attachment_data: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF];
         let mock = MockImapClient::new().with_bodies(vec![ImapMessageBody {
@@ -3576,7 +3448,7 @@
             pgp_status: None,
         }]);
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri(format!("/api/messages/{inbox_id}/42/attachments/0"))
@@ -3751,13 +3623,9 @@
     /// Download attachment 0 of INBOX/42, sent as `content_type` with the
     /// given name and data; the response headers.
     async fn download_typed(filename: &str, content_type: &str, data: &[u8]) -> axum::http::HeaderMap {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(static_dir.path().to_str().unwrap(), data_dir.path().to_str().unwrap());
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let inbox_id = crate::folder_cipher::FolderCipher::from_session_token(&token).encrypt("INBOX");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
 
         let mock = MockImapClient::new().with_bodies(vec![ImapMessageBody {
             uid: 42,
@@ -3774,7 +3642,7 @@
             pgp_status: None,
         }]);
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri(format!("/api/messages/{inbox_id}/42/attachments/0"))
@@ -3842,19 +3710,11 @@
         // MIME decoders can surface control characters in attachment filenames
         // via quoted-pair escapes. Control characters must be stripped before
         // the filename is used in the Content-Disposition header.
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
         let inbox_id = cipher.encrypt("INBOX");
 
-        let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
 
         let mock = MockImapClient::new().with_bodies(vec![ImapMessageBody {
             uid: 1,
@@ -3871,7 +3731,7 @@
             pgp_status: None,
         }]);
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri(format!("/api/messages/{inbox_id}/1/attachments/0"))
@@ -3899,19 +3759,11 @@
 
     #[tokio::test]
     async fn download_attachment_returns_404_for_invalid_index() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
         let inbox_id = cipher.encrypt("INBOX");
 
-        let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
 
         let mock = MockImapClient::new().with_bodies(vec![ImapMessageBody {
             uid: 42,
@@ -3928,7 +3780,7 @@
             pgp_status: None,
         }]);
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri(format!("/api/messages/{inbox_id}/42/attachments/99"))
@@ -3946,17 +3798,9 @@
 
     #[tokio::test]
     async fn download_attachment_returns_400_for_non_numeric_id() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
-        let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
 
         let mock = MockImapClient::new().with_bodies(vec![ImapMessageBody {
             uid: 42,
@@ -3973,7 +3817,7 @@
             pgp_status: None,
         }]);
         let imap_client: Arc<dyn ImapClient> = Arc::new(mock);
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri("/api/messages/INBOX/42/attachments/abc")
@@ -4009,7 +3853,8 @@
 
         let mock_smtp: Arc<dyn SmtpClient> = Arc::new(MockSmtpClient::new());
         let mock_imap: Arc<dyn ImapClient> = Arc::new(MockImapClient::new());
-        let app = create_router(AppServices { config, store, imap_client: mock_imap, smtp_client: mock_smtp, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let db_pool_manager = test_db_pool_manager(data_dir.path().to_str().unwrap());
+        let app = create_router(AppServices { config, store, imap_client: mock_imap, smtp_client: mock_smtp, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: db_pool_manager.clone(), ..test_services("/tmp") });
 
         let mut req = Request::builder()
             .method("POST")
@@ -4032,6 +3877,11 @@
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "sent");
         assert!(json["message_id"].as_str().is_some());
+        // Usage counts (crate::internal_stats): one message, its size, by hour.
+        let stats = db_pool_manager.stats();
+        assert_eq!(stats.pending(&user_hash, crate::internal_stats::Key::MailSent), 1);
+        assert_eq!(stats.pending(&user_hash, crate::internal_stats::Key::MailSentBytes), 6);
+        assert_eq!(stats.pending(&user_hash, crate::internal_stats::Key::MailReplied), 0);
     }
 
     #[tokio::test]
@@ -4237,19 +4087,11 @@
 
     #[tokio::test]
     async fn delete_draft_rejects_non_uuid_id() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
-        let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         let mut req = Request::builder()
             .method("DELETE")
@@ -4268,17 +4110,9 @@
 
     #[tokio::test]
     async fn a_draft_attachment_over_axums_2_mb_default_is_taken() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
-        let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
+        let app = create_router(t.services.clone());
 
         let boundary = "XyZboundary";
         let mut body = format!(
@@ -4597,21 +4431,14 @@
     async fn export_contact_strips_control_chars_from_filename() {
         // A contact name containing control characters must have them stripped
         // before the name is used in the Content-Disposition header.
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
         let user_hash = crate::auth::user_data::hash_email("alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &user_hash);
 
         // Insert a contact whose name contains a newline.
         let conn = test_open_db(
-            data_dir.path().to_str().unwrap(),
+            t.data.as_str(),
             &user_hash,
         );
         let contact = crate::db::contacts::Contact {
@@ -4632,7 +4459,7 @@
         drop(conn);
 
         let imap_client: Arc<dyn ImapClient> = Arc::new(MockImapClient::new());
-        let app = create_router(AppServices { config, store, imap_client, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(AppServices { imap_client, ..t.services.clone() });
 
         let mut req = Request::builder()
             .uri("/api/contacts/c1/export")
@@ -4663,19 +4490,12 @@
 
     #[tokio::test]
     async fn report_spam_without_rspamd_returns_trained_false() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
         let inbox_id = cipher.encrypt("INBOX");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         let mut req = Request::builder()
             .method("POST")
@@ -4694,19 +4514,12 @@
 
     #[tokio::test]
     async fn report_ham_without_rspamd_returns_trained_false() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
         let cipher = crate::folder_cipher::FolderCipher::from_session_token(&token);
         let junk_id = cipher.encrypt("Junk");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         let mut req = Request::builder()
             .method("POST")
@@ -4729,17 +4542,10 @@
 
     #[tokio::test]
     async fn get_vacation_returns_defaults() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         let mut req = Request::builder()
             .uri("/api/settings/vacation")
@@ -4759,17 +4565,10 @@
 
     #[tokio::test]
     async fn put_vacation_updates_and_returns_new_values() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         let mut req = Request::builder()
             .method("PUT")
@@ -4799,17 +4598,10 @@
 
     #[tokio::test]
     async fn list_filters_returns_empty_initially() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         let mut req = Request::builder()
             .uri("/api/filters")
@@ -4823,21 +4615,47 @@
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["rules"], serde_json::json!([]));
+        assert_eq!((json["source"].as_str(), json["sieve_push"].as_bool()), (Some("local"), Some(false)), "no SIEVE_HOST: every rule runs in Rave");
+    }
+
+    #[tokio::test]
+    async fn a_filter_made_from_a_search_goes_first() {
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
+        let app = create_router(t.services.clone());
+        let send = |method: &'static str, body: Option<serde_json::Value>| {
+            let mut req = Request::builder().method(method).uri("/api/filters").header("content-type", "application/json").header("x-requested-with", "XMLHttpRequest");
+            for (name, value) in auth_headers(&browser_id, &account_id, &token) {
+                req = req.header(name, value);
+            }
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(req.body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let rule = |name: &str, first: bool| serde_json::json!({
+            "name": name, "first": first,
+            "conditions": [{ "field": "from", "op": "contains", "value": name }],
+            "actions": [{ "action_type": "move", "action_value": "Archive" }],
+        });
+        send("POST", Some(rule("old", false))).await;
+        send("POST", Some(rule("settings", false))).await;
+        send("POST", Some(rule("search", true))).await;
+        send("POST", Some(rule("message", true))).await;
+        let list = send("GET", None).await;
+        let names: Vec<&str> = list["rules"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["message", "search", "old", "settings"], "from a search or message: first; from Settings: last");
     }
 
     #[tokio::test]
     async fn create_filter_then_list_and_delete() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         // POST - create
         let create_body = r#"{
@@ -4880,17 +4698,10 @@
 
     #[tokio::test]
     async fn delete_nonexistent_filter_returns_404() {
-        let static_dir = setup_static_dir();
-        let data_dir = TempDir::new().unwrap();
-        let config = test_config_with_imap(
-            static_dir.path().to_str().unwrap(),
-            data_dir.path().to_str().unwrap(),
-        );
-        let store = test_store();
-        let (browser_id, account_id, token) = setup_test_account(&store, "alice@example.com");
-        provision_user_db(data_dir.path().to_str().unwrap(), &crate::auth::user_data::hash_email("alice@example.com"));
+        let t = TestEnv::builder("alice@example.com").build();
+        let (browser_id, account_id, token) = t.auth.clone();
 
-        let app = create_router(AppServices { config, store, search_engine: test_search_engine(data_dir.path().to_str().unwrap()), db_pool_manager: test_db_pool_manager(data_dir.path().to_str().unwrap()), ..test_services("/tmp") });
+        let app = create_router(t.services.clone());
 
         let mut req = Request::builder()
             .method("DELETE")
@@ -5622,7 +5433,7 @@
         assert_eq!(results[0]["attachment_match"]["name"], "offert.pdf");
         assert!(results[0]["attachment_match"]["snippet"].as_str().unwrap().contains("xylophone"));
         assert_eq!(results[0]["attachment_match"]["snippet_highlights"], serde_json::json!([[4, 13]]));
-        // Without Tika, Rave does not cover attachments: the server is still asked.
+        // Without Rave's readers, attachments are not covered: the server is still asked.
         assert_eq!(json["server_search"], true);
 
         // filename: finds it by the attachment's name only.
@@ -5935,9 +5746,16 @@
             let mock = Arc::new(
                 mock
                     .with_keywordless_folders(&["Archive"])
-                    .with_folders(vec![folder("INBOX", &[]), folder("Archive", &[]), folder("Lists", &["\\Noselect"])])
+                    .with_folders(vec![
+                        folder("INBOX", &[]),
+                        folder("Archive", &[]),
+                        folder("Lists", &["\\Noselect"]),
+                        folder("shared/tags-team@example.com/INBOX", &[]),
+                    ])
                     // Tagged by another program, never cached by Rav.
-                    .with_server_keyword("Archive", "$label2", [40, 41]),
+                    .with_server_keyword("Archive", "$label2", [40, 41])
+                    // A shared mailbox's keyword: not this user's tag to remove.
+                    .with_server_keyword("shared/tags-team@example.com/INBOX", "$label2", [7]),
             );
             let imap_client: Arc<dyn ImapClient> = mock.clone();
             let app = create_router(AppServices {
@@ -6109,6 +5927,7 @@
 
     #[tokio::test]
     async fn deleting_a_tag_removes_its_keyword_everywhere() {
+        crate::shared_mailbox::names::note_owner("tags-team@example.com", 9502, "Team");
         let t = TagTestApp::new();
         let (_, created) = t.call("POST", "/api/tags", Some(serde_json::json!({ "name": "Work" }))).await;
         assert_eq!(created["keyword"], "$label2");
@@ -6122,7 +5941,8 @@
         let (status, res) = t.call("DELETE", &format!("/api/tags/{id}"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(res["status"], "deleted");
-        // Removed on the server in every selectable folder, also from messages Rav never cached.
+        // Removed on the server in every selectable folder of the user's own,
+        // also from messages Rav never cached; never in a shared mailbox.
         let removals: Vec<KeywordStore> =
             t.mock.keyword_stores.lock().unwrap().iter().filter(|s| !s.3).cloned().collect();
         assert_eq!(
@@ -6215,7 +6035,7 @@
         let header = ImapMessageHeader {
             uid: 42, subject: Some("Shot".into()), from: vec![EmailAddress { name: None, address: "bob@example.com".into() }],
             to: vec![], date: Some("2024-01-01T10:00:00Z".into()), date_epoch: 0, flags: vec![], has_attachments: true,
-            size: 1_400_000, message_id: Some("<shot@example.com>".into()), in_reply_to: None, references: None, cc: vec![], reaction: None, fetched_from: None, delivered_to: vec![],
+            size: 1_400_000, message_id: Some("<shot@example.com>".into()), in_reply_to: None, references: None, cc: vec![], reaction: None, fetched_from: None, delivered_to: vec![], arrived: None,
         };
         let html = r#"<p>Look:</p><img src="cid:ii_shot">"#;
         let mock = MockImapClient::new().with_headers(vec![header]).with_bodies(vec![ImapMessageBody {
@@ -6323,7 +6143,26 @@
         assert!(csp.contains("connect-src 'self' blob: ws://mail.example.com wss://mail.example.com;"), "{csp}");
         assert!(csp.contains("frame-ancestors 'none'"));
         assert!(get(app.clone(), "/mail").await.is_some(), "and on the app page");
-        assert!(get(app, "/api/health").await.is_none(), "not on the API");
+        assert!(get(app.clone(), "/api/health").await.is_none(), "not on the API");
+        // No other site may frame a page; with the CSP turned off (framing
+        // on purpose) only the OAuth consent, in any spelling.
+        for (csp, uri, framed) in [
+            (true, "/", true),
+            (true, "/mail", true),
+            (true, "/api/health", false),
+            (false, "/", false),
+            (false, "/mail", false),
+            (false, "/mail?authorize=x", true),
+            (false, "/mail/?authorize=x", true),
+            (false, "/mail?%61uthorize=x", true),
+            (false, "/api/health", false),
+        ] {
+            let mut config = (*test_config(dir.path().to_str().unwrap())).clone();
+            config.csp_enabled = csp;
+            let app = create_router(AppServices { config: Arc::new(config), store: test_store(), ..test_services("/tmp") });
+            let res = app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.headers().get("x-frame-options").is_some_and(|v| v == "DENY"), framed, "csp {csp} {uri}");
+        }
 
         // No hash file: no policy (the inline scripts could not run).
         let bare = setup_static_dir();
@@ -6631,7 +6470,7 @@
         assert_eq!(json["storage"]["bodies_cached"], 2);
         assert!(json["storage"]["database_bytes"].as_u64().unwrap() > 0);
         assert_eq!(json["storage"]["indexed"], 0);
-        assert_eq!(json["search"]["tika"], "off");
+        assert!(json["search"].get("tika").is_none(), "Tika is gone");
         assert_eq!(json["search"]["attachments"], serde_json::Value::Null);
         assert_eq!(json["search"]["server_search"], "auto");
         assert_eq!(json["search"]["index_complete"], false);
@@ -6641,6 +6480,12 @@
         assert_eq!(cache["to_index"], 0);
         assert!(cache["auto_vacuum"].is_string() && cache["reclaimable_bytes"].is_u64());
         assert_eq!(json["mail_backup"], serde_json::Value::Null);
+        // A calendar subscription that has not worked for a day: a warning in the calendar.
+        conn.execute("INSERT INTO cal_sources (kind, name, url_enc, status, last_ok_at, last_error) VALUES ('ics', 'Team', x'00', 'error', unixepoch() - 86400, 'HTTP 404')", []).unwrap();
+        let (status, body) = call_with(app.clone(), "GET", "/api/status/sync-problems", auth, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((json["problems"][0]["area"].as_str(), json["problems"][0]["name"].as_str(), json["problems"][0]["reason"].as_str()), (Some("calendar"), Some("Team"), Some("failing")));
         // rave-admin mail-backup's file: shown to the login it names.
         std::fs::write(
             data_dir.path().join(crate::routes::status::MAIL_BACKUP_FILE),
@@ -6686,6 +6531,47 @@
         assert_eq!(indexed, [1, 0, 1]);
         let pending: i64 = test_open_db(data, &user_hash).query_row("SELECT COUNT(*) FROM search_rebuild", [], |r| r.get(0)).unwrap();
         assert_eq!(pending, 0, "pass 1 is done");
+    }
+
+    #[tokio::test]
+    async fn status_shows_sign_in_setup_to_administrators_only() {
+        let data_dir = TempDir::new().unwrap();
+        let data = data_dir.path().to_str().unwrap();
+        let store = test_store();
+        let alice = sign_in(&store, data, "alice@example.com", "Firefox").await;
+        let bob = sign_in(&store, data, "bob@example.com", "Firefox").await;
+        let static_dir = setup_static_dir();
+        let mut config = (*test_config_with_imap(static_dir.path().to_str().unwrap(), data)).clone();
+        config.rave_admins = "alice@example.com".into();
+        config.google_client_id = Some("google-id-value".into());
+        config.google_client_secret = Some("google-secret-value".into());
+        config.microsoft_client_id = Some("ms-id-value".into());
+        config.microsoft_client_secret = Some("ms-secret-value".into());
+        config.microsoft_redirect_uri = Some("https:///api/fetch-accounts/oauth/microsoft/callback".into());
+        let app = create_router(AppServices {
+            config: Arc::new(config),
+            store,
+            search_engine: test_search_engine(data),
+            db_pool_manager: test_db_pool_manager(data),
+            ..test_services("/tmp")
+        });
+
+        let (status, body) = call_with(app.clone(), "GET", "/api/status", (&alice.0, &alice.1, &alice.2), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("-value"), "never the values: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json["sign_in"],
+            serde_json::json!([
+                { "provider": "google", "state": "incomplete", "missing": ["GOOGLE_REDIRECT_URI"], "redirect_var": "GOOGLE_REDIRECT_URI", "redirect_problem": null },
+                { "provider": "microsoft", "state": "incomplete", "missing": [], "redirect_var": "MICROSOFT_REDIRECT_URI", "redirect_problem": "no_host" },
+            ])
+        );
+
+        let (status, body) = call_with(app, "GET", "/api/status", (&bob.0, &bob.1, &bob.2), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["sign_in"], serde_json::Value::Null, "not an administrator");
     }
 
     // -----------------------------------------------------------------------
@@ -6769,6 +6655,14 @@
             let (status, updated) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}"), auth(&s), edit).await;
             assert_eq!(status, StatusCode::OK, "{updated}");
             assert_eq!(updated["name"], "Private");
+            assert_eq!(created["mirror_deletes"], "off", "delete at the source too: off for a new account");
+            // Delete at the source too: a level is checked, kept by a save that leaves it out.
+            let (status, body) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}"), auth(&s), &edit.replace('{', r#"{"mirror_deletes":"all","#)).await;
+            assert_eq!((status, &body["error"]["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("FETCH_INVALID")));
+            let (_, updated) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}"), auth(&s), &edit.replace('{', r#"{"mirror_deletes":"trash","#)).await;
+            assert_eq!(updated["mirror_deletes"], "trash");
+            let (_, updated) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}"), auth(&s), edit).await;
+            assert_eq!(updated["mirror_deletes"], "trash");
             // Testing a saved account without typing the password again.
             let (status, _) = call_json(s.app.clone(), "POST", "/api/fetch-accounts/test", auth(&s), &edit.replace('{', &format!("{{\"id\":{id},"))).await;
             assert_eq!(status, StatusCode::OK);
@@ -6794,6 +6688,63 @@
             assert_eq!((status, &deleted["deleted"]), (StatusCode::OK, &serde_json::json!(true)));
             let (_, list) = call_json(s.app.clone(), "GET", "/api/fetch-accounts", auth(&s), "").await;
             assert_eq!(list["accounts"], serde_json::json!([]));
+        }
+
+        #[tokio::test]
+        async fn the_trash_folder_is_picked_only_when_the_server_marks_none() {
+            let s = setup(true);
+            let (_, created) = call_json(s.app.clone(), "POST", "/api/fetch-accounts", auth(&s), NEW).await;
+            let id = created["id"].as_i64().unwrap();
+            assert_eq!(created["trash_folder"], serde_json::Value::Null);
+            s.remote.folder("Gel&APY-scht", &[]);
+            s.remote.folder("Projects", &[]);
+
+            let (status, c) = call_json(s.app.clone(), "GET", &format!("/api/fetch-accounts/{id}/trash-folders"), auth(&s), "").await;
+            assert_eq!(status, StatusCode::OK, "{c}");
+            assert_eq!(c["marked"], "[Gmail]/Trash");
+            let (status, body) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}/trash-folder"), auth(&s), r#"{"folder":"Projects"}"#).await;
+            assert_eq!((status, &body["error"]["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("FETCH_TRASH_NOT_PICKABLE")));
+
+            s.remote.state.lock().unwrap().folders.remove("[Gmail]/Trash");
+            let (_, c) = call_json(s.app.clone(), "GET", &format!("/api/fetch-accounts/{id}/trash-folders"), auth(&s), "").await;
+            assert_eq!(c["marked"], serde_json::Value::Null);
+            let names: Vec<(&str, bool)> = c["folders"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap(), f["likely"].as_bool().unwrap())).collect();
+            assert_eq!(names, vec![("Gel&APY-scht", true), ("Projects", false)], "likely ones first; INBOX, All Mail, Sent, Spam never");
+            let (status, body) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}/trash-folder"), auth(&s), r#"{"folder":"INBOX"}"#).await;
+            assert_eq!((status, &body["error"]["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("FETCH_TRASH_NOT_PICKABLE")));
+            let (status, body) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}/trash-folder"), auth(&s), r#"{"folder":"Gel&APY-scht"}"#).await;
+            assert_eq!((status, &body["trash_folder"]), (StatusCode::OK, &serde_json::json!("Gel&APY-scht")));
+            let (_, list) = call_json(s.app.clone(), "GET", "/api/fetch-accounts", auth(&s), "").await;
+            assert_eq!(list["accounts"][0]["trash_folder"], "Gel&APY-scht");
+            // Cleanup at the source is refused whatever the trash folder is:
+            // Iris never modifies the customer mailbox.
+            let (status, plan) = call_json(s.app.clone(), "POST", &format!("/api/fetch-accounts/{id}/cleanup"), auth(&s), r#"{"days":7}"#).await;
+            assert_eq!((status, &plan["code"]), (StatusCode::CONFLICT, &serde_json::json!("read_only")));
+
+            let (status, body) = call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{id}/trash-folder"), auth(&s), r#"{"folder":null}"#).await;
+            assert_eq!((status, &body["trash_folder"]), (StatusCode::OK, &serde_json::Value::Null));
+        }
+
+        #[tokio::test]
+        async fn an_account_colour_is_automatic_until_one_is_picked() {
+            let s = setup(true);
+            let (_, created) = call_json(s.app.clone(), "POST", "/api/fetch-accounts", auth(&s), NEW).await;
+            let id = created["id"].as_i64().unwrap();
+            assert_eq!(created["colour"], "auto");
+            let url = format!("/api/fetch-accounts/{id}/colour");
+            let (status, body) = call_json(s.app.clone(), "PUT", &url, auth(&s), r#"{"colour":"purple"}"#).await;
+            assert_eq!((status, &body["colour"]), (StatusCode::OK, &serde_json::json!("purple")));
+            let (_, list) = call_json(s.app.clone(), "GET", "/api/fetch-accounts", auth(&s), "").await;
+            assert_eq!(list["accounts"][0]["colour"], "purple");
+            let (status, body) = call_json(s.app.clone(), "PUT", &url, auth(&s), r##"{"colour":"#123456"}"##).await;
+            assert_eq!((status, &body["error"]["code"]), (StatusCode::BAD_REQUEST, &serde_json::json!("FETCH_INVALID")), "{body}");
+            let (status, _) = call_json(s.app.clone(), "PUT", &url, auth(&s), r#"{"colour":"none"}"#).await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, list) = call_json(s.app.clone(), "GET", "/api/fetch-accounts", auth(&s), "").await;
+            assert_eq!(list["accounts"][0]["colour"], "none");
+            let (status, _) =
+                call_json(s.app.clone(), "PUT", &format!("/api/fetch-accounts/{}/colour", id + 99), auth(&s), r#"{"colour":"red"}"#).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "no such account");
         }
 
         #[tokio::test]
@@ -7097,6 +7048,52 @@
             assert_eq!(status, StatusCode::OK);
         }
 
+        /// The import estimate is the mail's real size, not the newest
+        /// messages' average times the count; for Gmail at most the storage
+        /// the account uses; folder by folder for any other server.
+        #[tokio::test]
+        async fn the_import_estimate_counts_the_real_size() {
+            let s = setup(true);
+            let (_, created) = call_json(s.app.clone(), "POST", "/api/fetch-accounts", auth(&s), NEW).await;
+            let id = created["id"].as_i64().unwrap();
+            let sized = |folder: &str, n: usize, big: usize| {
+                for i in 0..n {
+                    s.remote.add(folder, None, &format!("Mail {i}"), 3000 - i as i64, &[]);
+                }
+                let mut st = s.remote.state.lock().unwrap();
+                for (i, m) in st.folders.get_mut(folder).unwrap().messages.values_mut().enumerate() {
+                    m.reported_size = Some(if i + big >= n { 30_000_000 } else { 50_000 });
+                }
+            };
+            let path = format!("/api/fetch-accounts/{id}/import/estimate");
+
+            // Any IMAP server: each folder's own size.
+            sized("INBOX", 40, 2);
+            let (status, est) = call_json(s.app.clone(), "POST", &path, auth(&s), "").await;
+            assert_eq!(status, StatusCode::OK, "{est}");
+            assert_eq!(est["kind"], "folders");
+            let inbox = est["folders"].as_array().unwrap().iter().find(|f| f["name"] == "INBOX").unwrap();
+            assert_eq!((&inbox["messages"], &inbox["bytes"]), (&serde_json::json!(40), &serde_json::json!(38 * 50_000 + 2 * 30_000_000)));
+            assert!(est.get("average_bytes").is_none());
+
+            // Gmail: 600 messages in All Mail, the 3 newest big.
+            sized("[Gmail]/All Mail", 600, 3);
+            {
+                let mut st = s.remote.state.lock().unwrap();
+                st.capabilities.push("X-GM-EXT-1".into());
+                st.storage_used = Some(1 << 30);
+            }
+            let real = 597 * 50_000 + 3 * 30_000_000;
+            let (status, est) = call_json(s.app.clone(), "POST", &path, auth(&s), "").await;
+            assert_eq!(status, StatusCode::OK, "{est}");
+            assert_eq!((&est["kind"], &est["messages"], &est["bytes"]), (&serde_json::json!("gmail"), &serde_json::json!(600), &serde_json::json!(real)));
+
+            // Never more than Gmail says the account uses.
+            s.remote.state.lock().unwrap().storage_used = Some(100_000_000);
+            let (_, est) = call_json(s.app.clone(), "POST", &path, auth(&s), "").await;
+            assert_eq!((&est["bytes"], &est["storage_used"]), (&serde_json::json!(100_000_000), &serde_json::json!(100_000_000)));
+        }
+
         #[tokio::test]
         async fn accounts_per_user_are_limited() {
             let s = setup(true);
@@ -7191,6 +7188,24 @@
         }
 
         const MAILGUN: &str = r#"{"mode":"custom","host":"smtp.eu.mailgun.org","port":587,"security":"starttls","username":"postmaster@company.example","password":"mg-secret"}"#;
+
+        #[tokio::test]
+        async fn a_shared_mailbox_address_has_no_route_or_test_of_its_own() {
+            let s = setup(MockSmtpClient::new(), true);
+            let user = crate::auth::user_data::hash_email("bob@family.example");
+            let id = crate::db::pool::with_user_db(&s.pool, &user, |c| {
+                crate::db::identities::ensure_shared_identity(c, 9801, "team@company.example", "Team").map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+            let (status, res) = call(s.app.clone(), "PUT", &format!("/api/identities/{id}/smtp"), a(&s), MAILGUN).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{res}");
+            assert_eq!(res["error"]["code"], "IDENTITY_SHARED_MAILBOX");
+            let body = format!(r#"{{"identity_id":{id},"send":true,"mode":"custom","host":"smtp.eu.mailgun.org","port":587,"security":"starttls","username":"postmaster@company.example","password":"mg-secret"}}"#);
+            let (status, res) = call(s.app.clone(), "POST", "/api/identities/smtp/test", a(&s), &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{res}");
+            assert_eq!(s.smtp.sent_count(), 0, "nothing sent as the shared address");
+        }
 
         #[tokio::test]
         async fn custom_server_is_saved_tested_and_used_for_sending() {
@@ -7342,7 +7357,7 @@
                 crate::db::fetch_accounts::insert_account_sealed(c, &crate::db::fetch_accounts::AccountFields {
                     name: "Jobb".into(), host: "imap.gmail.com".into(), port: 993, security: "tls".into(),
                     username: "anna@work.example".into(), auth: "password".into(), fetch_spam: false, enabled: false,
-                    apply_filters: true, cleanup_days: None, backfill_days: None, local_login: "bob@family.example".into(), deliver_folder: None,
+                    apply_filters: true, cleanup_days: None, backfill_days: None, local_login: "bob@family.example".into(), deliver_folder: None, mirror_deletes: None,
                 }, |id| seal(id, b"secret"), 1)
             }).await.unwrap();
             let id = identity(&s, "anna@work.example").await;
@@ -7422,7 +7437,7 @@
                 crate::db::fetch_accounts::insert_account_sealed(c, &crate::db::fetch_accounts::AccountFields {
                     name: "Konto".into(), host, port: 993, security: "tls".into(),
                     username: "henrik@example.org".into(), auth, fetch_spam: false, enabled: false,
-                    apply_filters: true, cleanup_days: None, backfill_days: None, local_login: "bob@family.example".into(), deliver_folder: None,
+                    apply_filters: true, cleanup_days: None, backfill_days: None, local_login: "bob@family.example".into(), deliver_folder: None, mirror_deletes: None,
                 }, |id| seal(id, b"secret"), 1)
             }).await.unwrap()
         }
@@ -8185,6 +8200,7 @@ exit 0
             fn rebuild_app(&mut self) {
                 self.app = create_router(AppServices {
                     config: self.config.clone(),
+                    transport: test_transport_for(&self.config),
                     store: self.store.clone(),
                     db_pool_manager: self.pool.clone(),
                     search_engine: test_search_engine(&self.data),
@@ -8271,6 +8287,63 @@ exit 0
 
             async fn log(&self) -> Vec<crate::db::server::AdminLogEntry> {
                 crate::db::server::with_server_db(&self.server_db, |c| crate::db::server::list_admin_log(c, 100)).await.unwrap()
+            }
+
+            /// Files sharing rows: a public link of `login`'s, a share of
+            /// theirs with `other` and one of `other`'s with them.
+            async fn seed_sharing(&self, login: &str, other: &str) {
+                use crate::files::sharing as sh;
+                let (l, o) = (login.to_string(), other.to_string());
+                let (lh, oh) = (crate::auth::user_data::hash_email(login), crate::auth::user_data::hash_email(other));
+                crate::db::server::with_server_db(&self.server_db, move |c| {
+                    let link = sh::Link {
+                        id: sh::new_id(),
+                        token: sh::new_token(),
+                        owner_hash: lh.clone(),
+                        owner_login: l.clone(),
+                        file_id: 1,
+                        created_at: 1,
+                        expires_at: None,
+                        password_hash: None,
+                        max_downloads: None,
+                        downloads: 0,
+                        last_access_at: None,
+                        failed_unlocks: 0,
+                        locked_until: None,
+                        revoked_at: None,
+                    };
+                    assert!(sh::create_link(c, &link)?);
+                    for (owner, owner_hash, to, to_hash) in [(&l, &lh, &o, &oh), (&o, &oh, &l, &lh)] {
+                        let share = sh::Share {
+                            id: sh::new_id(),
+                            owner_hash: owner_hash.clone(),
+                            owner_login: owner.clone(),
+                            file_id: 1,
+                            recipient_hash: to_hash.clone(),
+                            recipient_login: to.clone(),
+                            created_at: 1,
+                            last_access_at: None,
+                        };
+                        sh::create_share(c, &share)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+
+            /// (links owned, shares made or received) of a data directory.
+            async fn sharing_rows(&self, user_hash: &str) -> (i64, i64) {
+                let h = user_hash.to_string();
+                crate::db::server::with_server_db(&self.server_db, move |c| {
+                    let one = |q: &str| c.query_row(q, [&h], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
+                    Ok((
+                        one("SELECT COUNT(*) FROM file_links WHERE owner_hash = ?1")?,
+                        one("SELECT COUNT(*) FROM file_shares WHERE owner_hash = ?1 OR recipient_hash = ?1")?,
+                    ))
+                })
+                .await
+                .unwrap()
             }
         }
 
@@ -8521,6 +8594,9 @@ exit 0
             let (status, _) = env.call("GET", "/api/auth/session", &old, None).await;
             assert_eq!(status, StatusCode::OK);
 
+            env.seed_sharing("Carol@Example.com", "anna@example.com").await;
+            assert_eq!(env.sharing_rows(&typed).await, (1, 2));
+
             // ... then the server switches to lower and restarts.
             let mut config = (*env.config).clone();
             config.login_case = "lower".to_string();
@@ -8538,6 +8614,9 @@ exit 0
             let rows = logins(&env).await;
             assert!(rows.iter().all(|(_, h)| *h == lower), "{rows:?}");
             assert!(rows.iter().any(|(l, _)| l == "carol@example.com"), "{rows:?}");
+            // Her Files links and shares moved with the directory.
+            assert_eq!(env.sharing_rows(&typed).await, (0, 0));
+            assert_eq!(env.sharing_rows(&lower).await, (1, 2));
         }
 
         #[tokio::test]
@@ -8620,6 +8699,11 @@ exit 0
             let (status, body) = env.call("POST", "/api/admin/users", &anna, Some(serde_json::json!({ "login": "bad:login@example.com" }))).await;
             assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "INVALID_LOGIN"));
 
+            // Carol's Files links and shares survive everything below.
+            let carol_hash = crate::auth::user_data::hash_email("carol@example.com");
+            env.seed_sharing("carol@example.com", "anna@example.com").await;
+            assert_eq!(env.sharing_rows(&carol_hash).await, (1, 2));
+
             // Reset signs carol out.
             let carol_session = env.sign_in("carol@example.com", &first);
             let (status, body) = env.call("POST", "/api/admin/users/carol@example.com/reset-password", &anna, None).await;
@@ -8645,6 +8729,7 @@ exit 0
             assert_eq!(status, StatusCode::OK, "{body}");
             assert!(env.user("carol@example.com").await.unwrap().disabled_at.is_none());
             assert!(!env.pool.flags().is_disabled("carol@example.com"));
+            assert_eq!(env.sharing_rows(&carol_hash).await, (1, 2), "reset, disable and enable keep links and shares");
 
             let (status, body) = env.call("GET", "/api/admin/log?limit=10", &anna, None).await;
             assert_eq!(status, StatusCode::OK);
@@ -8944,10 +9029,15 @@ exit 0
             }
             assert_eq!(env.requests(), "", "the helper was never run");
 
+            let carol_hash = crate::auth::user_data::hash_email("carol@example.com");
+            env.seed_sharing("carol@example.com", "anna@example.com").await;
+            assert_eq!(env.sharing_rows(&carol_hash).await, (1, 2));
+
             let (uri, body) = delete("carol@example.com");
             let (status, body) = env.call("POST", &uri, &anna, body).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["status"], "pending");
+            assert_eq!(env.sharing_rows(&carol_hash).await, (0, 0), "her data is gone: her links and shares too");
             assert_eq!(body["purgeAt"].as_i64().unwrap() - body["deletionPendingAt"].as_i64().unwrap(), 30 * 86_400);
             assert!(env.requests().contains(r#""op":"disable""#));
             // Signed out, Rave's data gone, sign-in refused; the mail is still there.
@@ -9201,6 +9291,21 @@ exit 0
         }
 
         #[tokio::test]
+        async fn a_name_with_non_ascii_letters_previews() {
+            // The header value was built from the raw name, which only
+            // takes ASCII: a 500 after a successful conversion.
+            let (url, _hits) = fake_gotenberg(Fake::Pdf).await;
+            let env = Env::new(Some(&url), vec![attachment("Mottagningsbekräftelse.docx", DOCX, b"PK\x03\x04 fake docx")], MB, Duration::from_secs(5));
+            let (status, headers, body) = env.get(42, 0, true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                headers.get("content-disposition").unwrap(),
+                "inline; filename=\"Mottagningsbekr_ftelse.pdf\"; filename*=UTF-8''Mottagningsbekr%C3%A4ftelse.pdf"
+            );
+            assert_eq!(body, b"%PDF-1.7 converted docx");
+        }
+
+        #[tokio::test]
         async fn converts_an_office_attachment_and_serves_the_cached_pdf_after() {
             let (url, hits) = fake_gotenberg(Fake::Pdf).await;
             let env = Env::new(Some(&url), vec![attachment("Report \"Q3\".docx", DOCX, b"PK\x03\x04 fake docx")], MB, Duration::from_secs(5));
@@ -9208,7 +9313,7 @@ exit 0
             let (status, headers, body) = env.get(42, 0, true).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(headers.get("content-type").unwrap(), "application/pdf");
-            assert_eq!(headers.get("content-disposition").unwrap(), "inline; filename=\"Report Q3.pdf\"");
+            assert_eq!(headers.get("content-disposition").unwrap(), "inline; filename=\"Report Q3.pdf\"; filename*=UTF-8''Report%20Q3.pdf");
             assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
             assert_eq!(headers.get("content-security-policy").unwrap(), crate::routes::untrusted::SANDBOX_CSP);
             assert_eq!(body, b"%PDF-1.7 converted docx");
@@ -9285,7 +9390,12 @@ exit 0
                 assert_eq!(env.cached_files(), 0);
             }
             // Nothing listening.
-            let dead = crate::search::tika::tests::dead_url().await;
+            let dead = {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                drop(listener);
+                format!("http://{addr}")
+            };
             let env = Env::new(Some(&dead), vec![attachment("a.doc", "application/msword", OLE_DOC)], MB, Duration::from_secs(1));
             let (status, _, body) = env.get(42, 0, true).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -9372,10 +9482,42 @@ exit 0
         }
 
         #[tokio::test]
+        async fn sso_routes_are_closed() {
+            let dir = setup_static_dir();
+            let app = demo_app(dir.path().to_str().unwrap(), |_| {});
+            for (method, uri, body) in [
+                ("GET", "/api/auth/sso/status", b"".to_vec()),
+                ("POST", "/api/auth/oidc/example/link", b"{}".to_vec()),
+                ("POST", "/api/auth/oidc/example/unlink", b"{}".to_vec()),
+                ("GET", "/api/admin/sso/providers", b"".to_vec()),
+                ("POST", "/api/admin/sso/providers", b"{}".to_vec()),
+                ("DELETE", "/api/admin/sso/providers/example", b"".to_vec()),
+            ] {
+                let (status, body, _) = send(&app, method, uri, body).await;
+                assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"), "{method} {uri}");
+            }
+        }
+
+        #[tokio::test]
+        async fn only_the_seed_uploads_files() {
+            let dir = setup_static_dir();
+            let app = demo_app(dir.path().to_str().unwrap(), |_| {});
+            let (status, body, _) = send(&app, "POST", "/api/files", b"x".to_vec()).await;
+            assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"));
+            // DEMO_SEEDING (demo.sh seed): through the guard, to the session check.
+            let app = demo_app(dir.path().to_str().unwrap(), |d| d.seeding = true);
+            let (status, _, _) = send(&app, "POST", "/api/files", vec![b'x'; 64 * 1024]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, body, _) = send(&app, "PUT", "/api/files/1/content", b"x".to_vec()).await;
+            assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"), "only uploads");
+        }
+
+        #[tokio::test]
         async fn refuses_uploads_imports_other_servers_and_account_changes() {
             let dir = setup_static_dir();
             let app = demo_app(dir.path().to_str().unwrap(), |_| {});
-            let refused = [
+            #[cfg_attr(not(feature = "matrix"), allow(unused_mut))]
+            let mut refused = vec![
                 // Files and data in
                 ("POST", "/api/drafts/0b7c3c1e-1111-4222-8333-444455556666/attachments"),
                 ("POST", "/api/contacts/import"),
@@ -9383,9 +9525,14 @@ exit 0
                 ("POST", "/api/pgp/keys"),
                 ("POST", "/share-target"),
                 ("GET", "/share-target"),
+                ("POST", "/api/files"),
+                ("PUT", "/api/files/1/content"),
+                ("POST", "/api/files/trash/empty"),
+                ("POST", "/api/messages/INBOX/1/attachments/0/save-to-files"),
                 // Other accounts, import, sending through other servers, OAuth
                 ("POST", "/api/fetch-accounts"),
                 ("POST", "/api/fetch-accounts/1/import/start"),
+                ("POST", "/api/fetch-accounts/1/import/source-cleanup/start"),
                 ("POST", "/api/fetch-accounts/oauth/microsoft/start"),
                 ("GET", "/api/fetch-accounts/autoconfig?email=a@example.com"),
                 ("GET", "/api/fetch-accounts/oauth/microsoft/callback"),
@@ -9394,6 +9541,7 @@ exit 0
                 ("GET", "/api/calendar/google/connect"),
                 ("GET", "/api/calendar/google/callback"),
                 ("GET", "/api/pgp/wkd?email=a@example.com"),
+                ("GET", "/api/pgp/keyserver?email=a@example.com"),
                 ("GET", "/api/img/u/1/s/x"),
                 ("GET", "/api/avatars?emails=a@example.com"),
                 ("GET", "/api/avatars/img/0123"),
@@ -9428,7 +9576,6 @@ exit 0
                 ("POST", "/api/chat/people"),
                 ("POST", "/api/chat/address"),
                 ("POST", "/api/chat/address/join"),
-                ("GET", "/api/chat/bridges/whatsapp/capabilities"),
                 ("POST", "/api/chat/bridges/whatsapp/people"),
                 ("POST", "/api/chat/bridges/whatsapp/chats"),
                 ("POST", "/api/chat/rooms/!r:chat.internal/join"),
@@ -9439,17 +9586,23 @@ exit 0
                 ("POST", "/api/chat/connect/password"),
                 ("POST", "/api/chat/connect/discover"),
                 ("POST", "/api/chat/connect/oauth/start"),
-                ("GET", "/api/chat/connect/oauth/callback?state=x"),
                 ("POST", "/api/chat/connect/device-code"),
-                ("GET", "/api/chat/connect/device-code"),
                 ("DELETE", "/api/chat/connect/external"),
-                ("GET", "/api/chat/bridges"),
                 ("POST", "/api/chat/bridges/whatsapp/login"),
                 ("POST", "/api/chat/bridges/whatsapp/login/l1/input"),
                 ("DELETE", "/api/chat/bridges/whatsapp/logins/u1"),
                 ("GET", "/api/chat/avatar?mxc=mxc%3A%2F%2Fmatrix.example.org%2Fabc"),
                 ("POST", "/api/mcp"),
             ];
+            // Reads of chat's bridges and external accounts: their routes are
+            // declared hidden (without chat there are no such routes).
+            #[cfg(feature = "matrix")]
+            refused.extend([
+                ("GET", "/api/chat/bridges/whatsapp/capabilities"),
+                ("GET", "/api/chat/connect/oauth/callback?state=x"),
+                ("GET", "/api/chat/connect/device-code"),
+                ("GET", "/api/chat/bridges"),
+            ]);
             for (method, uri) in refused {
                 let (status, body, _) = send(&app, method, uri, b"{}".to_vec()).await;
                 assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"), "{method} {uri}");
@@ -9471,7 +9624,9 @@ exit 0
             let (status, body, _) = send(&app, "POST", "/api/chat/rooms/!r/events/$e/reactions", br#"{"key":"mxc://matrix.example.org/x"}"#.to_vec()).await;
             assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"));
             // Chat in the joined rooms reaches the routes (with the matrix
-            // feature; without it there are none, but the demo does not refuse).
+            // feature; without it there are none, and the demo allows only
+            // the changes routes declare).
+            #[cfg(feature = "matrix")]
             for (method, uri, body) in [
                 ("POST", "/api/chat/rooms/!r/messages", r#"{"body":"hi"}"#),
                 ("PUT", "/api/chat/rooms/!r/events/$e", r#"{"body":"hi"}"#),
@@ -9481,7 +9636,6 @@ exit 0
             ] {
                 let (status, body, _) = send(&app, method, uri, body.as_bytes().to_vec()).await;
                 assert_ne!(code(&body), "DEMO_MODE", "{method} {uri}: {status} {body}");
-                #[cfg(feature = "matrix")]
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {body}");
             }
         }
@@ -9539,6 +9693,7 @@ exit 0
             let app = demo_app(bare.path().to_str().unwrap(), |d| d.frame_ancestors.clear());
             let (_, _, headers) = send(&app, "GET", "/", vec![]).await;
             assert_eq!(headers["content-security-policy"], "frame-ancestors 'self'");
+            assert!(!headers.contains_key("x-frame-options"), "the demo's CSP decides");
 
             // /demo opens the start page, which signs in by itself.
             let (status, _, headers) = send(&app, "GET", "/demo", vec![]).await;
@@ -9603,6 +9758,16 @@ exit 0
             for change in [serde_json::json!({"display_name": "Someone Else"}), serde_json::json!({"email": "x@example.com"})] {
                 let (status, body, _) = send(&app, "PUT", &uri, change.to_string().into_bytes()).await;
                 assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"), "{change}");
+            }
+            // The id percent-encoded (the handler decodes it) is checked the same.
+            let encoded: String = id.to_string().bytes().map(|b| format!("%{b:02X}")).collect();
+            let change = serde_json::json!({"email": "x@example.com"});
+            let (status, body, _) = send(&app, "PUT", &format!("/api/identities/{encoded}"), change.to_string().into_bytes()).await;
+            assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"), "{encoded}");
+            // What cannot be checked is refused: an unknown id, one that does not parse.
+            for uri in [format!("/api/identities/{}", id + 1000), "/api/identities/one".to_string()] {
+                let (status, body, _) = send(&app, "PUT", &uri, change.to_string().into_bytes()).await;
+                assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "DEMO_MODE"), "{uri}");
             }
             // The same name and address (as the editor sends them) and a new signature pass.
             let same = serde_json::json!({"display_name": "Alex Morgan", "email": "alex@example.com", "signature_html": "<p>Hi</p>"});
@@ -9720,7 +9885,14 @@ exit 0
         }
     }
 
+mod asset_links;
+
+mod oidc;
+
+mod sso_only;
+
 mod mcp;
+mod mcp_oauth;
 
 mod tasks;
 
@@ -9736,14 +9908,49 @@ mod sign_in_sync;
 
 mod webhooks;
 
+mod files;
+
+mod files_immich;
+mod webdav;
+mod caldav;
+
+mod files_import;
+mod files_share;
+mod notebook;
+mod notebook_capture;
+
+mod search_all;
+
+mod mute_follow_up;
+
+mod auto_empty;
+
+mod activity_log;
+
 mod contacts;
 
 mod remote_images;
 
 mod pgp_cache;
 
+mod bulk_jobs;
+
+mod filter_suggestions;
+
+mod mbox_export;
+
 #[cfg(feature = "matrix")]
 mod chat_search;
 
 #[cfg(feature = "matrix")]
 mod chat_state;
+
+mod calendars;
+
+mod calendar_invites;
+mod calendar_shares;
+mod calendar_freebusy;
+
+mod route_table;
+
+mod shared_access;

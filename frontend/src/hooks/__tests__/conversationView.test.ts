@@ -117,18 +117,28 @@ describe("conversation view", () => {
 });
 
 describe("markReadDelayMs", () => {
-  it("keeps today's dwell for 'when opened' on computers and is immediate on phones", () => {
-    expect(markReadDelayMs(0, false)).toBe(1500);
-    expect(markReadDelayMs(0, true)).toBe(0);
+  it("'when opened' is immediate for a message opened on purpose", () => {
+    expect(markReadDelayMs(0, false)).toBe(0);
+    expect(markReadDelayMs(0, false, "open")).toBe(0);
+    expect(markReadDelayMs(0, true, "open")).toBe(0);
   });
 
-  it("waits the chosen seconds on every device", () => {
-    expect(markReadDelayMs(2, false)).toBe(2000);
-    expect(markReadDelayMs(10, true)).toBe(10_000);
+  it("'when opened' waits a moment for a message stepped to on a computer, not on phones", () => {
+    expect(markReadDelayMs(0, false, "step")).toBe(1500);
+    expect(markReadDelayMs(0, true, "step")).toBe(0);
+  });
+
+  it("waits the chosen seconds on every device, however the message was opened", () => {
+    for (const how of ["open", "step"] as const) {
+      expect(markReadDelayMs(2, false, how)).toBe(2000);
+      expect(markReadDelayMs(10, true, how)).toBe(10_000);
+    }
   });
 
   it("never marks read automatically for -1", () => {
-    expect(markReadDelayMs(-1, false)).toBeNull();
-    expect(markReadDelayMs(-1, true)).toBeNull();
+    for (const how of ["open", "step"] as const) {
+      expect(markReadDelayMs(-1, false, how)).toBeNull();
+      expect(markReadDelayMs(-1, true, how)).toBeNull();
+    }
   });
 });

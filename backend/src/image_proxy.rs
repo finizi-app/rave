@@ -30,7 +30,7 @@ use crate::link_proxy::{load_or_create_key_file, proxy_url_expiry, sign_parts};
 use crate::net_guard::is_non_public_ip;
 
 /// Largest image the proxy fetches.
-const MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 /// A failed fetch is not retried for this long (avoids hammering dead trackers/hosts).
 const NEGATIVE_TTL: Duration = Duration::from_secs(3600);
@@ -185,7 +185,7 @@ impl ImageProxy {
             for url in urls.into_iter().take(MAX_PREFETCH_PER_MESSAGE) {
                 let Ok(_permit) = this.prefetch_slots.acquire().await else { return };
                 if let Err(e) = this.get(&user_hash, &url).await {
-                    tracing::debug!(url = %url, error = %e, "Image prefetch failed");
+                    tracing::debug!(error = %e, "Image prefetch failed");
                 }
             }
         });
@@ -240,6 +240,15 @@ impl ImageProxy {
             return None;
         }
         Some(self.data_dir.join(user_hash).join("imgcache").join("avatars"))
+    }
+
+    /// Tests: `url`'s picture in the user's cache, as if fetched.
+    #[cfg(test)]
+    pub fn seed_cache(&self, user_hash: &str, url: &str, bytes: &[u8], content_type: &str) {
+        let (data, ct, _) = self.cache_paths(user_hash, url);
+        std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+        std::fs::write(&data, bytes).unwrap();
+        std::fs::write(&ct, content_type).unwrap();
     }
 
     fn cache_paths(&self, user_hash: &str, url: &str) -> (PathBuf, PathBuf, PathBuf) {

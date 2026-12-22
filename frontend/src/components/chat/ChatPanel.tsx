@@ -2,12 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MessageCircle } from "lucide-react";
-import { chatIsOn, useChatRooms, useChatState } from "@/hooks/useChat";
+import { chatIsOn, findChatRoom, useChatRooms, useChatState } from "@/hooks/useChat";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useWindowPlace } from "@/hooks/useDocumentTitle";
+import { roomTitle } from "@/lib/chat";
 import { useTranslations } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/useUiStore";
 import { ResizeHandle } from "@/components/shared/ResizeHandle";
+import { BoardInviteHint } from "./BoardInviteHint";
+import { BridgeNotice } from "./BridgeNotice";
 import { Invites } from "./Invites";
 import { RoomList } from "./RoomList";
 import { ChatTabMenu } from "./ChatTabMenu";
@@ -59,7 +63,10 @@ export function ChatPanel() {
     [maxListWidth, setListWidth],
   );
   const rooms = data?.rooms ?? [];
-  const room = rooms.find((r) => r.id === roomId) ?? null;
+  // A bridge's management room opens too (Settings → Chat → Open bridge chat), though not listed.
+  const room = findChatRoom(data, roomId);
+  // The window title names the open chat.
+  useWindowPlace("chat", room ? roomTitle(room) : null);
 
   if (!connected) return null;
 
@@ -74,6 +81,8 @@ export function ChatPanel() {
           style={isMobile ? undefined : { width: shownWidth }}
           data-testid="chat-list-pane"
         >
+          <BridgeNotice state={state.data} />
+          <BoardInviteHint />
           <Invites invites={data?.invite_list ?? []} />
           <RoomList
             rooms={rooms}

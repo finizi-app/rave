@@ -30,7 +30,8 @@ beforeEach(() => {
     skipWaiting: () => {},
   };
   new Function("self", "caches", source)(self, storage);
-  onFetch = listeners.fetch as typeof onFetch;
+  // Events get a waitUntil as in a browser (page fetches keep the worker alive).
+  onFetch = (e) => (listeners.fetch as typeof onFetch)({ waitUntil: () => {}, ...e } as FetchEvent);
 });
 
 async function dispatch(request: Request): Promise<Response | undefined> {
@@ -139,10 +140,41 @@ describe("the service worker's page handling", () => {
     expect(await dispatch(navigation(SCOPE + "api/messages/f/1/attachments/0?account_id=a"))).toBeUndefined();
   });
 
+  it("leaves WebDAV and well-known navigations out of the page cache", async () => {
+    for (const path of ["dav/files/notes.txt", ".well-known/autoconfig/mail/config-v1.1.xml"]) {
+      expect(await dispatch(navigation(SCOPE + path))).toBeUndefined();
+    }
+  });
+
   it("still serves app page navigations", async () => {
     vi.stubGlobal("fetch", async () => new Response("<html></html>"));
     let taken = false;
     onFetch({ request: navigation(SCOPE + "mail"), respondWith: () => (taken = true) });
     expect(taken).toBe(true);
+  });
+
+  it("caches pages by pathname, never with query strings", async () => {
+    const makeRes = () => {
+      const res = new Response("<html>shell</html>");
+      Object.defineProperty(res, "type", { value: "basic" });
+      return res;
+    };
+    vi.stubGlobal("fetch", async () => makeRes());
+    let response: Promise<Response> | undefined;
+    onFetch({
+      request: navigation(SCOPE + "mail?share=inline&token=secret"),
+      respondWith: (r) => (response = r),
+    });
+    expect((await response!).ok).toBe(true);
+    const cache = await storage.open("rave-pages-v3");
+    expect([...cache.entries.keys()]).toEqual([SCOPE + "mail"]);
+
+    // Offline, a different query still gets the cached page (no token kept).
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("offline");
+    });
+    let offline: Promise<Response> | undefined;
+    onFetch({ request: navigation(SCOPE + "mail?share=another"), respondWith: (r) => (offline = r) });
+    expect(await (await offline!).text()).toContain("shell");
   });
 });

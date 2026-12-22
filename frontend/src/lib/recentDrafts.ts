@@ -10,6 +10,8 @@ export interface RecentDraft {
   subject: string;
   body: string;
   isHtml: boolean;
+  /** OpenPGP as saved (X-Rave-Pgp value, null: off). */
+  pgp?: string | null;
   savedAt: number;
 }
 

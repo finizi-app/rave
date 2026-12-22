@@ -964,6 +964,28 @@ pub fn viewer_state(conn: &Connection, id: &str, me: &[String]) -> Result<Option
     Ok(Some((guest, answer)))
 }
 
+/// The stored object of a CalDAV event (`cal:<calendar>:<event>`), as the
+/// server has it: (calendar, href, object). For the scheduling engine, which
+/// compares an object before and after a write.
+pub fn object_of(conn: &Connection, id: &str) -> Result<Option<(i64, String, String)>, String> {
+    let Some((cal, event)) = super::super::store::parse_cal_id(id) else { return Ok(None) };
+    conn.query_row(
+        "SELECT e.object_href, o.raw FROM cal_events e JOIN cal_objects o ON o.calendar_id = e.calendar_id AND o.href = e.object_href
+         WHERE e.calendar_id = ?1 AND e.event_id = ?2",
+        params![cal, event],
+        |r| Ok((cal, r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// The stored object at `href` of a CalDAV calendar.
+pub fn object_at(conn: &Connection, cal: i64, href: &str) -> Result<Option<String>, String> {
+    conn.query_row("SELECT raw FROM cal_objects WHERE calendar_id = ?1 AND href = ?2", params![cal, href], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
 /// A CalDAV calendar the user may write to: (source, collection URL).
 fn writable_calendar(conn: &Connection, cal: i64) -> Result<Option<(i64, String, bool)>, String> {
     conn.query_row(
@@ -978,7 +1000,7 @@ fn writable_calendar(conn: &Connection, cal: i64) -> Result<Option<(i64, String,
 
 /// Store an object as the server has it, with its instances.
 fn put_object(conn: &Connection, cal: i64, href: &str, path: &str, etag: Option<&str>, raw: &str, events: &[feed::FeedEvent]) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = crate::db::write_tx(conn).map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM cal_events WHERE calendar_id = ?1 AND object_href = ?2", params![cal, href]).map_err(|e| e.to_string())?;
     let uid = events.iter().find_map(|e| e.uid.clone());
     tx.execute(
@@ -1195,6 +1217,21 @@ impl CalDavAccounts {
             self.note_failure(user, t.source, &row, e).await;
         }
         r
+    }
+
+    /// Whether the server of a writable CalDAV calendar sends invitations
+    /// itself (`calendar-auto-schedule`): then guests written into an event
+    /// are mailed by the server.
+    pub async fn schedules(&self, user: &str, calendar: i64) -> Result<bool, EditError> {
+        let (source, collection, writable) =
+            db::pool::with_user_db(&self.pool, user, move |c| writable_calendar(c, calendar)).await.map_err(internal)?.ok_or(EditError::NotFound)?;
+        if !writable {
+            return Err(EditError::ReadOnly);
+        }
+        let (row, password) = self.edit_session(user, source).await?;
+        let cal_url = url::Url::parse(&collection).map_err(|_| EditError::NotFound)?;
+        let session = DavSession::new(&self.http, &row.login, &password, row.origins.clone(), AuthState::from_stored(row.auth.as_deref()));
+        Ok(caldav::auto_schedule(&session, &cal_url).await?)
     }
 
     /// Answer an invitation in the user's copy (the event `id`): their

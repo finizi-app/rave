@@ -9,6 +9,8 @@ import { useAuthStore } from "@/stores/useAuthStore";
 import fi from "@/messages/fi.json";
 
 const { mockApiGet, capabilities } = vi.hoisted(() => ({ mockApiGet: vi.fn(), capabilities: new Set<string>() }));
+// Paths without the browser's zone (hooks/__tests__/fetchedTodayTimeZone.test.tsx has it).
+vi.mock("@/lib/timeZoneQuery", () => ({ timeZoneQuery: () => "" }));
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/api")>()),
   apiGet: mockApiGet,
@@ -40,9 +42,9 @@ function Settings() {
 }
 
 /** With the inbox's per-account entries switched off (the default: on). */
-function renderIt(node: ReactNode, inboxByAccount = false) {
+function renderIt(node: ReactNode, inboxByAccount = false, accountDots = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  client.setQueryData(["display-preferences"], { inbox_by_account: inboxByAccount });
+  client.setQueryData(["display-preferences"], { inbox_by_account: inboxByAccount, account_dots: accountDots });
   return render(createElement(QueryClientProvider, { client }, createElement(Settings), node));
 }
 
@@ -103,6 +105,10 @@ describe("which account an inbox message belongs to, with the inbox not split by
       true,
     );
     expect(container.textContent).toBe("");
+  });
+
+  it("no request with the entries on and the account colours off", () => {
+    renderIt(createElement(MailSourceIcon, { fetchedFrom: "Gmail" }), true, false);
     expect(mockApiGet).not.toHaveBeenCalledWith("/fetch-accounts");
   });
 

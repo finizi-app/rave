@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
-import { useAgentsReauthStore, withReauth } from "@/hooks/useReauth";
+import { useAgentsReauthStore, useSecurityReauthStore, withReauth } from "@/hooks/useReauth";
 import { useAuthStore } from "@/stores/useAuthStore";
 
 /** An app token as listed (the token itself is only in the create response). */
@@ -15,17 +15,37 @@ export interface AppToken {
   last_used_at: number | null;
   /** An agent token unused for 90 days: it no longer works. */
   expired?: boolean;
+  /** A connection an app made by signing in with OAuth (claude.ai): no token to copy; revoking disconnects it. */
+  oauth?: boolean;
 }
 
 export interface CreatedAppToken extends AppToken {
   /** `rave_<id>_<secret>`: shown once, the server keeps only a hash. */
   token: string;
+  /** The user name a WebDAV client signs in with (the Rave login). */
+  login?: string;
+}
+
+/** The scope of WebDAV app passwords (Files on your computer, `/dav/files/`). */
+export const WEBDAV_SCOPE = "files:webdav";
+
+/** Whether a token is a WebDAV app password. */
+export function isWebdavToken(scope: string): boolean {
+  return scope.split(/\s+/).includes(WEBDAV_SCOPE);
+}
+
+/** The scope of calendar app passwords (Calendars on your phone, CalDAV at `/dav/`). */
+export const CALDAV_SCOPE = "calendar:dav";
+
+/** Whether a token is a calendar app password (alone or together with Files). */
+export function isCaldavToken(scope: string): boolean {
+  return scope.split(/\s+/).includes(CALDAV_SCOPE);
 }
 
 /**
  * The scopes of MCP tokens (Settings → AI agents); see docs/mcp.md. The chat
- * scopes are offered only when the server offers the user chat; the server
- * refuses them otherwise.
+ * scopes are offered only when the server offers the user chat, the Files
+ * scope only when the server has Files; the server refuses them otherwise.
  */
 export const MCP_SCOPES = [
   "mail.read",
@@ -39,10 +59,36 @@ export const MCP_SCOPES = [
   "contacts.read",
   "contacts.write",
   "settings.read",
+  "filters.write",
+  "files.read",
+  "files.write",
   "chat.read",
   "chat.send",
 ] as const;
 export type McpScope = (typeof MCP_SCOPES)[number];
+
+/** Message keys of the scopes (settings.agents.scopes.*). */
+export const SCOPE_KEYS = {
+  "mail.read": "mailRead",
+  "mail.draft": "mailDraft",
+  "mail.organize": "mailOrganize",
+  "mail.send": "mailSend",
+  "calendar.read": "calendarRead",
+  "calendar.write": "calendarWrite",
+  "tasks.read": "tasksRead",
+  "tasks.write": "tasksWrite",
+  "contacts.read": "contactsRead",
+  "contacts.write": "contactsWrite",
+  "settings.read": "settingsRead",
+  "filters.write": "filtersWrite",
+  "files.read": "filesRead",
+  "files.write": "filesWrite",
+  "chat.read": "chatRead",
+  "chat.send": "chatSend",
+} as const satisfies Record<McpScope, string>;
+
+/** Scopes that send something in the user's name (marked in amber, with a warning). */
+export const SENDING: readonly McpScope[] = ["mail.send", "chat.send"];
 
 /** Whether a token is an AI agent's (MCP scopes) rather than a badge token. */
 export function isMcpToken(scope: string): boolean {
@@ -70,10 +116,41 @@ export function useCreateAppToken() {
   });
 }
 
+/**
+ * A WebDAV app password for one device. It can change and delete files, so
+ * the server wants a recent re-authentication: on REAUTH_REQUIRED Settings →
+ * Security's reauth dialog asks and the request is sent again.
+ */
+export function useCreateWebdavPassword() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) => withReauth(useSecurityReauthStore, () => apiPost<CreatedAppToken>("/tokens", { name, scope: WEBDAV_SCOPE })),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["app-tokens"] }),
+  });
+}
+
+/**
+ * A calendar app password for one phone or calendar app; `withFiles` lets it
+ * reach Files over WebDAV too (one password for DAVx⁵ and a file app). Like a
+ * WebDAV password it needs a recent re-authentication.
+ */
+export function useCreateCaldavPassword() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ name, withFiles }: { name: string; withFiles: boolean }) =>
+      withReauth(useSecurityReauthStore, () =>
+        apiPost<CreatedAppToken>("/tokens", { name, scope: withFiles ? `${WEBDAV_SCOPE} ${CALDAV_SCOPE}` : CALDAV_SCOPE }),
+      ),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["app-tokens"] }),
+  });
+}
+
+/** An agent token. One with `files.write` needs a recent re-authentication (the agents' reauth dialog asks, then it is sent again). */
 export function useCreateMcpToken() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, scopes }: { name: string; scopes: McpScope[] }) => apiPost<CreatedAppToken>("/tokens", { name, scopes }),
+    mutationFn: ({ name, scopes }: { name: string; scopes: McpScope[] }) =>
+      withReauth(useAgentsReauthStore, () => apiPost<CreatedAppToken>("/tokens", { name, scopes })),
     onSettled: () => qc.invalidateQueries({ queryKey: ["app-tokens"] }),
   });
 }

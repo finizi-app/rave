@@ -17,6 +17,7 @@ import { PhoneReaderSwipe } from "@/components/mail/ReaderSwipe";
 import { ArrowLeft, Menu } from "lucide-react";
 import { useTranslations } from "@/lib/i18n";
 import { ResizeHandle } from "@/components/shared/ResizeHandle";
+import { setComposeAnchor } from "@/lib/composePlacement";
 
 interface ThreePanelLayoutProps {
   sidebar: React.ReactNode;
@@ -368,6 +369,7 @@ export function ThreePanelLayout({
           </main>
           <ResizeHandle axis="y" getSize={getMessageListHeight} setSize={resizeMessageListHeight} />
           <section
+            ref={setComposeAnchor}
             data-testid="three-panel-reading-bottom"
             className="flex min-h-0 min-w-0 flex-1 flex-col border-t border-border"
           >
@@ -386,7 +388,7 @@ export function ThreePanelLayout({
     return (
       <div ref={containerRef} className="relative flex h-full min-h-0 w-full overflow-hidden">
         {sidebarPanel}
-        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col border-l border-border">
+        <div ref={setComposeAnchor} className="relative flex min-h-0 min-w-0 flex-1 flex-col border-l border-border">
           <main className="flex min-h-0 flex-1 flex-col overflow-hidden" {...(open ? { inert: true } : {})}>
             {center}
           </main>
@@ -441,7 +443,7 @@ export function ThreePanelLayout({
           className="flex min-h-0 min-w-0 flex-1"
         >
           <ResizeHandle getSize={getMessageListWidth} setSize={resizeMessageList} />
-          <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <section ref={setComposeAnchor} className="flex min-h-0 min-w-0 flex-1 flex-col">
             {reading}
           </section>
         </AnimatedDiv>

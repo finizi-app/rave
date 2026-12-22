@@ -4,7 +4,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPost } from "@/lib/api";
 import { useUiStore } from "@/stores/useUiStore";
 import type { ChatAccount, ChatRoomsResponse } from "@/types/chat";
+import type { TaskList } from "@/types/task";
 import { CHAT_ROOMS_KEY } from "./useChat";
+import { announceBoardJoined } from "./useBoards";
 
 /** What a room address leads to (POST /chat/address). */
 export interface AddressPreview {
@@ -20,8 +22,14 @@ export interface AddressPreview {
   /** The user's membership: "joined", "invited", "left", … (null: none). */
   state: string | null;
   is_space: boolean;
+  /** A shared task board: opened under Tasks, not in the chat. */
+  is_board: boolean;
+  /** What the dialog offers (backend routes/chat_new.rs `AddressAction`). */
+  action: AddressAction;
   account: ChatAccount;
 }
+
+export type AddressAction = "open" | "accept" | "join" | "closed" | "open_board" | "accept_board" | "join_board" | "closed_board";
 
 /** A person to start a chat with: on Matrix (`id` = `mxid`) or a network (`id` = the network's user ID). */
 export interface ChatPerson {
@@ -85,9 +93,24 @@ export function useAddressPreview() {
 
 export function useJoinAddress() {
   const open = useOpenWhenListed();
+  const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({ address, account }: { address: string; account?: ChatAccount }) => {
-      const r = await apiPost<{ room: string; joined: boolean }>("/chat/address/join", account ? { address, account } : { address });
+      const r = await apiPost<{ room: string; joined: boolean; board?: boolean; list?: TaskList; board_joined?: boolean }>(
+        "/chat/address/join",
+        account ? { address, account } : { address },
+      );
+      if (r.board && r.list) {
+        // A shared task board is not in the chat: its list under Tasks.
+        await qc.invalidateQueries({ queryKey: ["task-lists"] });
+        void qc.invalidateQueries({ queryKey: ["task-board-invites"] });
+        const ui = useUiStore.getState();
+        ui.setTaskSelection(r.list.id, null);
+        ui.setViewMode("tasks");
+        // Joined just now (not a board the user was on): it is under Tasks from now on.
+        if (r.board_joined) announceBoardJoined(r.list);
+        return r.room;
+      }
       await open(r.room);
       return r.room;
     },

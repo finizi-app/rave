@@ -54,6 +54,12 @@ tags.json               the tags (keyword, name, colour): the Maildir carries
                         their keywords, as another mail program would have
                         set them; Rave makes a tag of each at its first
                         sync and seed_api.py names and colours them.
+files/                  example files for Files (My files), in their folders:
+                        studio documents, the Harbor Rebrand and Website
+                        projects, a checklist PDF and a palette picture.
+files.json              those files as a list: {"path", "tags"} (tag names
+                        from tags.json); seed_api.py uploads them with their
+                        paths and tags them.
 accounts.json           the two example connected accounts (name, address,
                         auth, host) that most inbox mail is addressed to:
                         a Gmail-style personal one and the studio's work
@@ -74,6 +80,7 @@ import json
 import math
 import os
 import random
+import re
 import struct
 import sys
 import zipfile
@@ -810,6 +817,22 @@ def _col(i):
     return s
 
 
+def _formula_value(formula, rows):
+    """The value of a =SUM(X2:X9) formula over the rows given (1-based, as in
+    the sheet); None for any other formula."""
+    m = re.fullmatch(r"=SUM\(([A-Z])(\d+):\1(\d+)\)", formula)
+    if not m:
+        return None
+    col = ord(m.group(1)) - ord("A")
+    total = 0
+    for r in range(int(m.group(2)), int(m.group(3)) + 1):
+        row = rows[r - 1] if r - 1 < len(rows) else []
+        v = row[col] if col < len(row) else None
+        if isinstance(v, (int, float)):
+            total += v
+    return round(total, 2) if isinstance(total, float) else total
+
+
 def make_xlsx(sheet_name, rows):
     ct = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
           '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -826,7 +849,7 @@ def make_xlsx(sheet_name, rows):
     wb = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
           '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
           'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-          '<sheets><sheet name="%s" sheetId="1" r:id="rId1"/></sheets></workbook>' % _xml(sheet_name[:31]))
+          '<sheets><sheet name="%s" sheetId="1" r:id="rId1"/></sheets><calcPr fullCalcOnLoad="1"/></workbook>' % _xml(sheet_name[:31]))
     wbrels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
               '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
@@ -851,7 +874,11 @@ def make_xlsx(sheet_name, rows):
             if isinstance(v, (int, float)):
                 cells.append('<c r="%s"%s><v>%s</v></c>' % (ref, style, v))
             elif isinstance(v, str) and v.startswith("="):
-                cells.append('<c r="%s"%s><f>%s</f></c>' % (ref, style, _xml(v[1:])))
+                # The value too, as Excel saves it: viewers that show stored
+                # values (no recalculation on open) would show an empty cell.
+                value = _formula_value(v, rows)
+                cached = "" if value is None else "<v>%s</v>" % value
+                cells.append('<c r="%s"%s><f>%s</f>%s</c>' % (ref, style, _xml(v[1:]), cached))
             else:
                 cells.append('<c r="%s" t="inlineStr"%s><is><t>%s</t></is></c>' % (ref, style, _xml(str(v))))
         xr.append('<row r="%d">%s</row>' % (r, "".join(cells)))
@@ -3270,6 +3297,255 @@ def write_maildir(gen, out):
     return counts
 
 
+# Pictures of text drawn once by assets/make_assets.py (Pillow, Liberation
+# fonts) and kept beside this script, so seeding needs no Pillow.
+ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+
+def asset(name):
+    with open(os.path.join(ASSETS, name), "rb") as fh:
+        return fh.read()
+
+
+def png_gray(data):
+    """(width, height, the zlib stream of its rows) of an 8-bit greyscale,
+    non-interlaced PNG (what make_assets.py writes)."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    at, idat, head = 8, [], None
+    while at < len(data):
+        n, tag = struct.unpack(">I4s", data[at:at + 8])
+        body = data[at + 8:at + 8 + n]
+        if tag == b"IHDR":
+            head = struct.unpack(">IIBBBBB", body)
+        elif tag == b"IDAT":
+            idat.append(body)
+        at += 12 + n
+    w, h, depth, color, _, _, interlace = head
+    if (depth, color, interlace) != (8, 0, 0):
+        raise ValueError("not an 8-bit greyscale, non-interlaced PNG")
+    return w, h, b"".join(idat)
+
+
+def scanned_pdf(png, title, author, date=None):
+    """A one-page A4 PDF that is only a picture of the page, as a scanner
+    makes it: no text layer, so only OCR finds its words. The PNG's rows go
+    in as they are (PDF's Flate filter takes PNG's row predictors)."""
+    w, h, rows = png_gray(png)
+    info = "<< /Title (%s) /Author (%s) /Producer (Demo Scanner 2.1)" % (
+        _pdf_str(title).decode("latin-1"), _pdf_str(author).decode("latin-1"))
+    if date:
+        info += " /CreationDate (D:%s)" % date.astimezone(UTC).strftime("%Y%m%d%H%M%SZ")
+    content = b"q 595 0 0 842 0 0 cm /Im1 Do Q\n"
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>",
+        (b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 "
+         b"/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns %d >> /Length %d >>\nstream\n"
+         % (w, h, w, len(rows))) + rows + b"\nendstream",
+        b"<< /Length %d >>\nstream\n" % len(content) + content + b"endstream",
+        (info + " >>").encode("latin-1"),
+    ]
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(out.tell())
+        out.write(b"%d 0 obj\n" % i + body + b"\nendobj\n")
+    xref = out.tell()
+    out.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1))
+    for off in offsets:
+        out.write(b"%010d 00000 n \n" % off)
+    out.write(b"trailer\n<< /Size %d /Root 1 0 R /Info 6 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref))
+    return out.getvalue()
+
+
+def _packbits(row):
+    """PackBits, as PSD codes each row of a channel."""
+    out, i, n = bytearray(), 0, len(row)
+    while i < n:
+        j = i
+        while j + 1 < n and row[j + 1] == row[i] and j - i < 127:
+            j += 1
+        if j > i:
+            out += bytes([257 - (j - i + 1), row[i]])
+            i = j + 1
+            continue
+        j = i
+        while j + 1 < n and j - i < 127 and not (j + 2 < n and row[j + 1] == row[j + 2]):
+            j += 1
+        out += bytes([j - i]) + bytes(row[i:j + 1])
+        i = j + 1
+    return bytes(out)
+
+
+def _psd_channel(plane, w, h):
+    """A channel's rows PackBits-coded: compression 1, the rows' lengths, the rows."""
+    rows = [_packbits(plane[y * w:(y + 1) * w]) for y in range(h)]
+    return struct.pack(">H", 1) + b"".join(struct.pack(">H", len(r)) for r in rows) + b"".join(rows)
+
+
+def make_psd(w, h, layers):
+    """A layered RGB Photoshop file with its composite ("Maximize
+    compatibility"), standard library only. `layers` bottom first:
+    (name, pixel(x, y) -> (r, g, b, a) or None, visible). Every layer covers
+    the whole canvas; the composite is the visible layers over white."""
+    planes = []
+    comp = [[255.0] * (w * h) for _ in range(3)]
+    for name, pixel, visible in layers:
+        ch = [bytearray(w * h) for _ in range(4)]
+        for y in range(h):
+            for x in range(w):
+                c = pixel(x, y)
+                if c is None:
+                    continue
+                i = y * w + x
+                for k in range(4):
+                    ch[k][i] = c[k]
+                if visible:
+                    a = c[3] / 255.0
+                    for k in range(3):
+                        comp[k][i] = comp[k][i] * (1 - a) + c[k] * a
+        planes.append((name, ch, visible))
+    records, data = io.BytesIO(), io.BytesIO()
+    for name, ch, visible in planes:
+        coded = [(-1, _psd_channel(ch[3], w, h))] + [(k, _psd_channel(ch[k], w, h)) for k in range(3)]
+        records.write(struct.pack(">iiiiH", 0, 0, h, w, len(coded)))
+        for cid, c in coded:
+            records.write(struct.pack(">hI", cid, len(c)))
+            data.write(c)
+        raw = name.encode("latin-1")[:255]
+        pascal = bytes([len(raw)]) + raw
+        pascal += b"\0" * (-len(pascal) % 4)
+        extra = struct.pack(">II", 0, 0) + pascal
+        records.write(b"8BIMnorm" + bytes([255, 0, 0 if visible else 2, 0]) + struct.pack(">I", len(extra)) + extra)
+    info = struct.pack(">h", len(planes)) + records.getvalue() + data.getvalue()
+    info += b"\0" * (len(info) % 2)
+    layer_section = struct.pack(">I", len(info)) + info + struct.pack(">I", 0)
+    merged = [bytes(int(round(v)) for v in comp[k]) for k in range(3)]
+    rows = [_packbits(merged[k][y * w:(y + 1) * w]) for k in range(3) for y in range(h)]
+    out = io.BytesIO()
+    out.write(b"8BPS" + struct.pack(">H6xHIIHH", 1, 3, h, w, 8, 3))
+    out.write(struct.pack(">I", 0))  # colour mode data
+    out.write(struct.pack(">I", 0))  # image resources
+    out.write(struct.pack(">I", len(layer_section)) + layer_section)
+    out.write(struct.pack(">H", 1) + b"".join(struct.pack(">H", len(r)) for r in rows) + b"".join(rows))
+    return out.getvalue()
+
+
+def psd_poster():
+    """A small poster draft in layers: paper, a sun, two pines, a frame, and
+    a hidden layer of an earlier sun colour (layers to switch in PhotoCraft)."""
+    w, h = 240, 320
+
+    def paper(x, y):
+        return _mix((246, 240, 228), (226, 214, 190), y / h) + (255,)
+
+    def sun(colour):
+        def px(x, y):
+            d = math.hypot(x - 150, y - 120) - 52
+            return None if d > 1 else colour + (255 if d < 0 else 128,)
+        return px
+
+    def pines(x, y):
+        for cx, top, half in ((84, 110, 44), (138, 150, 38)):
+            if top <= y <= 270 and abs(x - cx) <= (y - top) * half / (270 - top):
+                return (34, 77, 62, 255)
+        if 266 <= y <= 290 and 50 <= x <= 190:
+            return (60, 60, 64, 255)
+        return None
+
+    def frame(x, y):
+        return (34, 77, 62, 255) if min(x, y, w - 1 - x, h - 1 - y) < 8 else None
+
+    return make_psd(w, h, [("Paper", paper, True), ("Sun (first idea)", sun((214, 120, 84)), False),
+                           ("Sun", sun((240, 190, 90)), True), ("Pines", pines, True), ("Frame", frame, True)])
+
+
+def chat_docx():
+    """The document posted in the demo's chat (chat_seed.py); its office
+    preview is warmed like the Files' (warm_previews.py)."""
+    return make_docx("Copperleaf - spring menu notes", [
+        "Menu boards:", "Three boards, the same layout as the winter ones; the specials board stays chalk.",
+        "Changes:", "Rhubarb tart and the cardamom bun replace the gingerbread items.",
+        "Print:", "Proof v3 by Thursday, print run of 40 table cards."])
+
+
+CHAT_DOCX_NAME = "Copperleaf spring menu - notes.docx"
+
+
+def demo_files(me_name):
+    """Example files for Files: (path, bytes, tag names). Generic studio
+    documents only, made here like the attachments."""
+    checklist = Pdf(title="Studio checklist", author=me_name)
+    p = checklist.page()
+    p.text(60, 80, "Studio checklist", size=20, bold=True)
+    y = 120
+    for line in ["Back up the shared drive every Friday", "Order paper samples before each print run",
+                 "Check font licences for every new client", "Archive finished projects after invoicing",
+                 "Book the meeting room for kickoffs"]:
+        p.text(72, y, "-  " + line, size=11)
+        y += 22
+    rates = [["Service", "Unit", "Rate (SEK)"], ["Design", "hour", 1150], ["Art direction", "hour", 1350],
+             ["Project management", "hour", 950], ["Print handling", "order", 1500]]
+    return [
+        ("Studio/Brand guidelines.docx", make_docx("Lumen & Pine - Brand guidelines", [
+            "Logo:", "The sun behind two pines, never stretched or recoloured.",
+            "Colours:", "Pine green, warm sand and off-white; see Palette.png.",
+            "Type:", "One serif for headings, one sans for text.",
+            "Tone:", "Calm, precise and friendly."]), []),
+        ("Studio/Rates 2027.xlsx", make_xlsx("Rates", rates), []),
+        ("Studio/Palette.png", png_palette([(34, 77, 62), (214, 190, 150), (246, 244, 238), (60, 60, 64)]), []),
+        ("Studio/Studio checklist.pdf", checklist.render(), ["Follow up"]),
+        ("Projects/Harbor Rebrand/Proposal - Harbor & Finch.docx", make_docx("Proposal for Harbor & Finch", [
+            "Scope:", "Research, concepts, refinement and delivery.",
+            "Timeline:", "Discovery three weeks, concepts five weeks.",
+            "Next steps:", "Sign the proposal and we book the kickoff."]), ["Clients/Harbor & Finch"]),
+        ("Projects/Harbor Rebrand/Estimate - Harbor & Finch.xlsx", make_xlsx("Estimate", [
+            ["Item", "Hours", "Rate (SEK)", "Total (SEK)"], ["Discovery and moodboard", 16, 1150, "=B2*C2"],
+            ["Concept sketches", 24, 1150, "=B3*C3"], ["Refinement", 12, 1150, "=B4*C4"],
+            ["Sum", "", "", "=SUM(D2:D4)"]]), ["Clients/Harbor & Finch"]),
+        ("Projects/Harbor Rebrand/Moodboard.png", png_landscape(480, 240, "harbor-moodboard"), ["Clients/Harbor & Finch"]),
+        ("Projects/Website/Sitemap.docx", make_docx("Website - Sitemap", [
+            "Home", "Work: one page per project", "Studio: people and how we work", "Journal", "Contact"]), []),
+        ("Projects/Website/Launch plan.xlsx", make_xlsx("Launch", [
+            ["Step", "Owner", "Week"], ["Content freeze", "Alex", 1], ["Review with the team", "Studio", 2],
+            ["Go live", "Alex", 3]]), []),
+        ("Personal/Packing list.docx", make_docx("Packing list", [
+            "Passport and tickets", "Charger and adapter", "Sketchbook", "Rain jacket"]), ["Personal"]),
+        # Search inside files: a photographed receipt (OCR of a picture,
+        # "cardamom") and a scanned letter without a text layer (OCR of a
+        # PDF, "mezzanine").
+        ("Personal/Receipts/Bramble Bakery receipt.png", asset("receipt.png"), ["Personal"]),
+        ("Studio/Scans/Storage agreement (scan).pdf",
+         scanned_pdf(asset("scan-page.png"), "Scan 0042", "Demo Scanner"), []),
+        # A layered Photoshop file: a thumbnail and a preview from its
+        # composite, the layers in PhotoCraft.
+        ("Projects/Website/Poster draft.psd", psd_poster(), []),
+    ]
+
+
+def write_files(out, me_name):
+    files = demo_files(me_name)
+    listed = []
+    for path, data, tags in files:
+        target = os.path.join(out, "files", *path.split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as fh:
+            fh.write(data)
+        listed.append({"path": path, "tags": tags})
+    # The chat's office document, for warm_previews.py (chat_seed.py posts
+    # the same bytes).
+    os.makedirs(os.path.join(out, "chat-files"), exist_ok=True)
+    with open(os.path.join(out, "chat-files", CHAT_DOCX_NAME), "wb") as fh:
+        fh.write(chat_docx())
+    with open(os.path.join(out, "files.json"), "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(listed, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    return len(listed)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Generate a made-up demo mailbox for Rave.")
     ap.add_argument("--out", required=True)
@@ -3303,6 +3579,7 @@ def main(argv=None):
         json.dump([{"keyword": kw, "name": name, "color": color} for kw, name, color in TAGS], fh,
                   indent=2, ensure_ascii=False)
         fh.write("\n")
+    n_files = write_files(args.out, args.name)
     accounts = [gen.accounts[k] for k in ("personal", "work")]
     with open(os.path.join(args.out, "accounts.json"), "w", encoding="utf-8", newline="\n") as fh:
         json.dump(accounts, fh, indent=2, ensure_ascii=False)
@@ -3312,7 +3589,7 @@ def main(argv=None):
     for f in FOLDERS:
         print("%-24s %5d messages %8.1f KB" % (f, counts[f][0], counts[f][1] / 1024))
     print("%-24s %5d messages %8.1f KB" % ("total", total_n, total_b / 1024))
-    print("calendar events: %d, contacts: %d" % (len(cal), len(contacts)))
+    print("calendar events: %d, contacts: %d, files: %d" % (len(cal), len(contacts), n_files))
     tagged = {kw: sum(kw in m.keywords for m in gen.msgs) for kw, _, _ in TAGS}
     print("tags: " + ", ".join("%s %d" % (name, tagged[kw]) for kw, name, _ in TAGS))
     return 0

@@ -59,16 +59,37 @@ fn a_change_keeps_everything_else_byte_for_byte() {
 }
 
 #[test]
+fn notes_are_appended_to_what_the_object_holds() {
+    let raw = new_object("n-1", &Patch { title: Some("Call".into()), ..Patch::default() }, at("2027-05-01T12:00:00Z")).unwrap();
+    let add = |raw: &str, text: &str| apply(raw, &Patch { notes_append: Some(text.into()), ..Patch::default() }, at("2027-05-02T12:00:00Z"));
+    let once = add(&raw, "Rang Alice; no answer").unwrap();
+    assert_eq!(parse(&once, chrono_tz::UTC).unwrap().notes, "Rang Alice; no answer", "no blank line before the first");
+    let twice = add(&once, "\nMailed Bob\n").unwrap();
+    assert_eq!(parse(&twice, chrono_tz::UTC).unwrap().notes, "Rang Alice; no answer\n\nMailed Bob");
+    // Not with notes, not empty; too long then: refused, nothing cut.
+    let both = Patch { notes: Some("x".into()), notes_append: Some("y".into()), ..Patch::default() };
+    assert_eq!(both.check(), Err("notes_append"));
+    assert_eq!(add(&twice, " \n "), Err(ApplyError::Invalid("notes_append")));
+    let full = apply(&raw, &Patch { notes: Some("x".repeat(MAX_NOTES_CHARS - 2)), ..Patch::default() }, at("2027-05-02T12:00:00Z")).unwrap();
+    assert_eq!(add(&full, "y"), Err(ApplyError::Invalid(NOTES_TOO_LONG)));
+}
+
+#[test]
 fn new_tasks_round_trip_every_field() {
     let patch = Patch {
         title: Some("Réserver la salle; vite, svp".into()),
         notes: Some("Line one\nLine two: ÅÄÖ 🎉".into()),
+        notes_append: None,
         due: Some(Some(DueInput { value: "2027-06-01T09:30".into(), all_day: false, zone: Some("Europe/Stockholm".into()) })),
         priority: Some(5),
         completed: Some(false),
         parent_uid: Some(Some("parent-1".into())),
         reminder_minutes: Some(Some(15)),
         mail: Some(Some(MailLink { message_id: Some("<abc@example.com>".into()), folder: Some("INBOX/Projects".into()), uid: Some(42) })),
+        status: None,
+        column: Some(Some("review".into())),
+        categories: Some(vec!["Bug, urgent".into(), "Docs".into()]),
+        links: Some(vec![("blocked_by".into(), "other-1".into()), ("related".into(), "other-2".into())]),
     };
     let out = new_object("new-1", &patch, at("2027-05-01T12:00:00Z")).unwrap();
     assert!(out.contains("BEGIN:VTIMEZONE") && out.contains("TZID:Europe/Stockholm"), "a zone of its own");
@@ -81,7 +102,13 @@ fn new_tasks_round_trip_every_field() {
     assert_eq!(t.notes, "Line one\nLine two: ÅÄÖ 🎉");
     assert_eq!(t.due.as_ref().map(|d| (d.value.as_str(), d.all_day, d.zone.as_deref())), Some(("2027-06-01T09:30:00", false, Some("Europe/Stockholm"))));
     assert_eq!((t.priority, t.parent_uid.as_deref(), t.reminder_minutes), (5, Some("parent-1"), Some(15)));
+    assert!(out.contains("CATEGORIES:Bug\\, urgent,Docs"), "{out}");
+    assert_eq!(t.categories, ["Bug, urgent", "Docs"], "an escaped comma stays in its category");
+    assert_eq!(t.links, [("blocked_by".to_string(), "other-1".to_string()), ("related".to_string(), "other-2".to_string())], "links as RELATED-TO");
+    assert!(out.contains("RELATED-TO;RELTYPE=DEPENDS-ON:other-1") && out.contains("RELATED-TO;RELTYPE=X-RAVE-RELATED:other-2"));
+    assert_eq!(t.parent_uid.as_deref(), Some("parent-1"), "a link is no parent");
     assert_eq!(t.mail, Some(MailLink { message_id: Some("<abc@example.com>".into()), folder: Some("INBOX/Projects".into()), uid: Some(42) }));
+    assert_eq!(t.column.as_deref(), Some("review"));
     // 09:30 Stockholm summer time = 07:30Z; 15 min before.
     assert_eq!(t.reminder_at, Some(at("2027-06-01T07:15:00Z").timestamp()));
     // Folded at 75 octets, never inside a character.
@@ -199,4 +226,58 @@ fn utc_due_times_stay_utc() {
     let out = new_object("u", &p, Utc::now()).unwrap();
     assert!(out.contains("DUE:20270101T100000Z") && !out.contains("VTIMEZONE"));
     assert_eq!(parse(&out, STOCKHOLM).unwrap().due.unwrap().value, "2027-01-01T10:00:00Z");
+}
+
+#[test]
+fn board_moves_set_status_and_column_and_keep_the_rest() {
+    let now = at("2027-03-01T10:00:00Z");
+    let set = |raw: &str, status: Option<&str>, column: Option<Option<&str>>| {
+        let p = Patch { status: status.map(str::to_string), column: column.map(|c| c.map(str::to_string)), ..Patch::default() };
+        apply(raw, &p, now).unwrap()
+    };
+    let doing = set(THEIRS, Some("IN-PROCESS"), None);
+    let t = parse(&doing, STOCKHOLM).unwrap();
+    assert_eq!((t.status.as_deref(), t.completed, t.column.as_deref()), (Some("IN-PROCESS"), false, None));
+    for kept in ["CATEGORIES:Home", "X-OTHER-APP-COLOR:#ff0000", "RELATED-TO;RELTYPE=SIBLING:other@example.com", "TRIGGER;RELATED=END:-PT30M"] {
+        assert!(doing.contains(kept), "{kept} kept: {doing}");
+    }
+    // A column without a status of its own: NEEDS-ACTION plus X-RAVE-COLUMN.
+    let review = set(&doing, Some("NEEDS-ACTION"), Some(Some("review")));
+    let t = parse(&review, STOCKHOLM).unwrap();
+    assert_eq!((t.status.as_deref(), t.column.as_deref()), (Some("NEEDS-ACTION"), Some("review")));
+    assert_eq!(review.matches("X-RAVE-COLUMN").count(), 1);
+    let again = set(&review, None, Some(Some("qa")));
+    assert_eq!((again.matches("X-RAVE-COLUMN").count(), parse(&again, STOCKHOLM).unwrap().column.as_deref()), (1, Some("qa")));
+    // Done: COMPLETED with its time; back out of done: no COMPLETED left.
+    let done = set(&review, Some("COMPLETED"), Some(None));
+    let t = parse(&done, STOCKHOLM).unwrap();
+    assert!(t.completed && t.completed_at.is_some() && t.column.is_none());
+    assert!(done.contains("PERCENT-COMPLETE:100"));
+    let cancelled = set(&done, Some("CANCELLED"), None);
+    let t = parse(&cancelled, STOCKHOLM).unwrap();
+    assert_eq!((t.status.as_deref(), t.completed, t.completed_at.as_deref()), (Some("CANCELLED"), true, None));
+    assert!(!cancelled.contains("PERCENT-COMPLETE:100") && !cancelled.contains("\r\nCOMPLETED:"));
+    let open = set(&done, Some("NEEDS-ACTION"), None);
+    assert!(!parse(&open, STOCKHOLM).unwrap().completed && !open.contains("\r\nCOMPLETED:"));
+    // Checked: a known status, not with `completed`; a column id that cannot add a line.
+    let bad = |p: Patch| p.check().unwrap_err();
+    assert_eq!(bad(Patch { status: Some("DONE".into()), ..Patch::default() }), "status");
+    assert_eq!(bad(Patch { status: Some("COMPLETED".into()), completed: Some(true), ..Patch::default() }), "status");
+    assert_eq!(bad(Patch { column: Some(Some("a\r\nX-EVIL:1".into())), ..Patch::default() }), "column");
+    // An X-RAVE-COLUMN Rave would not write is not read.
+    let odd = THEIRS.replace("CATEGORIES:Home\r\n", "X-RAVE-COLUMN:not a column!\r\n");
+    assert_eq!(parse(&odd, STOCKHOLM).unwrap().column, None);
+}
+
+#[test]
+fn categories_are_read_from_every_line_and_replaced_whole() {
+    let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:c-1\r\nSUMMARY:T\r\nCATEGORIES:Work,Home\r\nCATEGORIES:home, Later \r\nX-OTHER:kept\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let t = parse(raw, chrono_tz::UTC).unwrap();
+    assert_eq!(t.categories, ["Work", "Home", "home", "Later"]);
+    let out = apply(raw, &Patch { categories: Some(vec!["Bug".into()]), ..Patch::default() }, at("2027-05-01T12:00:00Z")).unwrap();
+    assert_eq!(parse(&out, chrono_tz::UTC).unwrap().categories, ["Bug"]);
+    assert!(out.contains("X-OTHER:kept"));
+    let none = apply(&out, &Patch { categories: Some(Vec::new()), ..Patch::default() }, at("2027-05-01T12:00:00Z")).unwrap();
+    assert!(!none.contains("CATEGORIES"));
+    assert_eq!(Patch { categories: Some(vec!["a\u{7}".into()]), ..Patch::default() }.check(), Err("labels"));
 }

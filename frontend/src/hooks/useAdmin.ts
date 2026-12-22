@@ -1,8 +1,8 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiGet, apiPost, downloadViaLink } from "@/lib/api";
-import type { AdminLogEntry, AdminUsers, ExportTicket, OneTimePassword } from "@/types/admin";
+import { apiDelete, apiGet, apiPost, apiPut, downloadViaLink } from "@/lib/api";
+import type { AdminLogEntry, AdminSsoLink, AdminUsers, ExportTicket, InvitationResult, OneTimePassword, SsoInvitation } from "@/types/admin";
 import { createReauthStore, reauthAt, withReauth } from "@/hooks/useReauth";
 
 /**
@@ -52,6 +52,28 @@ function useAdminMutation<A, T>(fn: (arg: A) => Promise<T>) {
 const userPath = (login: string, action: string) => `/admin/users/${encodeURIComponent(login)}/${action}`;
 
 export const useAddUser = () => useAdminMutation((login: string) => apiPost<OneTimePassword>("/admin/users", { login }));
+/** Invite a user (existing or new) to link their SSO account with one provider. */
+export const useInviteUser = () =>
+  useAdminMutation(({ login, providerId }: { login: string; providerId: string }) =>
+    apiPost<InvitationResult>("/admin/invitations", { login, providerId }),
+  );
+export function useAdminInvitations() {
+  return useQuery({
+    queryKey: ["admin", "invitations"],
+    queryFn: () => adminCall(() => apiGet<{ invitations: SsoInvitation[] }>("/admin/invitations")),
+    retry: false,
+  });
+}
+export const useResendInvitation = () =>
+  useAdminMutation((id: string) => apiPost<InvitationResult>(`/admin/invitations/${encodeURIComponent(id)}/resend`, {}));
+export const useRevokeInvitation = () =>
+  useAdminMutation(({ id, removeUser }: { id: string; removeUser?: boolean }) =>
+    /** `userKept`: removing the user was asked for but the account was kept,
+     *  because it has been used (`used`) or that could not be checked. */
+    apiDelete<{ removed: boolean; userRemoved?: boolean; userKept?: "used" | "unavailable" | null }>(
+      `/admin/invitations/${encodeURIComponent(id)}${removeUser ? "?removeUser=true" : ""}`,
+    ),
+  );
 export const useResetPassword = () =>
   useAdminMutation((login: string) => apiPost<OneTimePassword>(userPath(login, "reset-password"), {}));
 /** Remove a user's two-step verification (they lost their authenticator). */
@@ -75,6 +97,25 @@ export const useExportUser = () =>
     downloadViaLink(`/admin/exports/${encodeURIComponent(ticket.token)}`, ticket.fileName);
     return ticket;
   });
+/** A user's own Files quota in MB (0: no limit), or null for the server's. */
+export const useSetFilesQuota = () =>
+  useAdminMutation(({ login, quotaMb }: { login: string; quotaMb: number | null }) =>
+    apiPut<{ quotaMb: number | null }>(userPath(login, "files-quota"), { quotaMb }),
+  );
+/** A user's single sign-on links (null: none asked for). */
+export function useUserSsoLinks(login: string | null) {
+  return useQuery({
+    queryKey: ["admin", "sso-links", login],
+    queryFn: () => adminCall(() => apiGet<{ links: AdminSsoLink[] }>(userPath(login ?? "", "sso-links"))).then((r) => r.links),
+    enabled: login != null,
+    retry: false,
+  });
+}
+/** Remove one link; the sessions signed in through it are signed out. */
+export const useRemoveSsoLink = () =>
+  useAdminMutation(({ login, providerId }: { login: string; providerId: string }) =>
+    apiDelete<{ removed: boolean }>(`${userPath(login, "sso-links")}/${encodeURIComponent(providerId)}`),
+  );
 /** Delete (mail kept for the grace period); `confirm` is the login typed again. */
 export const useDeleteUser = () =>
   useAdminMutation((login: string) =>

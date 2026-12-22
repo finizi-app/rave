@@ -9,7 +9,7 @@ The essentials:
 |------------------|-----------|----------------------------------------|
 | `IMAP_HOST`      | none      | IMAP server hostname (**required**)    |
 | `SMTP_HOST`      | none      | SMTP server hostname (required unless every address sends through a connected account or its own server) |
-| `DATA_DIR`       | `/data`   | Persistent data storage directory      |
+| `DATA_DIR`       | `/data`   | Persistent data storage directory. Must be on a local disk: the databases are SQLite, whose locking does not work reliably on a network file system (NFS, SMB), where Rave gets slow or does not start; it warns at start when `DATA_DIR` is on one. Files' contents can go on a share with `FILES_DIR`. |
 | `BASE_PATH`      | none      | Base path prefix for a reverse proxy (e.g. `/webmail`) |
 | `PGP_ENABLED`    | `true`    | In-browser PGP sign/encrypt/verify/decrypt |
 | `WEBAUTHN_RP_ID` | none      | WebAuthn relying party ID; required for passkey login |
@@ -33,7 +33,8 @@ The essentials:
 | `STATIC_DIR`                 | `./static`    | Frontend static files directory                                                |
 | `ENVIRONMENT`                | `development` | `production` refuses cross-origin requests (no permissive CORS): use it for every real install. It no longer decides the cookies' `Secure` flag (it did up to 0.10): `COOKIE_SECURE` does |
 | `COOKIE_SECURE`              | `auto`        | The `Secure` flag on every cookie Rave sets (sign-in, session, the OAuth nonce of connected accounts and Google Calendar). `auto`: `Secure` when the browser reached Rave over https, so plain http on a LAN address works without `ENVIRONMENT=development`; see [Cookies over http and https](#cookies-over-http-and-https). `true`: always (a browser then keeps no sign-in over plain http). `false`: never, not even over https; only for something in front of Rave that needs it. Any other value stops Rave at start; the log says at start which mode is in effect |
-| `WEBAUTHN_RP_ORIGIN`         | none          | WebAuthn relying party origin (e.g. `https://box.example.com`); must match exactly |
+| `WEBAUTHN_RP_ORIGIN`         | none          | WebAuthn relying party origin (e.g. `https://box.example.com`); must match exactly. Also Rave's public address for OAuth for AI agents (`MCP_OAUTH_ENABLED`), which is off without it |
+| `PASSKEY_ANDROID_APPS`       | none          | Android app builds, besides the Play app, that may use passkeys for this server in their WebView: comma-separated `package:SHA256` pairs, the SHA-256 of the build's signing certificate as `keytool -list -v` or the Play Console shows it (colons optional), e.g. `se.sensnology.rave.test:C0:A6:…`. Each is listed in `/.well-known/assetlinks.json` and its `android:apk-key-hash:` origin is accepted in passkey sign-in and enrolment. By default only the Play app (`se.sensnology.rave`, signed with Google's Play app signing key) is trusted. Add only builds whose signing key you trust as much as your passkeys: anyone holding that key can build an app that signs in with them. For the side-by-side test build on a development server, or an app you build and sign yourself. An entry that does not parse stops Rave at start |
 | `SIEVE_HOST`                 | none          | ManageSieve server hostname; when set, filters are also pushed as Sieve scripts |
 | `SIEVE_PORT`                 | `4190`        | ManageSieve server port                                                        |
 | `RSPAMD_URL`                 | none          | Base URL for rspamd's HTTP API; enables spam/ham training when set             |
@@ -51,21 +52,38 @@ The essentials:
 | `DOVEADM_API_URL`            | none          | Dovecot's doveadm HTTP API (e.g. `http://dovecot:8080/doveadm/v1`), with a key from `DOVEADM_API_KEY_FILE` (read on every use) or `DOVEADM_API_KEY`. Enables Export and Delete under Administration → Users: folders, Sieve scripts and purging go through the API; the export reads the Maildir files read-only at the paths it gives (the API cannot return 8-bit mail intact). See deploy/stack/README.md |
 | `DOVEADM_API_KEY_FILE`       | none          | File with the doveadm API key (the stack generates `/etc/dovecot/auth/doveadm-api.key`) |
 | `DOVEADM_API_KEY`            | none          | The doveadm API key itself, instead of a file |
+| `SSO_INTROSPECT_BIND`        | none          | Bind address for Rave's internal SSO mailbox-token introspection listener (for the bundled Dovecot). The stack sets `0.0.0.0:3002` (internal network only, not published); the all-in-one image and the LXC install set `127.0.0.1:3002`. Unset: SSO sign-in and mailbox XOAUTH2 are off (provider setup and linking still work). See [docs/sso.md](sso.md) |
+| `SSO_INTROSPECT_SECRET_FILE` | none          | File with the shared secret Dovecot sends as HTTP Basic auth to the internal SSO listener (the stack, all-in-one image and LXC install generate `/etc/dovecot/auth/sso-introspect.key` or `/data/auth/sso-introspect.key` and set this). Read on every request |
+| `DISABLE_SSO_ONLY`           | `false`       | Emergency override for the stored *Only allow SSO for authentication* setting (Settings → Security → SSO administration): `true` makes the normal login page and password/passkey sign-in work again without changing the stored setting. Remove it and restart to restore the stored policy. Logs a warning at start when set. See [docs/sso.md](sso.md#sso-only-mode) |
 | `USER_DELETE_GRACE_DAYS`     | `30`          | Days a user deleted under Administration → Users keeps their mail (and can be restored) before the daily job removes it with their login. `0`: at the next run |
 | `RUST_LOG`                   | `info`        | Log level filter                                                               |
 | `SIEVE_SCRIPT` | none | Edit this server-side script as the filter rules (a name, or `active`). Needs `SIEVE_HOST`. Without it, rules stay in SQLite as upstream. |
 | `IMAGE_PROXY_ENABLED` | `false` | Load remote images through the privacy proxy and drop tracking pixels. Each user chooses in Settings → Reading → Privacy → *Remote images*: through the proxy (the default when it is on), only from contacts and allowed senders, or never by themselves; without the proxy images wait for *Show images* unless the user allows the sender (they would come straight from the sender's server). See [features.md](features.md#privacy-and-security). |
-| `AVATARS_ENABLED` | `true` | Sender images from BIMI, Gravatar/Libravatar and website icons, each only when the user turns that source on (Settings → Reading; BIMI is on by default). The server looks them up when new mail arrives (mail from the last `IMAGE_PREFETCH_DAYS`; the sender's own domain may be asked) and, for senders not cached yet, when a row or a contact without a photo of its own is shown (then only the registrable domain, never a subdomain or the domain's own Libravatar server; the Contacts view asks for every address of the contacts it shows, so with Gravatar/Libravatar on, every contact's address hash goes to them), over https on port 443 only, and caches them per user under the image cache (`DATA_DIR/<user>/imgcache/avatars`, pruned with it and kept under 32 MB per user; BIMI logos and site icons once per domain), so the browser contacts no one else; works with or without `IMAGE_PROXY_ENABLED`. At most 6 lookups at a time (2 per user, one per domain) and 2,000 new ones per user and hour (rows, conversations and the Contacts view share them); a row whose lookup cannot start within a few seconds shows the letter and is asked again later. `false`: no lookups, only contacts' photos. Always off with `DEMO_MODE`. See [features.md](features.md#sender-images). Why a sender got no image is logged at debug level, per source (`bimi`, `gravatar`, `favicon`) with the domain and the reason (DNS failure, no DMARC or BIMI record, DMARC not enforcing, HTTP status, wrong content type, too large, timeout, freemail skipped), never the address (Gravatar lookups show the first 8 characters of its hash): `RUST_LOG=info,rav_email_server::avatars=debug`. |
-| `CSP_ENABLED` | `true` | Send a Content-Security-Policy with the app's pages: scripts only from this server plus the inline scripts hashed into `csp-hashes.json` by the frontend build (`bun run build`); without that file no policy is sent. `false` turns it off. |
+| `PGP_KEYSERVERS` | `keys.openpgp.org` | Public key servers asked for a recipient's (or a signed message's sender's) PGP key when WKD finds none: a comma-separated list, asked in order, of `keys.openpgp.org` and `keys.mailvelope.com` (also `openpgp`, `mailvelope`). The Rave server asks them, never the browser, and the browser only uses a key that carries the address. Only users with PGP keys of their own cause lookups, and answers are cached in memory (a key for an hour, no key for 15 minutes). Each lookup sends the address to the key server, so `off` (or empty) asks none and keeps lookups to the address's own domain (WKD). An unknown name stops Rave at start. Nothing without `PGP_ENABLED`; always off with `DEMO_MODE`. See [PGP key lookups](privacy-security.md#pgp-key-lookups) |
+| `AVATARS_ENABLED` | `true` | Sender images from BIMI, Gravatar/Libravatar and website icons, each only when the user turns that source on (Settings → Reading; BIMI is on by default). The server looks them up when new mail arrives (mail from the last `IMAGE_PREFETCH_DAYS`; the sender's own domain may be asked) and, for senders not cached yet, when a row or a contact without a photo of its own is shown (then only the registrable domain, never a subdomain or the domain's own Libravatar server; the Contacts view asks for every address of the contacts it shows, so with Gravatar/Libravatar on, every contact's address hash goes to them), over https on port 443 only, and caches them per user under the image cache (`DATA_DIR/<user>/imgcache/avatars`, pruned with it and kept under 32 MB per user; BIMI logos and site icons once per domain), so the browser contacts no one else; works with or without `IMAGE_PROXY_ENABLED`. At most 6 lookups at a time (2 per user, one per domain) and 2,000 new ones per user and hour (rows, conversations and the Contacts view share them); a row whose lookup cannot start within a few seconds shows the letter and is asked again later. `false`: no lookups, only contacts' photos. Always off with `DEMO_MODE`. See [features.md](privacy-security.md#sender-images). Why a sender got no image is logged at debug level, per source (`bimi`, `gravatar`, `favicon`) with the domain and the reason (DNS failure, no DMARC or BIMI record, DMARC not enforcing, HTTP status, wrong content type, too large, timeout, freemail skipped), never the address (Gravatar lookups show the first 8 characters of its hash): `RUST_LOG=info,rav_email_server::avatars=debug`. |
+| `CSP_ENABLED` | `true` | Send a Content-Security-Policy with the app's pages: scripts only from this server plus the inline scripts hashed into `csp-hashes.json` by the frontend build (`bun run build`); without that file no policy is sent. `false` turns it off; pages may then be framed (e.g. in a Home Assistant panel), except an app's OAuth consent page, which always sends `X-Frame-Options: DENY`. With it on, every page sends `X-Frame-Options: DENY` too. |
 | `IMAGE_PREFETCH_DAYS` | `14` | Prefetch images of messages newer than this when they are synced, only for mail whose images the user's *Remote images* setting shows by themselves. |
 | `SESSION_PERSIST` | `false` | Keep sessions across restarts (encrypted under `DATA_DIR/sessions`). |
 | `BACKGROUND_WATCH` | `true` | Watch mail for push and the vacation responder while no Rave window is open. Keeps the IMAP login encrypted under `DATA_DIR`; `false` never stores it. |
 | `MCP_ENABLED` | `true` | The MCP endpoint for AI agents (`/api/mcp`, see [docs/mcp.md](mcp.md)). Nothing is reachable until a user creates an agent token with scopes in Settings → AI agents. `false` turns the endpoint, the activity log and agent tokens off server-wide (existing agent tokens are refused, and can still be revoked). Always off with `DEMO_MODE`. Tools that read or change mail on the server use the login kept for `BACKGROUND_WATCH` (only when it is for the configured `IMAP_HOST`). Agent tokens expire after 90 days without use. |
-| `WEBHOOKS_ENABLED` | `true` | Per-user webhooks (Settings → Webhooks, see [docs/webhooks.md](webhooks.md)): Rave POSTs a signed notice of new inbox mail or chat messages, never their content, to addresses users set. `false` turns them off server-wide (nothing is sent; hooks are kept). Always off with `DEMO_MODE`. |
+| `MCP_OAUTH_ENABLED` | `false` | Let MCP clients connect with OAuth 2.1 (connectors on claude.ai and in the Claude apps; see [docs/mcp.md](mcp.md#connecting-with-oauth-claudeai-connectors)): they register themselves, and a signed-in user approves each one in Rave and picks its permissions, as for an agent token. Only with `MCP_ENABLED`; never with `DEMO_MODE`; and only with `WEBAUTHN_RP_ORIGIN` set to Rave's public https address (the issuer and the MCP URL tokens are bound to; never taken from request headers): without it OAuth stays off and Rave logs a warning at start. Off by default while it is new (beta): `true` turns it on. Registering grants nothing, every connection needs a signed-in user's approval, sending is never pre-ticked, and connections are limited, audited and revoked like agent tokens. Turned off again, the OAuth endpoints are refused and so are the access tokens they issued; connections stay listed, to revoke. |
+| `WEBHOOKS_ENABLED` | `true` | Per-user webhooks (Settings → Webhooks, see [docs/webhooks.md](webhooks.md)): Rave POSTs a signed notice of new inbox mail or chat messages (never their content) or of changed tasks, to addresses users set. `false` turns them off server-wide (nothing is sent; hooks are kept). Always off with `DEMO_MODE`. |
 | `WEBHOOK_ALLOWED_PRIVATE_HOSTS` | empty | Private hosts webhooks may reach (Home Assistant or n8n on your network), same format as `CALENDAR_ALLOWED_PRIVATE_HOSTS`, e.g. `homeassistant.internal:8123, 192.168.1.0/24`. Empty: only public hosts, over https. Listed hosts may also use plain http. Link-local and cloud metadata addresses stay refused. |
+| `FILES_ENABLED` | `false` (`true` in the [all-in-one image](../deploy/aio/README.md#files)) | Files: each user's own files and folders on the server, with versions, a trash (30 days), the mail tags and *Save to Files* from mail attachments (see [Files](files.md)). Stored under `DATA_DIR/<user>/files/` (content-addressed: the same bytes are kept once per user), or `FILES_DIR/<user>/` with `FILES_DIR`; the user export includes them and deleting a user removes them. Reported as the `files` capability. The web app then has *Files* in its side rail. With Files on, `/dav/files/` serves each user's files over WebDAV to their app passwords (Settings → Security → *Files on your computer*; never in `DEMO_MODE`), reported as the `files_webdav` capability; see [mount on your computer](files.md#mount-on-your-computer-webdav) and [reverse-proxy.md](reverse-proxy.md#webdav-files-on-your-computer). |
+| `NOTES_ENABLED` | `true` | Notes: each user's notebook, a tree of Markdown notes where a note can sit in several places, with links and backlinks, tags, revisions, a trash (30 days), day notes, attachments and a Trilium import (see [Notes](notes.md)). Notes live in the user's database; attachments are kept in the Files store (`DATA_DIR/<user>/files/` or `FILES_DIR/<user>/`) and count in the Files quota (`FILES_QUOTA_MB`), but Notes does not need `FILES_ENABLED`. Never in `DEMO_MODE`. Reported as the `notebook` capability; `false` turns it off (the notes stay in the database). |
+| `IMMICH_ALLOWED_PRIVATE_HOSTS` | empty | Private hosts that users' [Immich](files.md#immich) servers may be on (most run on the LAN), same format as `CALENDAR_ALLOWED_PRIVATE_HOSTS`, e.g. `immich.internal:2283, 192.168.1.0/24`. Empty: only public Immich servers, over https. Listed hosts may also use plain http. Link-local and cloud metadata addresses stay refused. Only used with `FILES_ENABLED`; Immich is never offered in `DEMO_MODE` (capability `immich`). |
+| `OIDC_ALLOWED_PRIVATE_HOSTS` | empty | Private hosts that [OpenID Connect SSO](sso.md) providers (Keycloak, Authentik, ...) may be on, same format as `CALENDAR_ALLOWED_PRIVATE_HOSTS`, e.g. `keycloak.internal:8443, 192.168.1.0/24`. Empty: only public provider hosts, over https. Listed hosts may also use plain http. Link-local and cloud metadata addresses stay refused; loopback only through a listed loopback range or name. Applies to the provider issuer and discovered endpoints Rave fetches; the configured redirect URI is not fetched and only needs an absolute http(s) URL with a host and path. Provider administration also needs `USER_DIRECTORY_COMMAND` and `RAVE_ADMINS`. |
+| `FILES_DIR` | unset | Where Files keeps the users' file contents (blobs, thumbnails, unfinished uploads, Takeout archives), one directory per user, `FILES_DIR/<user>/`: e.g. a NAS share, so the growing part is off the disk that holds `DATA_DIR`. The names, folders, versions and tags (the user's database) and the search index stay in `DATA_DIR`. Unset: `DATA_DIR/<user>/files/`, as before. Must be an absolute path outside `DATA_DIR` and `STATIC_DIR`, writable for Rave; made at start when its parent exists, otherwise Rave does not start. Another file system is fine. Set while files are still in `DATA_DIR` (or with the share missing), Files is refused for those users with an error in the log, never shown empty: move them first with `rav-email-server files-move` (Rave stopped). Back it up with `DATA_DIR`. See [where the files are kept](files.md#where-the-files-are-kept). |
+| `FILES_QUOTA_MB` | `5120` | What each user's files may take, in MB (5 GB): every version and the trash count, the same bytes once. An administrator can set another quota per user (`PUT /api/admin/users/<login>/files-quota`, `{"quotaMb": n}`, `null` for this default); Administration → Users lists each user's use. `0`: no limit. Lowering it keeps what is stored; new files are refused (507 `FILES_QUOTA_EXCEEDED`) while a user is over it. |
+| `FILES_MAX_UPLOAD_MB` | `2048` | The largest single file (MB) an upload or a save may bring (413 `FILES_TOO_LARGE`). Uploads are streamed to disk, so memory use does not grow with it; a reverse proxy in front needs a body limit at least this large (nginx `client_max_body_size`). A user may have 4 uploads going at once (429 `FILES_TOO_MANY_UPLOADS`), and what they are still sending counts against the quota, so parallel uploads cannot fill the disk past it; an upload that sends nothing for 2 minutes is dropped. It is also the largest Google Takeout archive one upload may bring (Files → Import): pick a Takeout file size no larger. |
+| `FILES_PUBLIC_LINKS` | `false` | Off by default: an administrator turns public links on. With `FILES_ENABLED` and `true`: users may make public links to their files and folders (*Share…*), opened by anyone with the link at `/s/<token>` without signing in, with an expiry (7 days by default), an optional password and download limit (see [sharing](files.md#sharing)). Turned off again: no new links, and existing ones stop answering (they are kept, so turning it on again brings them back). Never for users on another mail server (`ALLOW_CUSTOM_MAIL_SERVERS`), never in `DEMO_MODE`. Reported as the `files_public_links` capability. The `/s/` page and `/api/public/files/` must reach Rave through the proxy like the rest of the app. |
+| `FILES_PUBLIC_LINK_MAX_DAYS` | `0` | The longest expiry a public link may have, in days (at most 365). `0`: no cap, and links without an expiry are allowed. |
+| `FILES_SHARING` | `true` | With `FILES_ENABLED`: users may share files and folders read-only with other users of this server, who see them under *Shared with me* (see [sharing](files.md#sharing)). The owner's quota counts; nothing is copied. Never in `DEMO_MODE`. Reported as the `files_sharing` capability. |
+| `FILES_WEBDAV_IDLE_DAYS` | `90` | A WebDAV or calendar app password (Settings → Security → *Files on your computer*, *Calendars on your phone*) not used for this many days stops working; Settings shows it as expired with its last use, and the user creates a new one. `0`: app passwords never expire for lack of use (revoking one, or a password change, still ends it). |
+| `INTERNAL_STATS` | `true` | A few local usage counters per user (how much mail was sent, received and imported, chat messages per network, tasks done, ...; counts and sizes only), kept in the user's own database, never sent anywhere, included in the user's export and deleted with the user. `false` stops counting server-wide (what was counted stays). See [features.md](features.md#privacy-and-security). |
 | `PUSH_SUBJECT` | project URL | Contact sent to push services with each push (a `mailto:` or `https:` URL). |
 | `NATIVE_PUSH_RELAY` | none | Push relay for the Android app, e.g. `https://push.rave.example` (placeholder; the public relay's address comes with the app). Rave sends it the same encrypted payloads as Web Push, padded to one size; the relay and Google see only ciphertext and timing. Empty or `off`: no push to the app. Must be `https://` (plain `http://` only to localhost); redirects are not followed. See [docs/android.md](android.md). |
-| `GOOGLE_CLIENT_ID` | none | OAuth client for Google calendars, Google Tasks and Google Contacts (all three `GOOGLE_*` must be set). Tasks and Contacts also need the Tasks API and the People API enabled in the client's Cloud project and their scopes on the consent screen; see [docs/google-calendar.md](google-calendar.md). |
+| `GOOGLE_CLIENT_ID` | none | OAuth client for Google calendars, Google Tasks and Google Contacts (all three `GOOGLE_*` must be set). Tasks and Contacts also need the Tasks API and the People API enabled in the client's Cloud project and their scopes on the consent screen, and importing a Google Drive into Files the Drive API and the `drive.readonly` scope; see [docs/google-calendar.md](google-calendar.md). |
 | `GOOGLE_CLIENT_SECRET` | none | Its secret. |
 | `GOOGLE_REDIRECT_URI` | none | `https://<your host>/api/calendar/google/callback` (see [docs/google-calendar.md](google-calendar.md)). Also used for *Sign in with Google* on connected accounts (one sign-in for mail and calendar). |
 | `FETCH_ACCOUNTS_ENABLED` | `true` | Settings → My account → Accounts: fetch mail from other IMAP accounts (see [docs/other-accounts.md](other-accounts.md)). `false` turns it off. |
@@ -73,11 +91,16 @@ The essentials:
 | `FETCH_SMTP_ALLOWED_PORTS` | `465,587,2525` | SMTP ports identities may send through (a connected account's or a custom server), e.g. add `1025` for Proton Mail Bridge. |
 | `FETCH_ALLOW_PRIVATE_HOSTS` | `false` | Allow other accounts and identity SMTP servers on private/loopback addresses. |
 | `CALENDAR_ALLOWED_PRIVATE_HOSTS` | empty | Private hosts that calendar subscriptions and calendar & contacts accounts (CalDAV and CardDAV) may reach (Radicale, Baïkal or Nextcloud on your network), e.g. `radicale.internal:5232, 192.168.1.0/24`: host names (optionally with a port) and address ranges, separated by commas or spaces. Empty: only public hosts, over https. Listed hosts may also use plain http (by name, or an address in a listed range). Link-local and cloud metadata addresses (169.254.0.0/16, fe80::/10, 168.63.129.16, ...) stay refused even when listed; loopback only through a loopback range such as `127.0.0.1/32` or a listed name. Separate from `FETCH_ALLOW_PRIVATE_HOSTS`; list as little as you can, since every user can then make the server fetch from those hosts. |
-| `MATRIX_EXTERNAL` | off | Chat (beta): `on` lets users connect their own Matrix account on another homeserver (Settings → Chat → Your Matrix account). Off when unset, so a server set up before chat came does not start offering it; add `MATRIX_EXTERNAL=on` and restart Rave to offer it. The templates for new installs (the stack's `.env.example`, the LXC installer, CasaOS, Umbrel, Synology, Unraid, TrueNAS) set it on. Turning it off later keeps accounts already connected until the user disconnects them. See [docs/chat.md](chat.md). |
-| `MATRIX_MODE` | empty | Chat (beta): `internal` uses the internal homeserver and bridges of the Docker stack (its `chat` profile sets the rest) or the LXC install (`rave-admin chat enable` sets it and the rest); see [docs/chat.md](chat.md#turning-chat-on). Empty: no internal chat accounts. |
-| `MATRIX_HOMESERVER_URL`, `MATRIX_SERVER_NAME` | none | With `MATRIX_MODE=internal`: the internal homeserver's address and server name. The stack and `rave-admin chat enable` set both. |
-| `CHAT_SECRETS_DIR` | `/chat-secrets` | With `MATRIX_MODE=internal`: where the stack's `chat-init` (LXC: `rave-admin chat prepare`, in `/var/lib/rave-chat/secrets`) leaves the registration token and the bridge list. The stack and `rave-admin chat enable` set it. |
+| `ITIP_MAX_PER_HOUR` | `200` | Calendar [invitations](calendar.md#invitations): the most guests Rave mails invitations, updates and cancellations to per user and hour (each guest of each message counts). Past it the event is saved and the guests are not told; the app says so. |
+| `ITIP_MAX_PER_DAY` | `1000` | The same per user and day. |
+| `CALDAV_SERVER_ENABLED` | `true` | Rave's own calendars, and the ones shared with each user, over CalDAV at `/dav/` for phones and calendar apps ([Calendars on your phone](calendar.md#calendars-on-your-phone-caldav)), signed in with calendar app passwords (Settings → Security). `false`: `/dav/calendars/` and `/.well-known/caldav` answer 404 and no calendar app passwords can be made (existing ones stop working for calendars). Independent of `FILES_ENABLED`; never in `DEMO_MODE`. Reported as the `calendar_dav` capability. Calendar app passwords expire after `FILES_WEBDAV_IDLE_DAYS` without use like WebDAV ones. Fixed limits: 300 requests per 5 minutes and 4 at once per app password, events of 512 kB, 20,000 events and 50 MB of events per calendar, 16 MB of events per answer ([Size limits](calendar.md#calendars-on-your-phone-caldav)). |
+| `TRUSTED_AUTHSERV_IDS` | empty | Sender check: the name (authserv-id, normally the host name) your receiving mail server writes in its `Authentication-Results` headers, e.g. `mx.example.com`; several separated by commas or spaces. Its results (DKIM, SPF, DMARC) are shown in the reading pane when its header is a message's newest. List only a server that adds that header to every incoming message, or a sender could write one in its name. Empty: each user can trust a server from a message. Without a trusted server a forged From is not caught by DMARC: calendar answers, updates and cancellations by mail then rely on the From address alone. Mail fetched from other accounts uses the account's own server instead. See [features](privacy-security.md#sender-check). |
+| `MATRIX_EXTERNAL` | off | Chat: `on` lets users connect their own Matrix account on another homeserver (Settings → Chat → Your Matrix account). Off when unset, so a server set up before chat came does not start offering it; add `MATRIX_EXTERNAL=on` and restart Rave to offer it. The templates for new installs (the stack's `.env.example`, the LXC installer, CasaOS, Umbrel, Synology, Unraid, TrueNAS) set it on. Turning it off later keeps accounts already connected until the user disconnects them. See [docs/chat.md](chat.md). |
+| `MATRIX_MODE` | empty | Chat: `internal` uses the internal homeserver and bridges of the Docker stack (its `chat` profile sets the rest), the LXC install (`rave-admin chat enable` sets it and the rest) or the all-in-one image (`RAVE_CHAT=on` sets it and the rest; see [its README](../deploy/aio/README.md#chat)); see [docs/chat.md](chat.md#turning-chat-on). Empty: no internal chat accounts. |
+| `MATRIX_HOMESERVER_URL`, `MATRIX_SERVER_NAME` | none | With `MATRIX_MODE=internal`: the internal homeserver's address and server name. The stack, `rave-admin chat enable` and the all-in-one image set both. |
+| `CHAT_SECRETS_DIR` | `/chat-secrets` | With `MATRIX_MODE=internal`: where the stack's `chat-init` (LXC: `rave-admin chat prepare`, in `/var/lib/rave-chat/secrets`; all-in-one image: `/data/chat/secrets`) leaves the registration token and the bridge list. The stack, `rave-admin chat enable` and the all-in-one image set it. |
 | `MATRIX_MAX_CLIENTS` | `20` | Chat accounts that run at once on this server; a user's internal account and own Matrix account count as two. |
+| `CHAT_SLOW_MS` | `2000` | Chat: a request opening a room (room list, timeline, members, read marker, search) that takes longer than this many milliseconds is logged at info level with where the time went: waiting on the homeserver (per call: `messages`, `members`, `event`, `profile`, …) or in Rave (visibility checks, the database, rendering), the room ID, the account (`main`, `external`) and its homeserver's host, never message content. A client's first sync after a start that takes longer is logged too (`Chat: slow first sync`). `0` logs every such request. A room's page loaded in the background (shown from Rave's copy first because the homeserver was slow, or loaded after a start for a recently opened room) is logged as `Chat: slow background load`, with the same breakdown. |
 | `MATRIX_MEDIA_MAX_MB` | `200` | Largest chat file Rave serves, by the size the sender declares. Each file is held in memory while it is served. |
 | `MATRIX_MEDIA_CACHE_MB` | `512` | Per-user cache of opened chat pictures and files on the server. |
 | `MATRIX_PUBLIC_URL` | empty | The https address users open Rave at (with the base path), used as the redirect address when a Matrix server's own sign-in page sends the browser back (`<url>/api/chat/connect/oauth/callback`). Empty: `WEBAUTHN_RP_ORIGIN` with the base path, else the browser's own address. Over plain http (other than localhost) that sign-in is not offered; signing in with a code or a password still is. |
@@ -86,7 +109,8 @@ The essentials:
 | `FETCH_MAX_MESSAGE_MB` | `50` | Larger messages are not fetched; they stay at the source and are listed as not delivered. |
 | `FETCH_MAX_ACCOUNTS` | `10` | Most other accounts per user. |
 | `FETCH_MAX_PARALLEL_DOWNLOADS` | `4` | Message bodies fetched at once, server-wide (each may take up to `FETCH_MAX_MESSAGE_MB` of memory). |
-| `FETCH_IMPORT_DAILY_MB` | `2048` | *Import the whole account* (Gmail): the most downloaded from one account in a rolling 24 hours, import and ongoing fetch together; the import pauses there. Gmail allows about 2500 MB a day and locks IMAP for up to a day beyond it. |
+| `FETCH_POLL_MINUTES` | `5` | How often each fetched folder is checked besides IDLE: the safety net in case IDLE misses something, and the only check on servers without IDLE. Raise it (e.g. `30`) for a server that limits how often a client may connect or ask; `0` checks only when IDLE reports new mail (servers without IDLE are then still checked every 5 minutes). At most `1440` (a day); larger values are cut to it. Whatever the value, IDLE is renewed every 25 minutes at the latest, so the other server never drops the connection for idling. A folder waiting for your sign-in here (no stored login) tries again at this interval, but not more often than every 5 minutes. See [other-accounts.md](other-accounts.md#how-fetching-works). |
+| `FETCH_IMPORT_DAILY_MB` | `2048` | *Import the whole account* (Gmail, and any IMAP server folder by folder): the most downloaded from one account in a rolling 24 hours, import and ongoing fetch together; the import pauses there. Gmail allows about 2500 MB a day and locks IMAP for up to a day beyond it. |
 | `LMTP_HOST` | none | Deliver fetched mail over LMTP (Dovecot runs Sieve, quota, dedup); without it, IMAP APPEND. |
 | `LMTP_PORT` | `24` | LMTP port. |
 | `LMTP_RECIPIENT` | `{login}` | LMTP recipient template: `{login}` or `{local}` (before the @), e.g. `{local}@example.com`. |
@@ -97,20 +121,28 @@ The essentials:
 | `MICROSOFT_CLIENT_SECRET` | none | Its secret. |
 | `MICROSOFT_REDIRECT_URI` | none | `https://<your host>/api/fetch-accounts/oauth/microsoft/callback`. |
 | `MICROSOFT_TENANT` | `common` | `common`, `consumers`, `organizations` or a tenant id. |
-| `TIKA_URL` | none | Apache Tika server (e.g. `http://tika:9998`) for searching inside attachments (see [docs/attachment-search.md](attachment-search.md)). Unset: only attachment names are indexed. |
-| `TIKA_MAX_BYTES` | `20971520` | Largest attachment (decoded bytes, 20 MB) sent to Tika. |
-| `TIKA_TIMEOUT_SECS` | `30` (`60` with `TIKA_OCR`) | Seconds Tika may take for one attachment. |
-| `TIKA_CONTENT_TYPES` | PDF, Office, OpenDocument, RTF, text, CSV, HTML, e-mail | Comma-separated content types sent to Tika (`type/prefix*` for a prefix). |
-| `TIKA_OCR` | `false` | The Tika server has OCR (Tesseract): Rave stops asking it to skip OCR, so scanned PDF pages are read, and sends JPEG, PNG and TIFF images too. Turning it on reads again the attachments that gave no text (see [docs/attachment-search.md](attachment-search.md#ocr)). |
-| `TIKA_MIN_IMAGE_BYTES` | `30720` | Images smaller than this (decoded bytes, 30 KB) are not sent to Tika: logos, icons, signatures. |
-| `TIKA_GENERATION` | `0` | Raise it to have every attachment that gave no text read again, after a change on the Tika server Rave cannot see (new OCR languages). |
-| `OFFICE_CONVERTER_URL` | none | [Gotenberg](https://gotenberg.dev) server (e.g. `http://gotenberg:3000`) that turns Office, OpenDocument and RTF attachments into PDF for the attachment preview. Unset or empty: they are only offered for download. Run it without network access (see `deploy/stack/compose.office.yml`). |
+| `EXTRACT_MAX_BYTES` | `20971520` | Largest attachment (decoded bytes, 20 MB) whose text Rave reads itself: PDF, Office (docx, xlsx, xlsb, pptx, doc, xls, ppt), OpenDocument, RTF, text, CSV, HTML and attached e-mails (see [search](search.md)). |
+| `EXTRACT_TIMEOUT_SECS` | `30` | Seconds Rave's own text extraction may take for one attachment. |
+| `TIKA_URL`, `TIKA_*` | — | Ignored since 0.22: Rave no longer uses Apache Tika and reads attachment text itself. If any is still set, Rave logs once at start: *Tika is no longer used; you can remove it to free memory*. Updates do not remove a running Tika ([how to remove it](search.md#removing-tika-after-upgrading)). Formats Rave does not read: [search](search.md#formats-rave-doesnt-read). |
+| `OCR_ENABLED` | `true` | Built-in OCR: Rave reads images (JPEG, PNG, WebP, TIFF, and HEIC/HEIF in the published image and release tarballs) and the scanned pages of PDFs (JPEG, CCITT G3/G4, JBIG2) itself with Tesseract, in a worker process with limits. In the published image and release tarballs; `false` turns it off. See [search](search.md#built-in-ocr). |
+| `OCR_LANGS` | English and the users' languages | Tesseract languages joined with `+`; each needs its `.traineddata` (tessdata_fast) in `OCR_TESSDATA`. Unset: English plus the interface languages this server's users chose (their browser's on *Auto*), at most four, updated as they change ([details](search.md#languages)). Which language is read first is chosen per file from its content (the mail's text, or what was read); the order here counts only when that does not tell. A new language reads again the attachments that gave no text. |
+| `OCR_TESSDATA` | `/usr/share/rave/tessdata`, then `share/rave/tessdata` next to the binary | Directory with the language data. The image and the release tarball ship Rave's 12 interface languages; others: see [languages](search.md#languages). |
+| `OCR_CONCURRENCY` | `1` | Files read by OCR at the same time (one CPU core each), from all users. |
+| `OCR_TIMEOUT_SECS` | `60` | Seconds one file may take (a page takes about 0.6 s on one core). |
+| `OCR_MEMORY_MB` | `1024` | Address space (MB) of one OCR worker. |
+| `OCR_MAX_PAGES` | `20` | Pages read per file (TIFF pages, scanned PDF pages). |
+| `OCR_MAX_BYTES` | `20971520` | Largest file (decoded bytes, 20 MB) read by OCR. |
+| `OCR_MIN_IMAGE_BYTES` | `30720` | JPEG, PNG and WebP images smaller than this (30 KB) are not read: logos, signatures. TIFFs always are. |
+| `OFFICE_CONVERTER_URL` | none | Optional, for older formats only. A [Gotenberg](https://gotenberg.dev) server (e.g. `http://gotenberg:3000`, LibreOffice) for the previews `OFFICE_CLI_URL` does not make: old Excel files (`xls`) and OpenDocument presentations (`odp`), plus the styles and page setup of `ods` files and a second try for files the converter cannot read. Unset or empty: those are offered for download. Run it without network access (see `deploy/stack/compose.office.yml`). |
+| `OFFICE_CLI_URL` | none | The converter of the [rave-office](../deploy/office/README.md) image (e.g. `http://office-convert:3000`): Word, OpenDocument text, RTF, PowerPoint and Excel files (`doc`, `docx`, `odt`, `rtf`, `ppt`, `pptx`, `xlsx`, `xlsm`, `xltx`, `xltm`) are converted for the preview with ArtCraft's `wordcraft-cli` / `deckcraft-cli` / `gridcraft-cli` instead of LibreOffice (5–20× faster); a spreadsheet shows every visible sheet with its page setup. `xls` and `odp` stay on `OFFICE_CONVERTER_URL`, and `ods` goes there first (GridCraft reads only its data); when both are set, a file the first one fails on goes to the other (the first then gets at most half of `OFFICE_PREVIEW_TIMEOUT_SECS`). Alone, all of those and `ods` (data only) are previewed, `xls` and `odp` download. Same limits, cache and checks as `OFFICE_CONVERTER_URL`; run it without network access (see `deploy/stack/compose.convert.yml`). Ignored in `DEMO_MODE` and with `OFFICE_PREVIEW_CACHE_ONLY`. |
+| `OFFICE_EDITOR_URL` | none | Beta. Where the browser loads the document editors: the rave-office web origin, best a subdomain next to Rave's (e.g. `https://office.example.com` beside `mail.example.com`), never Rave's own origin (the editors run third-party WebAssembly on untrusted documents and must never share Rave's session); proxy setup in [deploy/office](../deploy/office/README.md#the-editors-address). With `FILES_ENABLED`, Files then offers *Edit* for Word, Excel, PowerPoint, PDF and pictures (see [features](files.md#editing-beta)); the origin is added to the CSP's `frame-src`, and rave-office must let Rave frame it (its `RAVE_ORIGIN`). Reported as the `office_editor` capability with the URL in `/api/health`. A plain `http(s)://host[:port][/path]` only (no user, query or fragment); anything else is logged and leaves the editors off. On Rave's own origin (the one in `WEBAUTHN_RP_ORIGIN`, e.g. `https://mail.example.com/editors`) it is refused with an error in the log and the editors stay off; the web app refuses its own origin too. In `DEMO_MODE` the editors open files read-only: the web says so, and the demo refuses every save (new versions, new documents, uploads). |
 | `OFFICE_PREVIEW_MAX_MB` | `25` | Largest attachment (MB) sent to the converter; larger ones are offered for download. |
 | `OFFICE_PREVIEW_TIMEOUT_SECS` | `60` | Seconds one conversion may take, waiting for a free slot included. |
-| `OFFICE_PREVIEW_CONCURRENCY` | `2` | Conversions sent to the converter at the same time, from all users. |
+| `OFFICE_PREVIEW_CONCURRENCY` | `2` | Conversions sent to the converter at the same time, from all users; one user's take at most this many minus one (at least one), so one user's slow files leave a slot for the others. |
 | `OFFICE_PREVIEW_CACHE_MB` | `500` | Converted PDFs kept per user (`DATA_DIR/<user>/office-preview/`, by a hash of the file), the least recently viewed removed first. `0`: none kept. Not part of exports. |
 | `OFFICE_PREVIEW_CACHE_ONLY` | `false` | `true`: office previews only from the PDFs already in that cache (converted earlier, or pre-converted as the [public demo](../deploy/demo/README.md#office-previews) does); a document not in it gets the usual download fallback (`404 PREVIEW_NOT_CACHED`) and no converter is contacted, even with `OFFICE_CONVERTER_URL` set. The cache is then only read: nothing is added and nothing is removed for age. Reported as the `office_preview` capability. Works in `DEMO_MODE` too (which never uses a converter). |
-| `SERVER_SEARCH` | `auto` | Ask the IMAP server's search (Dovecot FTS) too: `auto` until Rave's index covers the mailbox (bodies, and attachments with `TIKA_URL`), `always`, or `off`. |
+| `VIDEO_TRANSCODE_CACHE_MB` | `2000` | Videos converted for the browser (HEVC/HDR from phones to H.264, when one is viewed: see [Files](files.md)) kept per user (`DATA_DIR/<user>/video-transcode/`, by a hash of the video), the least recently viewed removed first, none kept more than 30 days after it was last viewed. `0`: none kept (each view converts again). A video whose conversion would be larger than this is not converted. Not part of exports. Converting needs ffmpeg and ffprobe with x264 and zscale on the `PATH` (in the Rave and all-in-one images): reported as the `video_transcode` capability. |
+| `SERVER_SEARCH` | `auto` | Ask the IMAP server's search (Dovecot FTS) too: `auto` until Rave's index covers the mailbox (bodies and attachments), `always`, or `off`. |
 | `BODY_CACHE_DAYS` | `30` | Keep message bodies of mail at most this many days old in the database; older ones are dropped once indexed and fetched from IMAP when opened (see [docs/body-cache.md](body-cache.md)). `all` keeps every body. |
 | `BODY_CACHE_RECENT_OPEN_DAYS` | `14` | Also keep the bodies of mail opened in the last this many days. |
 | `BODY_CACHE_VACUUM_HOURS` | `2-5` | Hours (server local time) in which the one-time `VACUUM` that gives the space of dropped bodies back to the disk may run. |
@@ -171,7 +203,13 @@ re-authentication included, and the Users tab points them to Settings → My acc
 The session itself must also have gone through two-step verification:
 signed in with the password and a factor (or a passwordless passkey with
 passkey-only on), or stepped up by the re-authentication with one;
-otherwise the admin calls answer `REAUTH_REQUIRED`.
+otherwise the admin calls answer `REAUTH_REQUIRED`. A session created through
+OpenID Connect SSO satisfies the administrator two-step requirement only when
+its provider is explicitly marked "trusted for administrator two-step" (off by
+default); otherwise the administrator needs a local factor and steps up with
+it. An SSO sign-in does not start the recent-authentication timer; a fresh
+confirmation with `prompt=login` and a recent `auth_time` does (see
+[Single sign-on](sso.md)).
 
 ### First-run setup
 
@@ -218,6 +256,51 @@ as [CasaOS and ZimaOS](casaos.md), [umbrelOS](umbrel.md), [Unraid](unraid.md),
   before the first start, the page only makes one of the logins it names,
   and the file names nobody.
 - Never in `DEMO_MODE`, and not without `USER_DIRECTORY_COMMAND`.
+
+## SSO-only sign-in
+
+An administrator can enable *Only allow SSO for authentication* under
+Settings → Security → SSO administration. It needs a user directory,
+`WEBAUTHN_RP_ORIGIN` (a public URL), the bundled-Dovecot SSO mailbox path, at
+least one enabled SSO provider, and a session that signed in through SSO as
+an administrator whose link has completed a successful SSO sign-in (linking
+alone is not enough). Other administrators may stay unlinked; they cannot sign
+in while SSO-only is on. While it is on, only interactive sign-in is
+restricted: unauthenticated visits go straight to the identity provider (or a
+provider-only choice when several are enabled); password, passkey,
+authenticator and MFA sign-in are refused (`SSO_REQUIRED`); existing non-SSO
+sessions are signed out; reset-password is refused server-side; and an explicit
+sign-out shows a signed-out page instead of signing straight back in. App
+passwords for WebDAV/CalDAV/CardDAV, MCP and agent tokens, and direct
+IMAP/SMTP to Dovecot keep working. With `ALLOW_CUSTOM_MAIL_SERVERS`, sessions
+of external accounts are signed out and cannot sign in again while the policy
+is on. Disabling or deleting the last provider or unlinking the last active
+administrator SSO link that can sign in is refused (`SSO_ADMIN_LOCKOUT`); an
+administrator disabled in the user directory does not count.
+
+For recovery when the identity provider is unavailable, start Rave with
+`DISABLE_SSO_ONLY=true`: the stored setting is ignored, the normal login page
+and local sign-in work again, and the setting row is not changed. Enabling the
+stored policy while the override is active does not sign local sessions out.
+Remove the variable and restart to restore the stored policy. See
+[docs/sso.md](sso.md#sso-only-mode).
+
+## SSO invitations
+
+Administration → Users can invite new users or existing users who have never
+signed in to link SSO when at least one enabled provider can confirm email
+addresses and the bundled-Dovecot SSO mailbox path is configured. The
+administrator picks the provider, and the invitation is pinned to it. An
+invitation creates the user directory account when needed, sends an email with
+a one-time link to `/onboarding?token=…` (valid 7 days, only its SHA-256 is
+stored), and can be resent or revoked; revoking can also remove the directory
+user the invitation created. The invitation email uses the administrator's
+configured *Send through* SMTP server, else the account's own SMTP server; if
+it cannot be sent, the link is returned to the administrator to share securely.
+Accepting requires the provider's verified email to match the invited login,
+refuses to replace an existing link or reuse an identity linked elsewhere, logs
+`accept_invitation` and notifies the user. See
+[docs/sso.md](sso.md#invitations).
 
 ## Cookies over http and https
 
@@ -372,7 +455,11 @@ rave-admin mail-backup off      # no more copies; the last one stays
   in the mailbox here since the last copy (`doveadm search SAVEDSINCE`), or
   it has more than the last copy left, the copy stops and says so
   (`rave-admin export <login>` keeps them, then `run --force` deletes them
-  here).
+  here). A copy that failed partway or was stopped has saved messages here
+  too: counting starts where it ended, not at the last copy made.
+- **Mail coming in there during a copy:** `doveadm backup` then exits 2
+  (*some changes couldn't be synced*); the copy is run again once, straight
+  away, before the run counts as failed.
 - **A copy that no longer fits starts over:** when the copy here and the
   mailbox there no longer go together (a new UIDVALIDITY there, mail
   delivered here and forced over), `doveadm backup` fails with exit 65
@@ -446,6 +533,18 @@ another. Plain IMAP to a custom server is refused unless
 `CUSTOM_SERVERS_ALLOW_PLAIN_IMAP=true`. A user directory
 (`USER_DIRECTORY_COMMAND`) and custom servers cannot be combined.
 
+Custom servers get the same connection guards as other accounts and
+identities: plain hostnames only (no URL syntax), IMAP ports from
+`FETCH_ALLOWED_PORTS`, SMTP ports from `FETCH_SMTP_ALLOWED_PORTS` (TLS is
+required for custom SMTP), and no address on a private, loopback or
+link-local network unless `FETCH_ALLOW_PRIVATE_HOSTS=true`. The checks run
+again on every IMAP and SMTP connection, and Rave connects to the checked
+addresses rather than resolving the host a second time. A server on a LAN or
+using another port therefore needs those settings; existing persisted sessions
+and passkeys for such a server fail to connect (signing in again is needed)
+until the host and port are allowed. Passwordless passkeys remain available
+only for the configured server.
+
 Up to 0.8 the data directory of such a login was named by the address alone.
 After the upgrade its owner starts with an empty directory (their mail is
 still on their server and syncs again; contacts, settings, drafts and passkeys
@@ -495,6 +594,7 @@ is a ready-made setup around it. Never set it on a server with real mail.
 | `DEMO_WRITES_PER_MINUTE`  | `120`    | All other changes per client address. |
 | `DEMO_GLOBAL_FACTOR`      | `10`     | Each limit above times this, counted over all clients together (many addresses share it). |
 | `DEMO_MAX_SESSIONS`       | `300`    | Signed-in browsers kept; a new sign-in past it signs out the least recently used one. |
+| `DEMO_SEEDING`            | `false`  | Set by `deploy/demo/demo.sh seed` only, while it fills the demo: lets the seed upload its example files (`POST /api/files`, up to 16 MB a request). Never on while visitors are let in. |
 
 With the switch on:
 
@@ -511,15 +611,23 @@ With the switch on:
   group members, 100 stickers, 60 folders; `ROW_CAPS` in `backend/src/demo.rs`).
 - **Nothing comes in**: attachment uploads, contact and calendar imports, PGP keys, the share
   target and every other upload are refused with 403 `DEMO_MODE`.
+- **Files** (the demo runs with `FILES_ENABLED`): the seeded example files can be browsed,
+  downloaded, tagged, moved, renamed, put in the trash and restored, and older versions pinned
+  or restored (at most 300 files and folders, 500 versions); uploads, new versions, new
+  documents, picture edits, *Save to Files*, imports (Drive, Takeout) and emptying the trash
+  are refused, and Files → Import says importing is off. With `OFFICE_EDITOR_URL` the editors
+  open the files read-only: the web passes `readOnly`, has no Save and says it is a read-only
+  demo, and since the editors themselves may ignore `readOnly`, the server refuses every route
+  that would keep what they hand back.
 - **Nothing goes out**: sending never uses SMTP. Mail to the demo login's own domain is
   delivered over LMTP (`LMTP_HOST`) to that mailbox, everything else is dropped; Rave then files
   the usual copy in Sent. What lands in the shared mailbox is rewritten: from the demo identity,
   the subject marked `[Demo visitor]`, plain text only, no attachments. Filters cannot forward.
   Other accounts, sending through other servers, Google/Microsoft
-  sign-in, the image proxy, the link proxy, push (Web Push and the Android relay), WKD lookups
-  and unsubscribing are off or refused. `OFFICE_CONVERTER_URL` is ignored; office previews only
+  sign-in, the image proxy, the link proxy, push (Web Push and the Android relay), WKD and key
+  server lookups and unsubscribing are off or refused. `OFFICE_CONVERTER_URL` is ignored; office previews only
   come from the cache with `OFFICE_PREVIEW_CACHE_ONLY=true` (pre-converted by the seed).
-- **Chat (beta)**, with the `matrix` feature and `MATRIX_MODE=internal` against a homeserver of
+- **Chat**, with the `matrix` feature and `MATRIX_MODE=internal` against a homeserver of
   the demo's own (no bridges, no federation; [deploy/demo](../deploy/demo/README.md#chat)):
   reading, and in the rooms the demo login is in: text messages, replies, threads, edits,
   forwards (`DEMO_CHAT_SENDS_PER_HOUR`), reactions (emoji or text up to 64 bytes), deleting

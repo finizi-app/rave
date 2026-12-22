@@ -194,3 +194,24 @@ pub async fn refresh(
     // The outcome (updated, or the error in words) is in the subscription's status.
     view(&pool, svc, &session.user_hash, id).await
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, post, put};
+
+    Routes::new()
+        .route(
+            "/calendar/subscriptions",
+            get(list).post(create),
+        )
+        .demo_hidden()
+        .route(
+            "/calendar/subscriptions/{id}",
+            put(update).delete(remove),
+        )
+        .demo_hidden()
+        .route("/calendar/subscriptions/{id}/refresh", post(refresh))
+        .demo_hidden()
+        .authed()
+}

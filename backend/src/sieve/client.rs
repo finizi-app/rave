@@ -85,12 +85,16 @@ impl SieveConn {
             conn.read_reply().await?;
         }
 
-        let mut creds = vec![0u8];
-        creds.extend_from_slice(email.as_bytes());
-        creds.push(0);
-        creds.extend_from_slice(password.as_bytes());
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&creds);
-        conn.send(&format!("AUTHENTICATE \"PLAIN\" \"{encoded}\"\r\n")).await?;
+        // An SSO session stores a sealed identity marker in the password slot.
+        // Exchange it for a short-lived Rave mailbox token and use XOAUTH2, the
+        // same token Dovecot accepts for IMAP/SMTP, so ManageSieve works too.
+        let endpoint = crate::auth::oidc::MailEndpoint::Sieve { host: &target.host, port: target.port };
+        let oauth_token = match crate::auth::oidc::mail_oauth_token(password, email, endpoint).await {
+            Ok(token) => token,
+            Err(e) => return Err(format!("ManageSieve: SSO mailbox token request failed: {e}")),
+        };
+        let auth_command = auth_command_for(email, password, oauth_token);
+        conn.send(&format!("{auth_command}\r\n")).await?;
         let r = conn.read_reply().await?;
         if !r.ok {
             return Err(format!("ManageSieve: login failed: {}", r.text));
@@ -199,6 +203,28 @@ impl SieveConn {
     }
 }
 
+fn plain_auth_command(email: &str, password: &str) -> String {
+    let mut creds = vec![0u8];
+    creds.extend_from_slice(email.as_bytes());
+    creds.push(0);
+    creds.extend_from_slice(password.as_bytes());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&creds);
+    format!("AUTHENTICATE \"PLAIN\" \"{encoded}\"")
+}
+
+fn auth_command_for(email: &str, password: &str, oauth_token: Option<String>) -> String {
+    match oauth_token {
+        Some(token) => xoauth2_auth_command(email, &token),
+        None => plain_auth_command(email, password),
+    }
+}
+
+fn xoauth2_auth_command(email: &str, token: &str) -> String {
+    let creds = format!("user={email}\x01auth=Bearer {token}\x01\x01");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(creds);
+    format!("AUTHENTICATE \"XOAUTH2\" \"{encoded}\"")
+}
+
 fn io_err(e: std::io::Error) -> String {
     format!("ManageSieve: {e}")
 }
@@ -252,6 +278,22 @@ pub async fn push_script(target: &SieveTarget, email: &str, password: &str, scri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managesieve_uses_xoauth2_when_an_sso_mailbox_token_is_available() {
+        let cmd = auth_command_for("alice@example.com", "unused", Some("token".into()));
+        assert!(cmd.starts_with("AUTHENTICATE \"XOAUTH2\""), "{cmd}");
+        let plain = auth_command_for("alice@example.com", "secret", None);
+        assert!(plain.starts_with("AUTHENTICATE \"PLAIN\""), "{plain}");
+    }
+
+    #[test]
+    fn xoauth2_auth_command_uses_the_sasl_initial_response() {
+        let cmd = xoauth2_auth_command("alice@example.com", "token");
+        let encoded = cmd.split('"').nth(3).unwrap();
+        let decoded = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
+        assert_eq!(decoded, "user=alice@example.com\u{1}auth=Bearer token\u{1}\u{1}");
+    }
 
     #[test]
     fn parses_protocol_bits() {

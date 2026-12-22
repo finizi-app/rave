@@ -9,7 +9,10 @@ use uuid::Uuid;
 use crate::auth::session::SessionState;
 use crate::db;
 use crate::db::tags::{MessageTag, Tag};
+use crate::config::AppConfig;
 use crate::error::AppError;
+use crate::filter_suggest::Kind;
+use crate::routes::filter_suggestions;
 use crate::imap::client::{ImapClient, ImapCredentials};
 use crate::folder_cipher::FolderId;
 use crate::routes::messages::types::{default_per_page, MessageSummary};
@@ -50,6 +53,10 @@ pub struct TagMessageBody {
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct BulkTagBody {
     pub messages: Vec<TagMessageRef>,
+    /// False: remove the tag from the messages instead (default: add).
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub add: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +111,10 @@ pub struct TagMessagesResult {
     /// The mail server refused new keywords for (some of) the messages' folders:
     /// there the tag is kept in Rav only and other mail programs don't see it.
     pub local_only: bool,
+    /// Tagged by the user: the filter to suggest for it (#89), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub filter_suggestion: Option<crate::filter_suggest::FilterSuggestion>,
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +368,8 @@ pub(crate) async fn remove_keyword_everywhere(
     let mut removed = 0usize;
     for folder in folders.iter().filter(|f| {
         !f.attributes.iter().any(|a| a.eq_ignore_ascii_case("\\Noselect") || a.eq_ignore_ascii_case("\\NonExistent"))
+            // Not in shared mailboxes: their keywords are not this user's tags.
+            && !crate::shared_mailbox::is_shared(&f.name)
     }) {
         match remove_keyword_in_folder(imap_client, creds, &folder.name, keyword).await {
             Ok(uids) if uids.is_empty() => {}
@@ -433,18 +446,25 @@ pub async fn delete_tag_handler(
 /// `POST /api/tags/{id}/messages`
 pub async fn tag_message_handler(
     Extension(session): Extension<SessionState>,
+    Extension(config): Extension<Arc<AppConfig>>,
     Extension(imap_client): Extension<Arc<dyn ImapClient>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(id): Path<String>,
     Json(body): Json<TagMessageBody>,
 ) -> Result<Response, AppError> {
     let folder = crate::folder_cipher::FolderCipher::new(&session.folder_key).decrypt(&body.message_folder)?;
+    // Tags are IMAP keywords on the message: a change to a shared mailbox.
+    crate::routes::messages::may_change(&session, &folder)?;
     let tag = load_tag(&db_pool_manager, &session.user_hash, &id).await?;
     let creds = crate::routes::messages::build_creds(&session);
+    let messages = vec![(body.message_uid, folder)];
+    let senders = filter_suggestions::senders_of(&session, &db_pool_manager, messages.clone(), Some(tag.id.clone())).await;
     let ctx = TagCtx { imap_client: imap_client.as_ref(), creds: &creds, db_pool_manager: &db_pool_manager, user_hash: &session.user_hash };
-    let local_only = tag_messages(ctx, &tag, vec![(body.message_uid, folder)], true).await?;
+    let local_only = tag_messages(ctx, &tag, messages, true).await?;
+    let filter_suggestion =
+        filter_suggestions::after_user_action(&session, &config, &db_pool_manager, senders, Kind::Tag, tag.id.clone()).await;
 
-    Ok(Json(TagMessagesResult { status: "ok".to_string(), count: 1, local_only }).into_response())
+    Ok(Json(TagMessagesResult { status: "ok".to_string(), count: 1, local_only, filter_suggestion }).into_response())
 }
 
 /// `DELETE /api/tags/{id}/messages/{folder}/{uid}`
@@ -455,6 +475,7 @@ pub async fn untag_message_handler(
     Path((id, folder_id, uid)): Path<(String, FolderId, u32)>,
 ) -> Result<Response, AppError> {
     let folder = crate::folder_cipher::FolderCipher::new(&session.folder_key).decrypt(&folder_id)?;
+    crate::routes::messages::may_change(&session, &folder)?;
     let tag = load_tag(&db_pool_manager, &session.user_hash, &id).await?;
     let creds = crate::routes::messages::build_creds(&session);
     let ctx = TagCtx { imap_client: imap_client.as_ref(), creds: &creds, db_pool_manager: &db_pool_manager, user_hash: &session.user_hash };
@@ -463,9 +484,11 @@ pub async fn untag_message_handler(
     Ok(Json(serde_json::json!({ "status": "ok" })).into_response())
 }
 
-/// `POST /api/tags/{id}/messages/bulk`
+/// `POST /api/tags/{id}/messages/bulk`: add the tag to the messages (or
+/// remove it, `add: false`).
 pub async fn bulk_tag_handler(
     Extension(session): Extension<SessionState>,
+    Extension(config): Extension<Arc<AppConfig>>,
     Extension(imap_client): Extension<Arc<dyn ImapClient>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(id): Path<String>,
@@ -474,15 +497,26 @@ pub async fn bulk_tag_handler(
     let cipher = crate::folder_cipher::FolderCipher::new(&session.folder_key);
     let mut decrypted = Vec::with_capacity(body.messages.len());
     for msg in &body.messages {
-        decrypted.push((msg.uid, cipher.decrypt(&msg.folder)?));
+        let folder = cipher.decrypt(&msg.folder)?;
+        crate::routes::messages::may_change(&session, &folder)?;
+        decrypted.push((msg.uid, folder));
     }
     let count = decrypted.len();
+    let add = body.add != Some(false);
     let tag = load_tag(&db_pool_manager, &session.user_hash, &id).await?;
     let creds = crate::routes::messages::build_creds(&session);
+    // Tagged by hand: counted for filter suggestions (#89).
+    let senders = if add {
+        filter_suggestions::senders_of(&session, &db_pool_manager, decrypted.clone(), Some(tag.id.clone())).await
+    } else {
+        Vec::new()
+    };
     let ctx = TagCtx { imap_client: imap_client.as_ref(), creds: &creds, db_pool_manager: &db_pool_manager, user_hash: &session.user_hash };
-    let local_only = tag_messages(ctx, &tag, decrypted, true).await?;
+    let local_only = tag_messages(ctx, &tag, decrypted, add).await?;
+    let filter_suggestion =
+        filter_suggestions::after_user_action(&session, &config, &db_pool_manager, senders, Kind::Tag, tag.id.clone()).await;
 
-    Ok(Json(TagMessagesResult { status: "ok".to_string(), count, local_only }).into_response())
+    Ok(Json(TagMessagesResult { status: "ok".to_string(), count, local_only, filter_suggestion }).into_response())
 }
 
 /// `GET /api/tags/{id}/messages`
@@ -517,6 +551,10 @@ pub async fn list_tag_messages_handler(
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
+    // Mail in a shared mailbox the user is no longer in is not theirs to list.
+    let before = messages.len();
+    let messages: Vec<_> = messages.into_iter().filter(|m| crate::routes::messages::may_read(&session, &m.folder).is_ok()).collect();
+    let total_count = total_count.saturating_sub((before - messages.len()) as u32);
     let summaries: Vec<MessageSummary> = messages
         .into_iter()
         .map(|m| {
@@ -547,6 +585,7 @@ pub async fn get_message_tags_handler(
     Path((folder_id, uid)): Path<(FolderId, u32)>,
 ) -> Result<Response, AppError> {
     let folder = crate::folder_cipher::FolderCipher::new(&session.folder_key).decrypt(&folder_id)?;
+    crate::routes::messages::may_read(&session, &folder)?;
 
     let tags = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
         db::tags::get_message_tags(conn, uid, &folder)
@@ -555,6 +594,47 @@ pub async fn get_message_tags_handler(
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
     Ok(Json(MessageTagsResponse { tags }).into_response())
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, put, delete};
+
+    Routes::new()
+        .route(
+            "/tags",
+            get(list_tags_handler).post(create_tag_handler),
+        )
+        .demo_capped(Method::POST, Demo::Write, "tags", 50)
+        .route(
+            "/tags/{id}",
+            put(update_tag_handler).delete(delete_tag_handler),
+        )
+        .demo(Method::PUT, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        .route(
+            "/tags/{id}/messages",
+            post(tag_message_handler).get(list_tag_messages_handler),
+        )
+        .demo(Method::POST, Demo::Write)
+        .route(
+            "/tags/{id}/messages/bulk",
+            post(bulk_tag_handler),
+        )
+        .demo(Method::POST, Demo::Write)
+        .route(
+            "/tags/{id}/messages/{folder}/{uid}",
+            delete(untag_message_handler),
+        )
+        .demo(Method::DELETE, Demo::Write)
+        .route(
+            "/messages/{folder}/{uid}/tags",
+            get(get_message_tags_handler),
+        )
+        .authed()
 }
 
 #[cfg(test)]

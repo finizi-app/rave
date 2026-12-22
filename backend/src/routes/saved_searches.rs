@@ -165,6 +165,28 @@ pub async fn delete_saved(
     Ok(Json(v).into_response())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, put};
+
+    Routes::new()
+        .route(
+            "/search/saved",
+            get(get_saved).post(create_saved),
+        )
+        .demo_capped(Method::POST, Demo::Write, "saved_searches", 20)
+        .route(
+            "/search/saved/{id}",
+            put(update_saved).delete(delete_saved),
+        )
+        .demo(Method::PUT, Demo::Write)
+        .demo(Method::DELETE, Demo::Write)
+        .authed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

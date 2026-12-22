@@ -14,6 +14,11 @@ import {
   Loader2,
   AlarmClock,
   AlarmClockOff,
+  Bell,
+  BellOff,
+  ShieldOff,
+  Minus,
+  FileArchive,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/useUiStore";
@@ -24,9 +29,11 @@ import { AnimatedDiv } from "@/lib/motion/AnimatedDiv";
 import { ActionTooltip, ActionTooltipProvider } from "./ActionTooltip";
 import { SnoozePicker } from "./SnoozeMenu";
 import { useTranslations } from "@/lib/i18n";
+import { formatNumber } from "@/lib/i18n/format";
 import { formatFolderName } from "./FolderTree";
 import { useMenuKeyboard } from "@/hooks/useMenuKeyboard";
 import { useBulkActions } from "./useBulkActions";
+import { DemoLocked, LOCKED_CLASS, useDemo } from "@/components/shared/DemoLocked";
 
 const actionClass = cn(
   "flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent active:bg-accent/70 hover:text-foreground",
@@ -44,6 +51,9 @@ const actionClass = cn(
 export function BulkActionBar() {
   const t = useTranslations("bulk");
   const tl = useTranslations("mailList");
+  const tm = useTranslations("mute");
+  const tx = useTranslations("mboxExport");
+  const demo = useDemo();
   const [moveMenuOpen, setMoveMenuOpen] = useState(false);
   const [tagMenuOpen, setTagMenuOpen] = useState(false);
   const [snoozeMenuOpen, setSnoozeMenuOpen] = useState(false);
@@ -66,10 +76,18 @@ export function BulkActionBar() {
     handleArchive,
     canArchive,
     handleBulkTag: addTag,
+    handleBulkUntag: removeTag,
+    canSpam,
+    handleSpam,
+    allMatching,
+    matchingCount,
     canSnooze,
     canUnsnooze,
     handleSnooze,
     handleUnsnooze,
+    allMuted,
+    handleMute,
+    handleExportMbox,
   } = useBulkActions({
     openMove: useCallback(() => setMoveMenuOpen(true), []),
     openTags: useCallback(() => setTagMenuOpen(true), []),
@@ -103,6 +121,10 @@ export function BulkActionBar() {
     setTagMenuOpen(false);
     addTag(tagId);
   };
+  const handleBulkUntag = (tagId: string) => {
+    setTagMenuOpen(false);
+    removeTag(tagId);
+  };
 
   if (selectedUids.length === 0) return null;
 
@@ -110,7 +132,9 @@ export function BulkActionBar() {
     <>
       {/* Selection count */}
       <span role="status" className="mr-2 truncate text-sm font-medium text-foreground">
-        {t("selected", { count: selectedUids.length })}
+        {allMatching
+          ? t("selectedAllMatching", { count: matchingCount === null ? "…" : formatNumber(matchingCount) })
+          : t("selected", { count: selectedUids.length })}
       </span>
 
       {isBusy && (
@@ -186,6 +210,15 @@ export function BulkActionBar() {
           <Trash2 className="size-4" />
         </button>
       </ActionTooltip>
+
+      {/* Spam */}
+      {canSpam && (
+        <ActionTooltip label={t("markAsJunk")}>
+          <button type="button" aria-label={t("markAsJunk")} disabled={isBusy} onClick={handleSpam} className={actionClass}>
+            <ShieldOff className="size-4" />
+          </button>
+        </ActionTooltip>
+      )}
 
       {/* Move to folder */}
       <div className="relative" ref={moveMenuRef}>
@@ -266,6 +299,21 @@ export function BulkActionBar() {
         </div>
       )}
 
+      {/* Mute / unmute (the rows on screen; not over all matching) */}
+      {!allMatching && (
+      <ActionTooltip label={allMuted ? tm("unmute") : tm("muteConversation")}>
+        <button
+          type="button"
+          aria-label={allMuted ? tm("unmute") : tm("muteConversation")}
+          disabled={isBusy}
+          onClick={handleMute}
+          className={actionClass}
+        >
+          {allMuted ? <Bell className="size-4" /> : <BellOff className="size-4" />}
+        </button>
+      </ActionTooltip>
+      )}
+
       {/* Unsnooze */}
       {canUnsnooze && (
         <ActionTooltip label={t("unsnoozeTooltip")}>
@@ -310,19 +358,31 @@ export function BulkActionBar() {
             className="absolute left-0 top-full z-50 mt-2 min-w-[160px] rounded-md border border-border bg-popover py-1 shadow-md"
           >
             {allTags.map((tag) => (
-              <button
-                key={tag.id}
-                type="button"
-                data-menu-item
-                onClick={() => handleBulkTag(tag.id)}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70"
-              >
-                <span
-                  className="size-2.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: tag.color }}
-                />
-                {tag.name}
-              </button>
+              <div key={tag.id} className="flex items-center">
+                <button
+                  type="button"
+                  data-menu-item
+                  onClick={() => handleBulkTag(tag.id)}
+                  className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70"
+                >
+                  <span
+                    className="size-2.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: tag.color }}
+                  />
+                  {tag.name}
+                </button>
+                {/* Remove the tag instead */}
+                <button
+                  type="button"
+                  data-menu-item
+                  aria-label={t("removeTagNamed", { name: tag.name })}
+                  title={t("removeTagNamed", { name: tag.name })}
+                  onClick={() => handleBulkUntag(tag.id)}
+                  className="flex size-7 shrink-0 items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground active:bg-accent/70"
+                >
+                  <Minus className="size-3.5" />
+                </button>
+              </div>
             ))}
             {allTags.length === 0 && (
               <span className="block px-3 py-1.5 text-sm text-muted-foreground">
@@ -333,6 +393,23 @@ export function BulkActionBar() {
           )}
         </AnimatePresence>
       </div>
+
+      {/* Export as mbox */}
+      {demo ? (
+        <DemoLocked reason="lockedJobs" note="popover" align="start">
+          {(locked) => (
+            <button type="button" aria-label={tx("exportSelected")} className={cn(actionClass, LOCKED_CLASS)} {...locked}>
+              <FileArchive className="size-4" />
+            </button>
+          )}
+        </DemoLocked>
+      ) : (
+        <ActionTooltip label={tx("exportSelected")}>
+          <button type="button" aria-label={tx("exportSelected")} disabled={isBusy} onClick={handleExportMbox} className={actionClass}>
+            <FileArchive className="size-4" />
+          </button>
+        </ActionTooltip>
+      )}
 
       {/* Spacer */}
       <div className="flex-1" />

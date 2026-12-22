@@ -132,7 +132,7 @@ export function AccountsOverview({
                             saving={saving}
                             onCancel={() => setOpen(null)}
                             onSave={(data) => save(i.id, data, i.account_id ?? null, () => setOpen(null))}
-                            onDelete={fixedEmail ? undefined : () => del(i, () => setOpen(null))}
+                            onDelete={fixedEmail ? undefined : () => void del(i, () => setOpen(null))}
                             deleting={deleting}
                             deleteBlocked={i.is_default ? ti("cannotDeleteDefaultTitle") : undefined}
                           />

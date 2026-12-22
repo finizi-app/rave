@@ -14,28 +14,32 @@
 #   Rave health; two users from `rave-stack adduser`; login; IMAP from Rave to
 #   Dovecot; a filter saved through ManageSieve; mail fetched from a fake
 #   provider (a second Dovecot, playing Gmail) and delivered over LMTP with the
-#   user's Sieve rule applied; each user sees only their own mail; Tika
-#   reachable from Rave; sending without a Send through server is refused
-#   clearly; `passwd`; a password change in the web (Rave's built-in user
-#   directory helper) for Rave and IMAP, `disable`/`enable` through the helper
-#   and `passwd` after it; `export`; administration in the web (`rave-stack
-#   admin`, re-authentication, adding carol with a one-time password she must
-#   change, disable across a restart, enable, the log, a non-admin refused,
-#   `deluser` forgetting her in server.sqlite; with RAVE_ADMIN_REQUIRE_2FA
-#   on, an administrator without two-step verification is refused); export
-#   and deferred deletion in the web (doveadm API: the export's Maildirs incl.
-#   a UTF-8 folder, 8-bit mail intact, counts, Rave data, the user's notice;
-#   delete, restore in the web and with `rave-stack restore`, Delete now,
-#   `rave-stack purge` after the grace period, the daily job; the log); a
-#   mixed-case login (LOGIN_CASE=lower) gets the same Rave data as the
-#   lower-case one; `deluser` removes exactly one user.
+#   user's Sieve rule applied; each user sees only their own mail; Rave reads
+#   attachment text itself; sending without a Send
+#   through server is refused clearly; `passwd`; a password change in the web
+#   (Rave's built-in user directory helper) for Rave and IMAP,
+#   `disable`/`enable` through the helper and `passwd` after it; `export`;
+#   administration in the web (`rave-stack admin`, re-authentication, adding
+#   carol with a one-time password she must change, disable across a restart,
+#   enable, the log, a non-admin refused, `deluser` forgetting her in
+#   server.sqlite; with RAVE_ADMIN_REQUIRE_2FA on, an administrator without
+#   two-step verification is refused); export and deferred deletion in the web
+#   (doveadm API: the export's Maildirs incl. a UTF-8 folder, 8-bit mail intact,
+#   counts, Rave data, the user's notice; delete, restore in the web and with
+#   `rave-stack restore`, Delete now, `rave-stack purge` after the grace period,
+#   the daily job; the log); a mixed-case login (LOGIN_CASE=lower) gets the same
+#   Rave data as the lower-case one; `deluser` removes exactly one user;
+#   a shared mailbox (Dovecot ACLs set through the doveadm API): created,
+#   members with read and send, a read-only member cannot add mail or
+#   folders and has no address to send as, read state shared, a removed
+#   member loses it in IMAP and in Rave, deleted.
 # Phase 2, an existing Maildir from the host in the fs layout with UTF-8
 #   folder names ("Köp") and a bare login: folders seen through Rave, and LMTP
 #   delivery filed by Sieve into the UTF-8 folder on disk.
 # Phase 3, OCR (skip with SKIP_OCR=1): mail with a text PDF, a scanned PDF and
-#   a photo of a document (test/ocr/) is indexed without OCR (only the text
-#   PDF is searchable), then compose.ocr.yml is switched on (Tika built with
-#   TIKA_OCR_LANGS=swe+eng): the scan and the photo of that mail are read
+#   a photo of a document (test/ocr/) is indexed with the built-in OCR off
+#   (OCR_ENABLED=false: only the text PDF is searchable, read by Rave itself),
+#   then the OCR is switched on: the scan and the photo of that mail are read
 #   again and become searchable through Rave's search API, the text PDF still
 #   is, and new mail with a scanned PDF and a PNG is read directly.
 set -euo pipefail
@@ -54,7 +58,6 @@ PROJECT="ravestacktest$$"
 TMP=$(mktemp -d)
 ENV_FILE="$TMP/test.env"
 BUILT_IMAGE=""
-TIKA_OCR_TEST_IMAGE="$PROJECT-tika-ocr:test"
 PASS=0
 FAIL=0
 
@@ -91,6 +94,8 @@ FETCH_ALLOWED_PORTS=31143
 # The admin flow below runs without two-step verification; one check turns
 # the requirement on (the default) and expects ADMIN_2FA_REQUIRED.
 RAVE_ADMIN_REQUIRE_2FA=false
+# The mock OIDC provider is a service on the internal network.
+OIDC_ALLOWED_PRIVATE_HOSTS=mock-oidc
 EOF
   if [[ $# -gt 0 ]]; then printf '%s\n' "$@" >>"$ENV_FILE"; fi
 }
@@ -109,7 +114,6 @@ cleanup() {
   echo "--- Tearing down $PROJECT"
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   if [[ -n $BUILT_IMAGE ]]; then docker image rm -f "$BUILT_IMAGE" >/dev/null 2>&1 || true; fi
-  docker image rm -f "$TIKA_OCR_TEST_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$TMP"
   exit "$rc"
 }
@@ -234,6 +238,11 @@ check "adduser: an existing login is refused" bash -c "! echo '$PW_ANNA' | ./rav
 check "adduser: an upper-case login is refused" bash -c "! echo '$PW_ANNA' | ./rave-stack adduser Carl@example.test --password-stdin 2>/dev/null"
 check "password hashes are ARGON2ID" bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' exec -T dovecot grep -c '{ARGON2ID}' /etc/dovecot/auth/passwd | grep -q '^2'"
 
+check "SSO introspection secret: on the shared volume, root-only" bash -c "[[ \$(docker compose --progress quiet --project-directory '$STACK_DIR' exec -T dovecot stat -c '%a %u %s' /etc/dovecot/auth/sso-introspect.key | tr -d '\r') == '600 0 64' ]]"
+check "Dovecot accepts the SSO OAuth2 settings, offers no XOAUTH2 without a provider, and keeps its auth cache off" bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' exec -T dovecot doveconf -n | grep -qE '^auth_mechanisms = plain$' && docker compose --progress quiet --project-directory '$STACK_DIR' exec -T dovecot doveconf -n | grep -q 'introspection_url' && docker compose --progress quiet --project-directory '$STACK_DIR' exec -T dovecot doveconf auth_cache_size | grep -q '= 0'"
+check "SSO introspection port is not published on the host" bash -c "! docker port \$(docker compose --progress quiet --project-directory '$STACK_DIR' ps -q rave) | grep -q '^3002/'"
+check "login page: no SSO providers configured yet" bash -c "curl -sf '$API/auth/providers' | jq -e '.providers == []' >/dev/null"
+
 check "login as anna" login anna anna@example.test "$PW_ANNA"
 check "login as bob" login bob bob@example.test "$PW_BOB"
 check "login with a wrong password is refused" bash -c "! curl -s -H 'X-Requested-With: XMLHttpRequest' -H 'Content-Type: application/json' -d '{\"email\":\"anna@example.test\",\"password\":\"wrong-password\"}' '$API/auth/login' | jq -e '.account.id' >/dev/null"
@@ -270,8 +279,8 @@ check "Rave shows anna the filed invoice, starred" wait_for 30 bash -c "$(declar
 check "anna does not see bob's mail" bash -c "$(declare -f api folder_id subjects); $(declare -p ACCOUNT TMP API); ! subjects anna INBOX | grep -q 'Hello bob'"
 check "Rave shows bob his mail, and only his" bash -c "$(declare -f api folder_id subjects); $(declare -p ACCOUNT TMP API); [[ \$(subjects bob INBOX) == 'Hello bob' ]] && [[ -z \$(subjects bob Bills) ]]"
 
-check "Tika reachable from Rave" bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' exec -T rave curl -sf http://tika:9998/version | grep -q 'Apache Tika'"
-check "Rave reports Tika connected" bash -c "[[ \$(curl -s -b '$TMP/jar-anna' -H 'X-Active-Account: ${ACCOUNT[anna]}' '$API/status' | jq -r .search.tika) == connected ]]"
+check "no tika service in the stack" bash -c "! docker compose --progress quiet --project-directory '$STACK_DIR' ps --services | grep -qx tika"
+check "Rave reads attachment text itself" bash -c "[[ \$(curl -s -b '$TMP/jar-anna' -H 'X-Active-Account: ${ACCOUNT[anna]}' '$API/status' | jq -r '.search.builtin_text') == true ]]"
 check "sending without a Send through server is refused with a reason" bash -c "curl -s -b '$TMP/jar-anna' -H 'X-Active-Account: ${ACCOUNT[anna]}' -H 'X-Requested-With: XMLHttpRequest' -H 'Content-Type: application/json' -d '{\"to\":[\"x@example.org\"],\"subject\":\"t\",\"text_body\":\"t\"}' '$API/outbox' | jq -e '.error.status == 503 and (.error.message | test(\"Send through\"))' >/dev/null"
 
 # passwd
@@ -359,6 +368,35 @@ check "admin: the account list says so" bash -c "$(declare -f api); $(declare -p
 check "admin: the users need a recent re-authentication" bash -c "[[ \$($(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call admin GET /admin/users) == 401 ]] && jq -e '.error.code == \"REAUTH_REQUIRED\"' '$TMP/admin.json' >/dev/null"
 check "admin: a wrong password does not re-authenticate" bash -c "[[ \$($(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call admin POST /admin/reauth '{\"password\":\"wrong-password\"}') == 403 ]]"
 check "admin: re-authentication with the password (checked over IMAP)" bash -c "[[ \$($(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call admin POST /admin/reauth '{\"password\":\"$PW_ANNA_NOW\"}') == 200 ]]"
+
+# End-to-end mailbox XOAUTH2 through the bundled Dovecot: a mock OIDC
+# provider, account linking, SSO sign-in and a real IMAP login.
+cat >"$TMP/sso-provider.json" <<EOF
+{"id":"mock","displayName":"Mock OIDC","issuer":"http://mock-oidc:8080","clientId":"client-id","clientSecret":"client-secret","redirectUri":"http://127.0.0.1:$PORT/api/auth/oidc/mock/callback","scopes":"openid email profile offline_access","enabled":true,"trustedAdminTwoStep":false}
+EOF
+sso_status=$(admin_call admin POST /admin/sso/providers "$(cat "$TMP/sso-provider.json")")
+check "SSO: administrator adds the mock provider" test "$sso_status" = 200
+check "SSO provider enabled: Dovecot offers XOAUTH2" wait_for 20 bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' exec -T dovecot doveconf -n | grep -qE '^auth_mechanisms = plain xoauth2 oauthbearer$'"
+curl -s -D "$TMP/sso-link.h" -c "$TMP/jar-admin" -b "$TMP/jar-admin" -H "X-Active-Account: ${ACCOUNT[admin]}" \
+  -H 'X-Requested-With: XMLHttpRequest' -H 'Content-Type: application/json' -X POST -d '{}' "$API/auth/oidc/mock/link" -o "$TMP/sso-link.json"
+LINK_URL=$(jq -r .url "$TMP/sso-link.json")
+LINK_STATE=$(printf '%s' "$LINK_URL" | sed -n 's/.*[?&]state=\([^&]*\).*/\1/p')
+LINK_NONCE=$(printf '%s' "$LINK_URL" | sed -n 's/.*[?&]nonce=\([^&]*\).*/\1/p')
+curl -s -D "$TMP/sso-link-cb.h" -o /dev/null -b "$TMP/jar-admin" -H "X-Active-Account: ${ACCOUNT[admin]}" "$API/auth/oidc/mock/callback?code=$LINK_NONCE&state=$LINK_STATE"
+check "SSO: linking the mock identity succeeds" grep -qi 'sso=connected.*account=alice%40example.test' "$TMP/sso-link-cb.h"
+curl -s -D "$TMP/sso-start.h" -o /dev/null -c "$TMP/jar-sso" "$API/auth/oidc/mock/start"
+SSO_URL=$(awk 'tolower($1)=="location:" {print $2}' "$TMP/sso-start.h" | tr -d '\r')
+SSO_STATE=$(printf '%s' "$SSO_URL" | sed -n 's/.*[?&]state=\([^&]*\).*/\1/p')
+SSO_NONCE=$(printf '%s' "$SSO_URL" | sed -n 's/.*[?&]nonce=\([^&]*\).*/\1/p')
+curl -s -D "$TMP/sso-cb.h" -o /dev/null -b "$TMP/jar-sso" -c "$TMP/jar-sso" "$API/auth/oidc/mock/callback?code=$SSO_NONCE&state=$SSO_STATE"
+check "SSO: sign-in callback starts a Rave session" grep -qi 'location: /mail' "$TMP/sso-cb.h"
+SSO_ACCOUNT=$(awk '$6 ~ /^rav_session_/ {sub(/^rav_session_/, "", $6); print $6}' "$TMP/jar-sso" | head -n 1)
+check "SSO: IMAP through Dovecot XOAUTH2 lists the mailbox" wait_for 20 bash -c "[[ -n '$SSO_ACCOUNT' ]] && curl -s -f -b '$TMP/jar-sso' -H 'X-Active-Account: $SSO_ACCOUNT' '$API/folders' | jq -e '[.folders[].name] | index(\"INBOX\") != null' >/dev/null"
+sso_status=$(admin_call admin DELETE /admin/sso/providers/mock)
+check "SSO: deleting the provider succeeds" test "$sso_status" = 200
+check "SSO: deleting the provider signs out its SSO session" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' -b '$TMP/jar-sso' -H 'X-Active-Account: $SSO_ACCOUNT' '$API/auth/session') == 401 ]]"
+check "SSO provider removed: Dovecot stops offering XOAUTH2" wait_for 20 bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' exec -T dovecot doveconf -n | grep -qE '^auth_mechanisms = plain$'"
+
 check "admin: bob (no administrator) is refused" bash -c "[[ \$($(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call bob GET /admin/users) == 403 ]] && jq -e '.error.code == \"NOT_ADMIN\"' '$TMP/admin.json' >/dev/null"
 
 admin_call admin POST /admin/users '{"login":"carol@example.test"}' >/dev/null
@@ -389,11 +427,89 @@ admin_call admin POST /admin/reauth "{\"password\":\"$PW_ANNA_NOW\"}" >/dev/null
 check "after a restart: the list shows carol disabled" bash -c "$(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call admin GET /admin/users >/dev/null; jq -e '.users[] | select(.login == \"carol@example.test\") | .disabled and .disabledAt != null and .createdBy == \"anna@example.test\"' '$TMP/admin.json' >/dev/null"
 check "admin enables carol" bash -c "[[ \$($(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call admin POST /admin/users/carol@example.test/enable) == 200 ]]"
 check "enabled: carol signs in" login carol4 carol@example.test "$PW_CAROL"
-check "the administrators' log lists the actions" bash -c "$(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call admin GET '/admin/log?limit=10' >/dev/null; jq -e '[.entries[].action] == [\"enable_user\", \"disable_user\", \"add_user\"] and all(.entries[]; .admin == \"anna@example.test\")' '$TMP/admin.json' >/dev/null"
+check "the administrators' log lists the actions" bash -c "$(declare -f admin_call); $(declare -p ACCOUNT TMP API); admin_call admin GET '/admin/log?limit=10' >/dev/null; jq -e '[.entries[] | select(.target == \"carol@example.test\") | .action] == [\"enable_user\", \"disable_user\", \"add_user\"] and all(.entries[]; .admin == \"anna@example.test\")' '$TMP/admin.json' >/dev/null"
 check "the log holds no password" bash -c "! grep -qF '$PW_CAROL_ONCE' '$TMP/admin.json' && ! docker compose --progress quiet --project-directory '$STACK_DIR' logs rave 2>&1 | grep -qF '$PW_CAROL_ONCE'"
 ./rave-stack deluser carol@example.test --yes >/dev/null
 dc up -d --wait --wait-timeout 120 rave
 check "deluser: carol's row is gone from the server database" bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' run --rm --no-deps -T --entrypoint /app/rav-email-server rave server-db forget carol@example.test </dev/null | grep -q 'forgot 0 row'"
+
+# --- Shared mailboxes ------------------------------------------------------------
+# team@example.test: anna may send, bob only read. Rave sets Dovecot's ACLs
+# (shared namespace, doveadm API); members see it as shared/<owner>.
+TEAM=team@example.test
+TEAM_INBOX="shared/$TEAM"
+# IMAP commands straight at Dovecot as a user (after LOGIN): the replies.
+imap_as() {
+  local user=$1 password=$2
+  shift 2
+  dc exec -T -e IMAP_USER="$user" -e IMAP_PASS="$password" -e CMDS="$(printf '%s\n' "$@")" dovecot sh -c '
+    { printf "a LOGIN \"%s\" \"%s\"\r\n" "$IMAP_USER" "$IMAP_PASS"; sleep 1
+      printf "%s\n" "$CMDS" | while IFS= read -r c; do printf "%s\r\n" "$c"; sleep 0.5; done
+      printf "z LOGOUT\r\n"; } | nc -q 3 127.0.0.1 143' </dev/null | tr -d '\r'
+}
+# imap_tag <tag> <OK|NO> <user> <password> <commands...>: the command tagged <tag> got that answer.
+# The whole session is read before grep looks at it: grep -q stops at its match, and
+# a tr still writing into it (uutils tr, as on Ubuntu 26.04, writes as it reads and
+# exits 1 on the broken pipe) would fail the check under pipefail.
+imap_tag() {
+  local tag=$1 want=$2 out
+  shift 2
+  out=$(imap_as "$@")
+  grep -q "^$tag $want" <<<"$out"
+}
+admin_status() { [[ $(admin_call "$@") == "$STATUS" ]]; }
+shared_folder() { api "$1" "$API/folders" | jq -e --arg n "$2" --arg r "$3" '.folders[] | select(.name == $n and .shared.rights == $r)' >/dev/null; }
+no_shared_folders() { api "$1" "$API/folders" | jq -e '[.folders[] | select(.name | startswith("shared/"))] | length == 0' >/dev/null; }
+api_code() { api "$1" -X POST -d "$3" "$API$2" | jq -e --arg c "$4" '.error.code == $c' >/dev/null; }
+not_listed() { admin_call admin GET /admin/users >/dev/null && jq -e --arg l "$1" '[.users[].login] | index($l) == null' "$TMP/admin.json" >/dev/null; }
+no_shared_identity() { api "$1" "$API/identities" | jq -e '[(.identities? // .)[] | select(.shared_mailbox_id != null)] | length == 0' >/dev/null; }
+seen_by_anna() { local out; out=$(imap_as anna@example.test "$PW_ANNA_NOW" "b EXAMINE \"$TEAM_INBOX\"" 'c FETCH 1 FLAGS'); grep -q '\\Seen' <<<"$out"; }
+log_has() { admin_call admin GET '/admin/log?limit=20' >/dev/null && jq -e --arg t "$TEAM" --arg a "$1" '[.entries[] | select(.target == $t) | .action] | index($a) != null' "$TMP/admin.json" >/dev/null; }
+
+admin_call admin POST /admin/reauth "{\"password\":\"$PW_ANNA_NOW\"}" >/dev/null
+admin_call admin GET /admin/shared-mailboxes >/dev/null
+check "shared: offered with Rave's Dovecot" jq -e '.available == true and .mailboxes == []' "$TMP/admin.json"
+STATUS=403 check "shared: bob (no administrator) cannot create one" admin_status bob POST /admin/shared-mailboxes "{\"login\":\"$TEAM\",\"name\":\"Team\"}"
+STATUS=201 check "shared: create team@" admin_status admin POST /admin/shared-mailboxes "{\"login\":\"$TEAM\",\"name\":\"Team\"}"
+TEAM_ID=$(jq -r '.id // empty' "$TMP/admin.json")
+check "shared: its login is in the mail server's directory" dove grep -q "^$TEAM:" /etc/dovecot/auth/passwd
+check "shared: but not in the users list" not_listed "$TEAM"
+check "shared: nobody signs in to Rave as the mailbox" login_refused team "$TEAM" "any-password-at-all"
+STATUS=200 check "shared: anna added (read and send)" admin_status admin PUT "/admin/shared-mailboxes/$TEAM_ID/members/anna@example.test" '{"role":"send"}'
+STATUS=200 check "shared: bob added (read)" admin_status admin PUT "/admin/shared-mailboxes/$TEAM_ID/members/bob@example.test" '{"role":"read"}'
+printf 'From: client@example.org\r\nTo: %s\r\nSubject: For the team\r\nMessage-ID: <team1@example.org>\r\n\r\nHello team.\r\n' "$TEAM" |
+  dc exec -T dovecot doveadm save -u "$TEAM" >/dev/null
+check "shared: bob sees its Inbox, read only" wait_for 60 shared_folder bob "$TEAM_INBOX" read
+check "shared: bob reads its mail" wait_for 60 bash -c "$(declare -f api folder_id subjects); $(declare -p ACCOUNT TMP API); subjects bob '$TEAM_INBOX' | grep -qx 'For the team'"
+check "shared: anna sees it, read and send" wait_for 60 shared_folder admin "$TEAM_INBOX" send
+check "shared: a mailbox not shared with you looks like none (IMAP)" imap_tag b NO anna@example.test "$PW_ANNA_NOW" 'b SELECT "shared/nobody@example.test"'
+check "shared: read only: bob cannot add mail to it (IMAP APPEND)" imap_tag b NO bob@example.test "$PW_BOB" "b APPEND \"$TEAM_INBOX\" {4+}" 'xyz'
+check "shared: read only: bob cannot make folders in it" api_code bob /folders "{\"name\":\"$TEAM_INBOX/Bob\"}" SHARED_MAILBOX_READ_ONLY
+check "shared: read only: bob has no address of it to send as" no_shared_identity bob
+check "shared: anna makes a folder at its top" bash -c "$(declare -f api); $(declare -p ACCOUNT TMP API); api admin -X POST -d '{\"name\":\"$TEAM_INBOX/Projects\"}' '$API/folders' | jq -e '.status == \"created\"' >/dev/null"
+check "shared: the new folder is the mailbox's; bob may read it" imap_tag b OK bob@example.test "$PW_BOB" "b SELECT \"$TEAM_INBOX/Projects\""
+check "shared: bob marks the mail read" imap_tag c OK bob@example.test "$PW_BOB" "b SELECT \"$TEAM_INBOX\"" 'c STORE 1 +FLAGS (\Seen)'
+check "shared: read for anna too (one read state)" seen_by_anna
+STATUS=200 check "shared: remove bob" admin_status admin DELETE "/admin/shared-mailboxes/$TEAM_ID/members/bob@example.test"
+check "shared: removed: bob's IMAP no longer opens it" imap_tag b NO bob@example.test "$PW_BOB" "b SELECT \"$TEAM_INBOX\""
+check "shared: removed: Rave lists none of it for bob" wait_for 60 no_shared_folders bob
+check "shared: anna keeps it" shared_folder admin "$TEAM_INBOX" send
+check "shared: the administrators' log has the mailbox" log_has add_shared_mailbox
+check "shared: and bob's removal" log_has remove_shared_member
+STATUS=200 check "shared: delete it" admin_status admin POST "/admin/shared-mailboxes/$TEAM_ID/delete" "{\"confirm\":\"$TEAM\"}"
+check "shared: deleted: anna loses it" wait_for 60 no_shared_folders admin
+# A folder of a user's own named shared (made before the namespace was on):
+# the namespace would hide it, so Dovecot starts without it and says why.
+shared_ns() { grep -q '^namespace shared' <<<"$(dove doveconf -n)"; }
+restart_dovecot() { dc restart dovecot >/dev/null && dc up -d --wait --wait-timeout 120 dovecot >/dev/null; }
+dove mkdir -p /srv/vmail/example.test/anna/Maildir/.shared.Projects/cur
+restart_dovecot
+no_shared_ns() { ! shared_ns; }
+check "shared: a personal folder named shared keeps them off" no_shared_ns
+check "shared: and the log names its Maildir" bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' logs dovecot 2>&1 | grep -q 'example.test/anna/Maildir'"
+dove rm -rf /srv/vmail/example.test/anna/Maildir/.shared.Projects
+restart_dovecot
+check "shared: renamed, on again" shared_ns
 
 # --- Export and deferred deletion in the web ----------------------------------
 # Rave reaches the mail through Dovecot's doveadm API (key on the dovecot-auth
@@ -556,9 +672,9 @@ fi # OCR_ONLY
 
 # ================================================================================
 if [[ -z ${SKIP_OCR:-} ]]; then
-  echo "=== Phase 3: OCR for scanned attachments (compose.ocr.yml, swe+eng)"
+  echo "=== Phase 3: OCR for scanned attachments (built-in OCR)"
   dc down -v --remove-orphans >/dev/null
-  write_env
+  write_env "OCR_ENABLED=false"
   dc up -d --wait --wait-timeout 300
   PW_OCR="ocr-test-password-1"
   echo "$PW_OCR" | ./rave-stack adduser ocr@example.test --password-stdin >/dev/null
@@ -610,14 +726,11 @@ if [[ -z ${SKIP_OCR:-} ]]; then
   check "ocr off: the photo is not read" nothing_found blåbärssylt
   check "ocr off: status says no OCR" bash -c "[[ \$(curl -s -b '$TMP/jar-ocr' -H 'X-Active-Account: ${ACCOUNT[ocr]}' '$API/status' | jq -r .search.ocr) == false ]]"
 
-  echo "--- Switching OCR on (building Tika with swe+eng)"
-  COMPOSE_FILES="$COMPOSE_FILES:compose.ocr.yml"
-  write_env "TIKA_OCR_LANGS=swe+eng" "TIKA_OCR_IMAGE=$TIKA_OCR_TEST_IMAGE"
-  dc build tika
+  echo "--- Switching the built-in OCR on"
+  # Swedish set, as .env.example shows: the test user is on "auto" with no
+  # browser language (curl), so the derived list would be English alone.
+  write_env "OCR_LANGS=swe+eng"
   dc up -d --wait --wait-timeout 300
-  check "ocr: the Tika image has Swedish" bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' exec -T tika tesseract --list-langs 2>/dev/null | grep -qx swe"
-  check "ocr: Tika's memory limit is 2560m" bash -c "[[ \$(docker inspect -f '{{.HostConfig.Memory}}' \$(docker compose --progress quiet --project-directory '$STACK_DIR' ps -q tika)) == 2684354560 ]]"
-  check "ocr: Rave waits 60 s for Tika" bash -c "docker compose --progress quiet --project-directory '$STACK_DIR' exec -T rave printenv TIKA_TIMEOUT_SECS | grep -qx 60"
   check "ocr: login after the restart" login ocr ocr@example.test "$PW_OCR"
   check "ocr: status says OCR" bash -c "[[ \$(curl -s -b '$TMP/jar-ocr' -H 'X-Active-Account: ${ACCOUNT[ocr]}' '$API/status' | jq -r .search.ocr) == true ]]"
   check "ocr: the scanned PDF read before is read again and found" wait_for 180 finds räksmörgås scan-1.pdf

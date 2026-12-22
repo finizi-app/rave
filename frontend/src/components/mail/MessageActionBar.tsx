@@ -32,6 +32,8 @@ import { TagPicker } from "./TagPicker";
 import { Button } from "@/components/ui/button";
 import { ActionTooltip, ActionTooltipProvider } from "./ActionTooltip";
 import { useComposeStore } from "@/stores/useComposeStore";
+import { parseDraftPgp } from "@/lib/pgp/draftPgp";
+import { messageHasInlinePgp } from "@/lib/pgp/inlineParse";
 import { useReportSpam, useReportHam } from "@/hooks/useSpamReport";
 import { useAuthStore } from "@/stores/useAuthStore";
 import {
@@ -46,19 +48,28 @@ import {
 } from "@/lib/email-utils";
 import type { EmailAddress, MessageDetail } from "@/types/message";
 import { useReplyIdentity } from "@/hooks/useReplyIdentity";
+import { useMyAddresses } from "@/hooks/useMyAddresses";
+import { formatRecipients, replyRecipients } from "@/lib/replyRecipients";
 import { useReplyDraft } from "@/hooks/useCompose";
 import { apiGet } from "@/lib/api";
 import { createFadeSlideVariants, createScaleFadeVariants } from "@/lib/motion/variants";
 import { AnimatedDiv } from "@/lib/motion/AnimatedDiv";
 import { usePrintMessage } from "@/hooks/usePrintMessage";
 import { useDownloadEml } from "@/hooks/useDownloadEml";
+import { useExportMbox } from "@/hooks/useExportMbox";
 import { useForwardAsAttachment, useForwardAttachments } from "@/hooks/useForwardAsAttachment";
 import { ForwardMenu } from "./ForwardMenu";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useJunkSender } from "@/hooks/useFilters";
 import { useSnoozedFolder } from "@/hooks/useSnooze";
 import { useSnoozeWithUndo, useUnsnoozeNow } from "./SnoozeMenu";
+import { mutedKey, useMutedMessages, useMuteWithUndo, useUnmuteNow } from "@/hooks/useMute";
+import { useFollowUpFor, useRemoveFollowUp, useSetFollowUp } from "@/hooks/useFollowUps";
+import { useIdentities } from "@/hooks/useIdentities";
 import { MessageMoreMenu } from "./MessageMoreMenu";
+import { useNoteFromMail } from "@/components/notebook/NoteFromMail";
+import { CreateFilterDialog } from "./CreateFilterDialog";
+import { sourceFromSender, type FilterSource } from "@/lib/filterFromSearch";
 import { useTranslations } from "@/lib/i18n";
 import { rememberUndo, useShortcutHandlers } from "@/lib/shortcuts/handlers";
 import { shortcutHint, useShortcutBindings } from "@/lib/shortcuts/useShortcutBindings";
@@ -105,6 +116,7 @@ export function MessageActionBar() {
 
   const { data } = useMessage(activeFolder, selectedMessageUid ?? 0);
   const replyIdentity = useReplyIdentity();
+  const myAddresses = useMyAddresses();
   const messageId = data ? extractHeader(data.raw_headers, "Message-ID") : null;
   const { data: replyDraft } = useReplyDraft(messageId);
 
@@ -115,6 +127,8 @@ export function MessageActionBar() {
   const feedbackMotionProps = useMemo(() => createScaleFadeVariants(effectiveAnimationMode), [effectiveAnimationMode]);
   const serializedFeedbackMotionProps = useMemo(() => JSON.stringify(feedbackMotionProps), [feedbackMotionProps]);
   const [actionFeedback, setActionFeedback] = useState<"delete" | "archive" | "move" | null>(null);
+  // "Filter messages like this": the filter editor with the sender.
+  const [filterSource, setFilterSource] = useState<FilterSource | null>(null);
 
   const snoozedFolder = useSnoozedFolder();
   const inSnoozed = activeFolder === snoozedFolder;
@@ -124,6 +138,7 @@ export function MessageActionBar() {
   const unsnoozeNow = useUnsnoozeNow();
   const printMessage = usePrintMessage();
   const downloadEml = useDownloadEml();
+  const exportMbox = useExportMbox();
   const forwardAsAttachment = useForwardAsAttachment();
   const forwardAttachments = useForwardAttachments();
 
@@ -150,16 +165,11 @@ export function MessageActionBar() {
   const isSeen = data?.flags.includes("\\Seen") ?? false;
   const isFlagged = data?.flags.includes("\\Flagged") ?? false;
 
-  // Reply All is redundant for 1-to-1 conversations (no other recipients besides sender + me)
+  // Reply All is redundant when it would address the same people as Reply.
   const isDirectConversation = (() => {
     if (!data) return false;
-    const myEmail = useAuthStore.getState().activeAccount()?.email ?? "";
-    const otherRecipients = [...data.to_addresses, ...data.cc_addresses].filter(
-      (a) =>
-        a.address.toLowerCase() !== myEmail.toLowerCase() &&
-        a.address.toLowerCase() !== data.from_address.toLowerCase(),
-    );
-    return otherRecipients.length === 0;
+    const all = replyRecipients(data, myAddresses, { all: true });
+    return all.cc.length === 0 && formatRecipients(all.to) === formatRecipients(replyRecipients(data, myAddresses).to);
   })();
 
   // Open an existing reply draft, reusing the already-loaded original message for the quote.
@@ -195,6 +205,7 @@ export function MessageActionBar() {
         size: a.size,
       })),
       isHtml: !!draftDetail.html,
+      pgp: parseDraftPgp(extractHeader(draftDetail.raw_headers, "X-Rave-Pgp")),
       quotedHtml: hasOrigHtml
         ? buildReplyQuoteHtml(originalData.html!, originalData.from_address, originalData.date)
         : null,
@@ -211,8 +222,9 @@ export function MessageActionBar() {
 
     const matchedId = replyIdentity(data);
     const hasHtml = !!(data.html && data.html.trim());
+    const { to } = replyRecipients(data, myAddresses);
     useComposeStore.getState().openReply({
-      to: data.from_address,
+      to: formatRecipients(to),
       cc: "",
       subject: buildReplySubject(data.subject),
       body: hasHtml ? "<p></p>" : "",
@@ -222,31 +234,22 @@ export function MessageActionBar() {
       references: buildReferences(refs, messageId),
       fromIdentityId: matchedId,
       isHtml: hasHtml,
+      pgpInline: messageHasInlinePgp(data),
     });
   };
 
   const handleReplyAll = async () => {
     if (!data) return;
-    const myEmail = useAuthStore.getState().activeAccount()?.email ?? "";
     const refs = extractHeader(data.raw_headers, "References");
 
     if (await openExistingReplyDraft(refs, data)) return;
 
-    const replyTo = data.from_address;
-    const allRecipients = [
-      ...data.to_addresses,
-      ...data.cc_addresses,
-    ].filter(
-      (a) =>
-        a.address.toLowerCase() !== myEmail.toLowerCase() &&
-        a.address.toLowerCase() !== data.from_address.toLowerCase(),
-    );
-    const ccList = allRecipients.map((a) => a.address).join(", ");
+    const { to, cc } = replyRecipients(data, myAddresses, { all: true });
     const matchedId = replyIdentity(data);
     const hasHtml = !!(data.html && data.html.trim());
     useComposeStore.getState().openReply({
-      to: replyTo,
-      cc: ccList,
+      to: formatRecipients(to),
+      cc: formatRecipients(cc),
       subject: buildReplySubject(data.subject),
       body: hasHtml ? "<p></p>" : "",
       quotedHtml: hasHtml ? buildReplyQuoteHtml(data.html!, data.from_address, data.date) : null,
@@ -255,6 +258,7 @@ export function MessageActionBar() {
       references: buildReferences(refs, messageId),
       fromIdentityId: matchedId,
       isHtml: hasHtml,
+      pgpInline: messageHasInlinePgp(data),
     });
   };
 
@@ -418,7 +422,33 @@ export function MessageActionBar() {
     });
   };
 
+  // Mute: new replies in the conversation skip the inbox (in the inbox it is archived now).
+  const mutedMessages = useMutedMessages();
+  const muteWithUndo = useMuteWithUndo();
+  const unmuteNow = useUnmuteNow();
+  const mutedThread = data ? mutedMessages.get(mutedKey(activeFolder, data.uid)) : undefined;
+  const handleToggleMute = () => {
+    if (!data) return;
+    if (mutedThread) unmuteNow({ threadIds: [mutedThread] });
+    else muteWithUndo(activeFolder, [data.uid]);
+  };
+
+  // Follow-up reminder on a message of the user's own.
+  const followUp = useFollowUpFor(activeFolder, data?.uid ?? null);
+  const setFollowUp = useSetFollowUp();
+  const removeFollowUp = useRemoveFollowUp();
+  const { data: identities } = useIdentities();
+  const ownMessage = useMemo(() => {
+    if (!data) return false;
+    const from = data.from_address.toLowerCase();
+    const me = useAuthStore.getState().activeAccount()?.email?.toLowerCase();
+    return from === me || (identities ?? []).some((i) => i.email.toLowerCase() === from);
+  }, [data, identities]);
+
   // "Make task": a small form prefilled with the subject and a link back here.
+  // Save as note / Add to note… (with Notes on the server).
+  const noteFromMail = useNoteFromMail();
+
   const handleMakeTask = () => {
     if (data) useUiStore.getState().setMakeTaskFor({ folder: activeFolder, uid: data.uid, subject: data.subject ?? "" });
   };
@@ -441,6 +471,7 @@ export function MessageActionBar() {
     },
     star: handleToggleStar,
     makeTask: handleMakeTask,
+    mute: handleToggleMute,
   });
 
   const moveLabel = t("moveTo");
@@ -704,7 +735,7 @@ export function MessageActionBar() {
         />
       )}
 
-      {/* More: Snooze (in the Snoozed folder a new time, and Unsnooze), Print, Download (.eml), Make task */}
+      {/* More: Snooze (in the Snoozed folder a new time, and Unsnooze), Print, Download (.eml), Export conversation (mbox), Make task */}
       <MessageMoreMenu
         disabled={disabled}
         showLabel={allText}
@@ -721,7 +752,30 @@ export function MessageActionBar() {
         onDownloadEml={() => {
           if (data) downloadEml(data);
         }}
+        onExportMbox={() => {
+          if (data) void exportMbox({ kind: "thread", folder: data.folder_id, uid: data.uid });
+        }}
         onMakeTask={handleMakeTask}
+        onFilterLike={data?.from_address ? () => setFilterSource(sourceFromSender(data.from_address)) : undefined}
+        notes={
+          data && noteFromMail.actions
+            ? {
+                onSave: () => noteFromMail.actions?.save({ folderId: data.folder_id, uid: data.uid }),
+                onAdd: () => noteFromMail.actions?.add({ folderId: data.folder_id, uid: data.uid }),
+              }
+            : undefined
+        }
+        mute={data ? { muted: !!mutedThread, onToggle: handleToggleMute } : undefined}
+        followUp={
+          data
+            ? {
+                current: followUp,
+                canSet: ownMessage,
+                onSet: (days) => setFollowUp(activeFolder, data.uid, days),
+                onRemove: () => followUp && removeFollowUp(followUp),
+              }
+            : undefined
+        }
         extraItems={
           overflow
             ? [
@@ -746,6 +800,8 @@ export function MessageActionBar() {
             : undefined
         }
       />
+      {filterSource && <CreateFilterDialog source={filterSource} onClose={() => setFilterSource(null)} />}
+      {noteFromMail.dialog}
     </AnimatedDiv>
     </ActionTooltipProvider>
   );

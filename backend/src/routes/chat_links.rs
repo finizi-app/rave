@@ -73,3 +73,18 @@ pub async fn set(
     }
     links_json(&pool, &user).await
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones logged (`matrix::timing`).
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::get;
+
+    Routes::new()
+        // The demo may name a chat person after a contact (its own contacts).
+        .route("/chat/links", get(list).put(set))
+        .demo_capped(Method::PUT, Demo::Write, "chat_contact_links", 100)
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
+}

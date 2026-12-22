@@ -1,31 +1,42 @@
 # Rave for Synology DSM 7.2 and later: a Container Manager project.
 # See docs/synology.md.
 #
-#   rave   the all-in-one image: Rave and its mailbox store (Dovecot)
-#   tika   optional, off by default: reads PDF and Office attachments for
-#          search (about 1.5 GB more memory; see below)
+#   rave   the all-in-one image: Rave, its mailbox store (Dovecot) and its
+#          chat (off until RAVE_CHAT is "on"). Rave reads the text of PDF,
+#          Office and OpenDocument attachments and files itself, with OCR
+#          for scans and photos.
+#
+# Files is on (each user's own files with versions, thumbnails and search
+# inside them; FILES_ENABLED=false in .env hides it).
+#
+# Office previews of Word, Excel, PowerPoint, OpenDocument and RTF files are
+# built in (RAVE_OFFICE_PREVIEWS=off in .env turns them off). The
+# rave-aio:full image instead of :latest has every chat bridge: change the
+# image line.
 #
 # Before you create the project: make the folders /docker/rave and
 # /docker/rave/data in File Station (Container Manager does not create a
 # missing folder for a volume), and change /volume1 below if the docker
-# shared folder is on another volume. Every setting is an environment
-# variable here; an empty value means the default. To change one later:
-# Project -> rave -> YAML Configurations -> Edit, then rebuild the project
-# (the container is recreated, the data folder stays).
+# shared folder is on another volume. Settings go in a .env file in the
+# same folder (optional; see environment: below). To change one later, edit
+# .env (or Project -> rave -> YAML Configurations -> Edit), then rebuild
+# the project (the container is recreated, the data folder stays).
 
 services:
   rave:
+    # :full for every chat bridge (above).
     image: ghcr.io/henrikekblad/rave-aio:latest
     container_name: rave
     restart: unless-stopped
-    # rave-aio stops Rave, then Dovecot.
+    # rave-aio stops Rave, then the chat, then Dovecot.
     stop_grace_period: 20s
     # Rave and Dovecot together. 768 MB leaves room for the first import of
     # a large mailbox; one or two people with ordinary mailboxes get by
     # with 600m (with FETCH_MAX_PARALLEL_DOWNLOADS: "2" below, fewer large
     # messages are held at once). Over the limit the kernel kills the
     # container and the restart policy starts it again: raise it if
-    # Container Manager reports Rave stopping unexpectedly.
+    # Container Manager reports Rave stopping unexpectedly. With the chat
+    # on, 1g (the same with the :full image).
     mem_limit: 768m
     ports:
       # The web app, over plain http on the LAN: http://<NAS address>:3011.
@@ -37,70 +48,91 @@ services:
       # Server runs on the NAS, 993 is theirs: use e.g. "9993:993".
       # Plain IMAP (143) is never published.
       #- "993:993"
+    # The Office converter's documents in memory while it works on them
+    # (rave-aio uses this tmpfs when it is there, else the container's disk).
+    # It holds only the files being converted, at most a few hundred MB, and
+    # counts towards the memory limit while it does.
+    tmpfs:
+      - /run/rave-aio:size=512m
     volumes:
       # Everything Rave keeps, in one folder: rave/ (settings, search index,
-      # the keys of connected accounts), mail/ (Maildir), auth/ (the user
+      # Files, the keys of connected accounts), mail/ (Maildir), auth/ (the user
       # list), ssl/ (the IMAPS certificate). The folder must exist.
       - /volume1/docker/rave/data:/data
+    # Settings: put them in a file named .env next to this one (start from
+    # deploy/aio/.env.example, which explains each), or type a value here in
+    # place of its ${...}. Each line below takes the variable from .env and
+    # falls back to the default after ":-"; an empty value means Rave's own
+    # default. A value typed here in place of ${...} wins over .env. Only
+    # the variables listed here reach Rave: add a line like these for
+    # another of Rave's settings (docs/configuration.md).
     environment:
-      TZ: Etc/UTC
-      # Searching inside attachments: http://tika:9998 once the tika
-      # service below is on. Empty: attachment names stay searchable;
-      # adding Tika later reads the mail you already have.
-      TIKA_URL: ""
-      # Empty: the login made on the first-run page is the administrator.
-      RAVE_ADMINS: ""
-      # Empty unless DSM's reverse proxy is in front; then the gateway of
-      # the rave-edge network below, "172.31.211.1", and the port published
-      # on 127.0.0.1 only (every address listed may claim to be any client).
-      TRUSTED_PROXIES: ""
-      # auto: Secure cookies over https, plain ones over http on the LAN.
-      # "true" once Rave is reached only through the reverse proxy.
-      COOKIE_SECURE: auto
-      # auto: the built-in mail server, unless IMAP_HOST names your own
-      # (then also IMAP_PORT, SMTP_HOST, SMTP_PORT as it needs).
-      RAVE_BUILTIN_IMAP: auto
-      IMAP_HOST: ""
-      # Administrators set up an authenticator app before Administration
-      # opens; false only when Rave is reachable on your LAN alone.
-      RAVE_ADMIN_REQUIRE_2FA: "true"
+      TZ: ${TZ:-Etc/UTC}
       # Owner of the mail files. 1026:100 is usually the first user made in
       # DSM and the "users" group; see `id` over SSH for yours. An account
       # with read/write on the docker shared folder.
-      MAIL_UID: "1026"
-      MAIL_GID: "100"
+      MAIL_UID: ${MAIL_UID:-1026}
+      MAIL_GID: ${MAIL_GID:-100}
+      # Administrators set up an authenticator app before Administration
+      # opens; false only when Rave is reachable on your LAN alone.
+      RAVE_ADMIN_REQUIRE_2FA: ${RAVE_ADMIN_REQUIRE_2FA:-true}
+      # auto: Secure cookies over https, plain ones over http on the LAN.
+      COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+      # Chat: users may connect their own Matrix account; off: no one.
+      MATRIX_EXTERNAL: ${MATRIX_EXTERNAL:-on}
+      # Chat with WhatsApp, Signal and other networks: on runs the
+      # internal Matrix server and these bridges inside the container.
+      RAVE_CHAT: ${RAVE_CHAT:-off}
+      CHAT_BRIDGES: ${CHAT_BRIDGES:-whatsapp,signal}
+      # Empty unless set in .env (see .env.example for each).
+      RAVE_ADMINS: ${RAVE_ADMINS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
+      WEBAUTHN_RP_ORIGIN: ${WEBAUTHN_RP_ORIGIN:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
+      MICROSOFT_REDIRECT_URI: ${MICROSOFT_REDIRECT_URI:-}
+      MICROSOFT_TENANT: ${MICROSOFT_TENANT:-}
+      RAVE_BUILTIN_IMAP: ${RAVE_BUILTIN_IMAP:-}
+      IMAP_HOST: ${IMAP_HOST:-}
+      IMAP_PORT: ${IMAP_PORT:-}
+      TLS_ENABLED: ${TLS_ENABLED:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      RAVE_IMAPS_NAME: ${RAVE_IMAPS_NAME:-}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      MCP_ENABLED: ${MCP_ENABLED:-}
+      MCP_OAUTH_ENABLED: ${MCP_OAUTH_ENABLED:-}
+      WEBHOOKS_ENABLED: ${WEBHOOKS_ENABLED:-}
+      # Files: on unless FILES_ENABLED=false; FILES_QUOTA_MB per user
+      # (default 5120), FILES_MAX_UPLOAD_MB per file (default 2048).
+      FILES_ENABLED: ${FILES_ENABLED:-}
+      FILES_QUOTA_MB: ${FILES_QUOTA_MB:-}
+      FILES_MAX_UPLOAD_MB: ${FILES_MAX_UPLOAD_MB:-}
+      # Office previews (Word, Excel, PowerPoint, OpenDocument text and
+      # spreadsheets, RTF): on unless RAVE_OFFICE_PREVIEWS=off.
+      # OFFICE_CONVERTER_URL: an optional Gotenberg for xls and odp previews
+      # (deploy/aio/README.md, Office previews).
+      RAVE_OFFICE_PREVIEWS: ${RAVE_OFFICE_PREVIEWS:-}
+      RAVE_OFFICE_CONVERT_MEMORY: ${RAVE_OFFICE_CONVERT_MEMORY:-}
+      OFFICE_CONVERTER_URL: ${OFFICE_CONVERTER_URL:-}
+      OFFICE_PREVIEW_TIMEOUT_SECS: ${OFFICE_PREVIEW_TIMEOUT_SECS:-}
+      FETCH_ACCOUNTS_ENABLED: ${FETCH_ACCOUNTS_ENABLED:-}
       # Messages fetched at once from your other accounts (default 4); 2
       # lowers the peak memory of a first import.
-      FETCH_MAX_PARALLEL_DOWNLOADS: ""
-      # Passkeys behind HTTPS (optional): your host name and its https URL.
-      WEBAUTHN_RP_ID: ""
-      WEBAUTHN_RP_ORIGIN: ""
-      # Chat (beta): users may connect their own Matrix account (Settings →
-      # Chat). "off": no one can.
-      MATRIX_EXTERNAL: "on"
+      FETCH_MAX_PARALLEL_DOWNLOADS: ${FETCH_MAX_PARALLEL_DOWNLOADS:-}
+      FETCH_MAX_MESSAGE_MB: ${FETCH_MAX_MESSAGE_MB:-}
+      FETCH_MAX_ACCOUNTS: ${FETCH_MAX_ACCOUNTS:-}
+      FETCH_ALLOW_PRIVATE_HOSTS: ${FETCH_ALLOW_PRIVATE_HOSTS:-}
+      CALENDAR_ALLOWED_PRIVATE_HOSTS: ${CALENDAR_ALLOWED_PRIVATE_HOSTS:-}
     networks:
-      - rave-internal
       - rave-edge
 
-  # Attachment search, off by default: Tika takes a few hundred MB idle and
-  # up to 1.5 GB while it reads a file, too much for a NAS with 2 GB. To
-  # turn it on, delete the `profiles` line, set TIKA_URL above to
-  # http://tika:9998 and build the project again.
-  tika:
-    image: apache/tika:3.4.0.0
-    profiles: ["tika"]
-    restart: unless-stopped
-    environment:
-      JAVA_TOOL_OPTIONS: -Xmx256m
-    mem_limit: 1536m
-    # No ports and no internet: it parses untrusted files.
-    networks:
-      - rave-internal
-
 networks:
-  # Rave and Tika; no way out.
-  rave-internal:
-    internal: true
   # Rave's way out (fetching your accounts, sending) and the web port. A
   # fixed subnet, so that DSM's reverse proxy always arrives from the same
   # address (172.31.211.1, the gateway) for TRUSTED_PROXIES. If the build

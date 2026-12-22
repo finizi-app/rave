@@ -13,9 +13,12 @@ import {
   X,
   AlertTriangle,
   Paperclip,
+  FolderOpen,
   Loader2,
   Save,
   Maximize2,
+  PanelRight,
+  PictureInPicture2,
   Minimize2,
   Upload,
   FileText,
@@ -45,16 +48,19 @@ import {
 } from "@/hooks/useCompose";
 import { useIdentities } from "@/hooks/useIdentities";
 import { usePgpKeys, useServerCapability } from "@/hooks/usePgp";
-import { signContent, encryptMessage } from "@/lib/pgp/client";
-import { lookupWkd } from "@/lib/pgp/wkd";
+import { signContent, encryptMessage, keyForAddress } from "@/lib/pgp/client";
+import { buildInlinePgp } from "@/lib/pgp/inlineSend";
+import { draftPgpValue } from "@/lib/pgp/draftPgp";
+import { lookupPublicKey } from "@/lib/pgp/lookup";
+import { encryptionRecipients } from "@/lib/pgp/recipients";
 import type { PgpKeyRecord, PgpSendRequest } from "@/types/pgp";
 import { useDisplayPreferences } from "@/hooks/useDisplayPreferences";
 import { cn } from "@/lib/utils";
 import { useFloatingWindow } from "@/hooks/useFloatingWindow";
+import { getComposePlacement, useComposeAnchor, useElementRect } from "@/lib/composePlacement";
 import { useUiStore } from "@/stores/useUiStore";
-import { eventMatchesAny } from "@/lib/shortcuts/engine";
-import { resolveBindings } from "@/lib/shortcuts/presets";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { isTextEntry } from "@/hooks/useSoftKeyboardOpen";
 import { createFadeSlideVariants, createScaleFadeVariants } from "@/lib/motion/variants";
 import { getMotionTokens } from "@/lib/motion/config";
 import {
@@ -65,16 +71,29 @@ import {
   DiscardAlertDialog,
   AttachmentPreviewDialog,
   AttachmentReminderDialog,
+  PgpPassphraseDialog,
+  MissingKeysDialog,
   SendLaterMenu,
+  FollowUpMenu,
 } from "./ComposeDialog/index";
 import { needsAttachmentReminder } from "@/lib/attachmentReminder";
 import { formatSendTime } from "@/lib/sendLater";
 import { RecipientInput } from "./ComposeDialog/RecipientInput";
+import { useComposeKeys } from "./ComposeDialog/useComposeKeys";
 import { DemoLocked, LOCKED_CLASS } from "@/components/shared/DemoLocked";
 import dynamic from "next/dynamic";
 import { sanitizeHtml } from "@/lib/sanitize";
+import { stripRemoteResources } from "@/lib/remoteResources";
 import { outgoingHtml } from "@/lib/email-utils";
 import { translate, useTranslations } from "@/lib/i18n";
+import { useFilesEnabled } from "@/hooks/useFiles";
+import { createDefaultLinks, linkUrl, usePublicLinksEnabled } from "@/hooks/useFileSharing";
+import { appendLinks, linksBlock } from "@/lib/shareLinks";
+import { formatDate } from "@/lib/i18n/format";
+import { errorMessage } from "@/lib/apiErrors";
+import { AttachFromFilesDialog, fileForAttaching } from "@/components/files/AttachFromFilesDialog";
+import { immichFileForAttaching } from "@/hooks/useImmich";
+import type { FileEntry, ImmichAsset } from "@/types/files";
 
 const RichTextEditor = dynamic(
   () => import("@/components/mail/RichTextEditor").then((mod) => mod.RichTextEditor),
@@ -129,6 +148,26 @@ function reportCloseSaveFailed(
   });
 }
 
+
+/** Plain text as editor HTML: one paragraph per line, the text escaped. */
+function plainToHtml(text: string): string {
+  const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return text
+    .split("\n")
+    .map((line) => `<p>${line ? esc(line) : "<br>"}</p>`)
+    .join("");
+}
+
+/** The pictures on a clipboard or a drop: its files, or its items when those are empty. */
+function picturesFrom(data: DataTransfer | null): File[] {
+  const fromFiles = Array.from(data?.files ?? []);
+  const fromItems = Array.from(data?.items ?? [])
+    .filter((i) => i.kind === "file")
+    .map((i) => i.getAsFile())
+    .filter((f): f is File => !!f);
+  return (fromFiles.length > 0 ? fromFiles : fromItems).filter((f) => f.type.startsWith("image/"));
+}
+
 export function ComposeDialog() {
   const {
     isOpen,
@@ -165,6 +204,10 @@ export function ComposeDialog() {
     reset,
     pgpMode,
     setPgpMode,
+    pgpInline,
+    setPgpInline,
+    followUpDays,
+    setFollowUpDays,
   } = useComposeStore();
   const t = useTranslations("compose");
   const tc = useTranslations("common");
@@ -177,7 +220,6 @@ export function ComposeDialog() {
   const demo = useServerCapability("demo", false);
   const { data: pgpKeys } = usePgpKeys();
   const hasPgpKeys = pgpCapable && (pgpKeys?.length ?? 0) > 0;
-  const [pgpPassphrase, setPgpPassphrase] = useState("");
   const [showPgpPassphraseModal, setShowPgpPassphraseModal] = useState(false);
   const [pgpSending, setPgpSending] = useState(false);
   const saveDraftMutation = useSaveDraft();
@@ -231,7 +273,28 @@ export function ComposeDialog() {
   // Desktop: a movable, resizable window over the app, not a modal dialog, so
   // other mail can be read and copied from while writing.
   const { attachWindow, ...floating } = useFloatingWindow("compose", 640, 620);
-  const windowed = !isMobile && !expanded;
+  // "Compose in: Reading pane": the draft covers the mail view's reading
+  // pane. Without one on screen (other views) it is a window as usual.
+  const [inPane, setInPane] = useState(false);
+  const composeAnchor = useComposeAnchor();
+  const paneRect = useElementRect(!isMobile && inPane ? composeAnchor : null);
+  const pane = !isMobile && inPane && paneRect !== null;
+  const canDock = !isMobile && composeAnchor !== null;
+  const windowed = !isMobile && !expanded && !pane;
+  // Each compose opens where Settings → Composing says (desktop only); set
+  // while rendering the open, so it never shows in the wrong place first.
+  const [placedOpen, setPlacedOpen] = useState(false);
+  if (isOpen !== placedOpen) {
+    setPlacedOpen(isOpen);
+    if (isOpen && !isMobile) {
+      const where = getComposePlacement();
+      setInPane(where === "pane");
+      setExpanded(where === "full");
+    }
+  }
+  const toWindow = () => { setInPane(false); setExpanded(false); };
+  const toFull = () => { setInPane(false); setExpanded(true); };
+  const toPane = () => { setInPane(true); setExpanded(false); };
   const [previewAttId, setPreviewAttId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const dragCounterRef = useRef(0);
@@ -243,7 +306,11 @@ export function ComposeDialog() {
   const shouldAnimate = effectiveAnimationMode !== "off";
   const motionTokens = useMemo(() => getMotionTokens(effectiveAnimationMode), [effectiveAnimationMode]);
   // The quoted original is mail HTML shown in the app's own document: sanitize it.
-  const sanitizedQuote = useMemo(() => (quotedHtml ? sanitizeHtml(quotedHtml) : ""), [quotedHtml]);
+  // One object per quote: React 19 writes the HTML again for a new object, dropping a selection in it.
+  const quoteInner = useMemo(
+    () => ({ __html: quotedHtml ? sanitizeHtml(stripRemoteResources(quotedHtml).cleaned) : "" }),
+    [quotedHtml],
+  );
   const overlayMotionProps = useMemo(() => createFadeSlideVariants(effectiveAnimationMode, "y"), [effectiveAnimationMode]);
   const contentMotionProps = useMemo(() => createScaleFadeVariants(effectiveAnimationMode), [effectiveAnimationMode]);
   const sendFeedbackMotionProps = useMemo(() => createFadeSlideVariants(effectiveAnimationMode, "y"), [effectiveAnimationMode]);
@@ -275,10 +342,24 @@ export function ComposeDialog() {
       // Inject signature from the default identity
       if (defaultIdentity.signature_html && signatureEnabled) {
         setSignatureHtml(defaultIdentity.signature_html);
-        setField("body", injectSignature(body, defaultIdentity.signature_html));
+        setField("body", injectSignature(body, defaultIdentity.signature_html, isHtml));
       }
     }
   }, [isOpen, fromIdentityId, identities, setFromIdentityId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A reply opens with the identity it is answered from (the address the mail
+  // came to), so the effect above does not run: that identity's signature goes in once.
+  const replySignaturePending = useComposeStore((s) => s.replySignaturePending);
+  useEffect(() => {
+    if (!isOpen || !replySignaturePending || fromIdentityId === null || !identities) return;
+    useComposeStore.setState({ replySignaturePending: false });
+    const identity = identities.find((i) => i.id === fromIdentityId);
+    if (identity?.signature_html && signatureEnabled) {
+      setSignatureHtml(identity.signature_html);
+      setField("body", injectSignature(body, identity.signature_html, isHtml));
+    }
+  }, [isOpen, replySignaturePending, fromIdentityId, identities]); // eslint-disable-line react-hooks/exhaustive-deps
+
 
   // Auto-focus: body editor for replies/forwards (To is pre-filled), To field for new messages
   useEffect(() => {
@@ -300,9 +381,10 @@ export function ComposeDialog() {
   }, [isOpen, mode]);
 
   // Compute a simple hash of compose fields for dirty tracking
+  const draftPgp = draftPgpValue(pgpMode, pgpInline);
   const computeHash = useCallback(() => {
-    return `${to}|${cc}|${bcc}|${subject}|${body}`;
-  }, [to, cc, bcc, subject, body]);
+    return `${to}|${cc}|${bcc}|${subject}|${body}|${draftPgp ?? ""}`;
+  }, [to, cc, bcc, subject, body, draftPgp]);
 
   // Save draft function. When force=true, skip the hash guard (used for explicit save/close).
   // closing: compose is being closed; a failure brings it back (see onCloseSaveFailed).
@@ -331,7 +413,7 @@ export function ComposeDialog() {
       const draftTextBody = isHtml ? stripHtml(body) : body;
       // Reopening right after closing shows this, not the version the server
       // is still replacing.
-      rememberDraft(currentDraftId, { to, cc, bcc, subject, body, isHtml });
+      rememberDraft(currentDraftId, { to, cc, bcc, subject, body, isHtml, pgp: draftPgp });
       // Show the new subject and text in the Drafts list at once; the server
       // replaces the draft (under a new UID) a moment later and the list reloads.
       const source = useComposeStore.getState().draftSource;
@@ -362,6 +444,8 @@ export function ComposeDialog() {
         references: references,
         // Kept in the draft (its From), so reopening it keeps the identity.
         fromIdentityId,
+        // And its OpenPGP choice (X-Rave-Pgp).
+        pgp: draftPgp,
       };
       // mutateAsync, not mutate: mutate's callbacks only run for the latest
       // call, and a failed save must never go unnoticed.
@@ -398,6 +482,7 @@ export function ComposeDialog() {
       inReplyTo,
       references,
       fromIdentityId,
+      draftPgp,
       saveDraftMutation,
       queryClient,
       closeSaveFailed,
@@ -488,7 +573,7 @@ export function ComposeDialog() {
       if (!sendAt) return draftId;
       const id = draftId ?? generateId();
       if (!draftId) setDraftId(id);
-      rememberDraft(id, { to, cc, bcc, subject, body, isHtml });
+      rememberDraft(id, { to, cc, bcc, subject, body, isHtml, pgp: draftPgp });
       await saveDraftMutation.mutateAsync({
         uuid: id,
         to,
@@ -500,6 +585,7 @@ export function ComposeDialog() {
         inReplyTo,
         references,
         fromIdentityId,
+        pgp: draftPgp,
       });
       return id;
     };
@@ -517,6 +603,7 @@ export function ComposeDialog() {
         draftId: sendDraftId,
         fromIdentityId,
         sendAt,
+        followUpDays,
       };
       let pgpParams: PgpSendRequest | null = null;
       if (pgp) {
@@ -608,6 +695,8 @@ export function ComposeDialog() {
     setDraftId,
     saveDraftMutation,
     fromIdentityId,
+    draftPgp,
+    followUpDays,
     displayPrefs,
     enqueueMutation,
     cancelMutation,
@@ -622,6 +711,18 @@ export function ComposeDialog() {
   ) => {
     closeCompose();
     doSend(async (params) => {
+      if (pgpInline) {
+        // Inline: the text an armored message, each file encrypted on its own.
+        return buildInlinePgp({
+          mode: "encrypt",
+          text: params.body,
+          draftId: params.draftId,
+          files: useComposeStore.getState().attachments,
+          privateKeyArmored: keyRecord.private_key_enc,
+          passphrase,
+          publicKeyArmoreds: pubKeys,
+        });
+      }
       // The whole body (text, HTML, attachments) encrypted, signed inside.
       const { part } = await fetchPgpBody(params);
       const { ciphertext } = await encryptMessage({
@@ -630,9 +731,9 @@ export function ComposeDialog() {
         privateKeyArmored: keyRecord.private_key_enc,
         passphrase,
       });
-      return { mode: "encrypt", signature: null, ciphertext, micalg: "pgp-sha256", signed_part: null };
+      return { mode: "encrypt", signature: null, ciphertext, micalg: "pgp-sha256", signed_part: null, inline: false, files: [] };
     });
-  }, [closeCompose, doSend]);
+  }, [closeCompose, doSend, pgpInline]);
 
   const handleMissingKeysConfirm = useCallback(async () => {
     if (!missingKeysPending) return;
@@ -645,7 +746,6 @@ export function ComposeDialog() {
       toast.error(e instanceof Error ? e.message : translate("compose.pgp")("failed"));
     } finally {
       setPgpSending(false);
-      setPgpPassphrase("");
     }
   }, [missingKeysPending, doEncryptAndSend]);
 
@@ -660,6 +760,17 @@ export function ComposeDialog() {
       if (pgpMode === "sign") {
         closeCompose();
         doSend(async (params) => {
+          if (pgpInline) {
+            // Inline: a cleartext signature, each file with its own .sig.
+            return buildInlinePgp({
+              mode: "sign",
+              text: params.body,
+              draftId: params.draftId,
+              files: useComposeStore.getState().attachments,
+              privateKeyArmored: keyRecord.private_key_enc,
+              passphrase,
+            });
+          }
           // RFC 3156: the signature covers the body exactly as it is sent.
           const { part } = await fetchPgpBody(params);
           const { signature, micalg } = await signContent({
@@ -667,28 +778,47 @@ export function ComposeDialog() {
             passphrase,
             part,
           });
-          return { mode: "sign", signature, ciphertext: null, micalg, signed_part: part };
+          return { mode: "sign", signature, ciphertext: null, micalg, signed_part: part, inline: false, files: [] };
         });
       } else {
-        // Encrypt: look up recipient public keys via WKD.
-        const senderEmail = identities?.find((i) => i.id === fromIdentityId)?.email ?? "";
-        const recipients = [...new Set(
-          [...to.split(","), ...cc.split(","), ...bcc.split(",")]
-            .map((r) => r.trim())
-            .filter((r) => r && r !== senderEmail)
-        )];
+        // Encrypt: look up recipient public keys (your own, WKD, then the server's key servers),
+        // by bare address. Your own addresses this key covers (the sender, the identity it is
+        // assigned to, or one its user IDs carry) need none: it is in already.
+        const lower = (a: string) => a.trim().toLowerCase();
+        const covered = new Set<string>();
+        const senderEmail = identities?.find((i) => i.id === fromIdentityId)?.email;
+        if (senderEmail) covered.add(lower(senderEmail));
+        for (const i of identities ?? []) {
+          if (key.identity_id != null && i.id === key.identity_id) covered.add(lower(i.email));
+        }
+        const listed = encryptionRecipients([to, cc, bcc], covered);
+        const mine = new Set((identities ?? []).map((i) => lower(i.email)));
+        const coversMine = await Promise.all(
+          listed.map((r) =>
+            mine.has(lower(r.address))
+              ? keyForAddress({ armored: key.public_key, email: r.address }).catch(() => null)
+              : null,
+          ),
+        );
+        const recipients = listed.filter((_, i) => !coversMine[i]);
 
         const results = await Promise.all(
-          recipients.map((r) => lookupWkd(r).catch(() => null))
+          recipients.map((r) => lookupPublicKey(r.address).catch(() => null))
         );
 
         const pubKeys: string[] = [key.public_key];
         const missingRecipients: string[] = [];
         for (let i = 0; i < recipients.length; i++) {
-          if (results[i]) {
-            pubKeys.push(results[i]!);
+          const found = results[i];
+          if (found) {
+            pubKeys.push(found.key);
+            // Say where a key not from the address's own domain (or your own keys) came from.
+            if (found.source !== "wkd" && found.source !== "own") {
+              toast.info(translate("compose.pgp")("keyFromServer", { address: recipients[i].address, server: found.source }));
+            }
           } else {
-            missingRecipients.push(recipients[i]);
+            // Shown with the name; looked up by the address.
+            missingRecipients.push(recipients[i].label);
           }
         }
 
@@ -704,9 +834,8 @@ export function ComposeDialog() {
       toast.error(e instanceof Error ? e.message : translate("compose.pgp")("failed"));
     } finally {
       setPgpSending(false);
-      setPgpPassphrase("");
     }
-  }, [pgpMode, pgpKeys, to, cc, bcc, closeCompose, doSend, doEncryptAndSend, fromIdentityId, identities]);
+  }, [pgpMode, pgpInline, pgpKeys, to, cc, bcc, closeCompose, doSend, doEncryptAndSend, fromIdentityId, identities]);
 
   // Send now (sendAt null) or later, once the attachment reminder is past.
   const proceedSend = useCallback((sendAt: Date | null) => {
@@ -774,30 +903,18 @@ export function ComposeDialog() {
     return () => useComposeStore.setState({ saveAndClose: null });
   }, []);
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      // Send: the key of the shortcut set (Ctrl/⌘+Enter in all of them; none when shortcuts are off).
-      const preset = useUiStore.getState().shortcutPreset;
-      if (eventMatchesAny(resolveBindings(preset).send, e.nativeEvent)) {
-        e.preventDefault();
-        handleSend();
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "s") {
-        e.preventDefault();
-        saveDraft(true);
-      }
-    },
-    [handleSend, saveDraft]
-  );
+  const sendNow = useCallback(() => handleSend(), [handleSend]);
+  const saveNow = useCallback(() => saveDraft(true), [saveDraft]);
+  const handleKeyDown = useComposeKeys({ onSend: sendNow, onSave: saveNow });
 
   const handleAttachFiles = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
 
-  const handleFileSelected = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = e.target.files;
-      if (!files || files.length === 0) return;
+  /** Files onto the draft (the file picker, Attach from Files), one request each. */
+  const attachFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
 
       // Ensure we have a draft ID for uploads
       let currentDraftId = draftId;
@@ -809,7 +926,7 @@ export function ComposeDialog() {
       uploadMutation.mutate(
         {
           draftId: currentDraftId,
-          files: Array.from(files),
+          files,
           // Each file as it is on the server, also when a later one fails.
           onUploaded: (atts) =>
             addAttachments(
@@ -828,10 +945,88 @@ export function ComposeDialog() {
         }
       );
 
+    },
+    [draftId, setDraftId, uploadMutation, addAttachments]
+  );
+
+  const handleFileSelected = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      attachFiles(Array.from(e.target.files ?? []));
       // Reset the input so the same file can be re-selected
       e.target.value = "";
     },
-    [draftId, setDraftId, uploadMutation, addAttachments]
+    [attachFiles]
+  );
+
+  // Attach from Files (FILES_ENABLED): the chosen files' bytes go on the draft like any other file.
+  const filesOn = useFilesEnabled();
+  // Insert image may also take a picture from Files or Immich (the menu
+  // offers Immich once it knows an account is connected).
+  const immichOn = useServerCapability("immich", false);
+  const imageSources = useMemo(() => ({ files: filesOn, immich: immichOn }), [filesOn, immichOn]);
+  const [pickingFromFiles, setPickingFromFiles] = useState(false);
+  const [fetchingFromFiles, setFetchingFromFiles] = useState(false);
+  const attachFromFiles = useCallback(
+    async (entries: FileEntry[]) => {
+      setPickingFromFiles(false);
+      setFetchingFromFiles(true);
+      try {
+        // One at a time, each checked against the attachment limit before its bytes are fetched.
+        const files: File[] = [];
+        for (const entry of entries) files.push(await fileForAttaching(entry));
+        attachFiles(files);
+      } catch (error) {
+        toast.error(translate("compose.toast")("uploadFailed", { error: errorMessage(error) }));
+      } finally {
+        setFetchingFromFiles(false);
+      }
+    },
+    [attachFiles]
+  );
+
+  /** Photos picked in Immich: their originals fetched through Rave, then attached like uploads. */
+  const attachFromImmich = useCallback(
+    async (assets: ImmichAsset[]) => {
+      setPickingFromFiles(false);
+      setFetchingFromFiles(true);
+      try {
+        const files: File[] = [];
+        for (const a of assets) files.push(await immichFileForAttaching(a));
+        attachFiles(files);
+      } catch (error) {
+        toast.error(translate("compose.toast")("uploadFailed", { error: errorMessage(error) }));
+      } finally {
+        setFetchingFromFiles(false);
+      }
+    },
+    [attachFiles]
+  );
+
+  // Insert links (#118): a public link (the server's default expiry) for each file, at the end of the body.
+  const linksOn = usePublicLinksEnabled();
+  const insertLinks = useCallback(
+    async (entries: FileEntry[]) => {
+      setPickingFromFiles(false);
+      setFetchingFromFiles(true);
+      try {
+        const made = await createDefaultLinks(entries.map((e) => e.id));
+        const links = [];
+        let until: number | null = null;
+        for (const [i, link] of made.entries()) {
+          if (link.expires_at) until = until === null ? link.expires_at : Math.min(until, link.expires_at);
+          links.push({ name: entries[i].name, size: formatFileSize(entries[i].size), url: linkUrl(link.token) });
+        }
+        const state = useComposeStore.getState();
+        const note = until ? translate("files.share")("linksUntil", { date: formatDate(until * 1000) }) : undefined;
+        setField("body", appendLinks(state.body, linksBlock(links, state.isHtml, note), state.isHtml));
+        toast.success(translate("files.share")("linksInserted", { count: links.length }));
+      } catch (error) {
+        toast.error(errorMessage(error));
+      } finally {
+        setFetchingFromFiles(false);
+      }
+    },
+    [setField]
   );
 
   const handleImageUpload = useCallback(
@@ -970,19 +1165,21 @@ export function ComposeDialog() {
   );
 
   const handleToggleHtml = useCallback(() => {
+    // The signature goes along as a signature (a block in HTML, "-- " text in
+    // plain text), so switching identity or the signature button still find it.
+    const withoutSignature = removeSignatureFromBody(body, isHtml);
+    const signature = signatureEnabled && signatureHtml && withoutSignature !== body ? signatureHtml : "";
     if (isHtml) {
       // HTML → plain text: strip tags
-      setField("body", stripHtml(body));
+      const text = stripHtml(signature ? withoutSignature : body);
+      setField("body", signature ? injectSignature(text, signature, false) : text);
     } else {
       // Plain text → HTML: wrap lines in <p> tags
-      const html = body
-        .split("\n")
-        .map((line) => `<p>${line || "<br>"}</p>`)
-        .join("");
-      setField("body", html);
+      const html = plainToHtml(signature ? withoutSignature : body);
+      setField("body", signature ? injectSignature(html, signature) : html);
     }
     setIsHtml(!isHtml);
-  }, [isHtml, body, setField, setIsHtml]);
+  }, [isHtml, body, setField, setIsHtml, signatureEnabled, signatureHtml]);
 
   const previewAttachment = previewAttId
     ? attachments.find((a) => a.id === previewAttId)
@@ -1042,11 +1239,34 @@ export function ComposeDialog() {
                         ? expanded
                           ? "inset-0 rounded-none"
                           : "inset-x-0 bottom-0 rounded-t-xl max-h-[45dvh]"
-                        : expanded
-                          ? "inset-4 rounded-xl sm:left-14"
-                          : "rounded-xl"
+                        : pane
+                          ? "rounded-none border-y-0 border-r-0 shadow-none"
+                          : expanded
+                            ? "inset-4 rounded-xl sm:left-14"
+                            : "rounded-xl"
                     )}
-                    style={isMobile ? { paddingBottom: "env(safe-area-inset-bottom)" } : windowed ? floating.style : undefined}
+                    data-placement={isMobile ? (expanded ? "full" : "sheet") : pane ? "pane" : expanded ? "full" : "window"}
+                    style={
+                      isMobile
+                        ? { paddingBottom: "env(safe-area-inset-bottom)" }
+                        : pane
+                          ? { left: paneRect.left, top: paneRect.top, width: paneRect.width, height: paneRect.height }
+                          : windowed
+                            ? floating.style
+                            : undefined
+                    }
+                    // Phones: typing in the half-height sheet left no room once the
+                    // keyboard was up (the window shrinks to above it in the app, the
+                    // sheet with it): the body went to nothing and the footer was cut
+                    // off. A field taking focus opens compose full screen; the
+                    // collapse button still makes it a sheet again (#104).
+                    onFocus={
+                      isMobile && !expanded
+                        ? (e) => {
+                            if (isTextEntry(e.target as Element)) setExpanded(true);
+                          }
+                        : undefined
+                    }
                     onKeyDown={handleKeyDown}
                     onDragEnter={handleDragEnter}
                     onDragLeave={handleDragLeave}
@@ -1063,83 +1283,6 @@ export function ComposeDialog() {
                 <p className="mt-1 text-xs text-muted-foreground">
                   {t("dropFilesHint")}
                 </p>
-              </div>
-            )}
-
-            {/* PGP passphrase — inline overlay, avoids framer-motion stacking-context issues with fixed positioning */}
-            {showPgpPassphraseModal && (
-              <div className="absolute inset-0 z-20 flex items-center justify-center rounded-xl bg-black/40 backdrop-blur-sm">
-                <div className="w-full max-w-sm mx-6 rounded-lg border border-border bg-background p-6 shadow-xl">
-                  <div className="flex items-center gap-2 mb-4">
-                    {pgpMode === "encrypt" ? <Lock className="size-4" /> : <ShieldCheck className="size-4" />}
-                    <h2 className="text-base font-semibold">
-                      {t("pgp.title", { mode: pgpMode })}
-                    </h2>
-                  </div>
-                  <p className="text-sm text-muted-foreground mb-4">
-                    {t("pgp.prompt", { mode: pgpMode })}
-                  </p>
-                  <input
-                    type="password"
-                    placeholder={t("pgp.passphrase")}
-                    value={pgpPassphrase}
-                    onChange={(e) => setPgpPassphrase(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && pgpPassphrase) handlePgpSend(pgpPassphrase); }}
-                    autoFocus
-                    className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary mb-4"
-                  />
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handlePgpSend(pgpPassphrase)}
-                      disabled={!pgpPassphrase || pgpSending}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition-colors"
-                    >
-                      {pgpSending && <Loader2 className="size-3.5 animate-spin" />}
-                      {t("pgp.send", { mode: pgpMode })}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setShowPgpPassphraseModal(false); setPgpPassphrase(""); }}
-                      className="rounded-md px-3 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-                    >
-                      {tc("cancel")}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Missing PGP keys confirmation — inline overlay so it renders above compose without portal/stacking-context issues */}
-            {missingKeysPending !== null && (
-              <div className="absolute inset-0 z-20 flex items-center justify-center rounded-xl bg-black/40 backdrop-blur-sm">
-                <div className="w-full max-w-sm mx-6 rounded-xl border border-border bg-background p-6 shadow-2xl">
-                  <h2 className="text-base font-semibold">{t("pgp.missingKeysTitle")}</h2>
-                  <p className="mt-2 text-sm text-muted-foreground">
-                    {t("pgp.missingKeysDescription")}
-                  </p>
-                  <ul className="mt-3 max-h-40 space-y-1 overflow-y-auto">
-                    {missingKeysPending.recipients.map((r) => (
-                      <li key={r} className="text-sm font-medium">{r}</li>
-                    ))}
-                  </ul>
-                  <div className="mt-6 flex justify-end gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setMissingKeysPending(null)}
-                      className="rounded-lg px-4 py-2 text-sm font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-                    >
-                      {tc("cancel")}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleMissingKeysConfirm}
-                      className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-                    >
-                      {t("sendAnyway")}
-                    </button>
-                  </div>
-                </div>
               </div>
             )}
 
@@ -1161,7 +1304,9 @@ export function ComposeDialog() {
                 isMobile
                   ? undefined
                   : (e) => {
-                      if (!(e.target as HTMLElement).closest("button, input, a")) setExpanded((v) => !v);
+                      if ((e.target as HTMLElement).closest("button, input, a")) return;
+                      if (expanded) toWindow();
+                      else toFull();
                     }
               }
               style={isMobile && !expanded ? { cursor: "pointer" } : windowed ? floating.dragProps.style : undefined}
@@ -1181,8 +1326,22 @@ export function ComposeDialog() {
                 )}
               </div>
               <div className="flex items-center gap-1">
+                {canDock && (
+                  <button
+                    type="button"
+                    data-testid={pane ? "compose-pop-out" : "compose-dock"}
+                    onClick={(e) => { e.stopPropagation(); if (pane) toWindow(); else toPane(); }}
+                    className="hidden md:flex rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    title={pane ? t("popOut") : t("dockInPane")}
+                    aria-label={pane ? t("popOut") : t("dockInPane")}
+                  >
+                    {pane ? <PictureInPicture2 className="size-4" /> : <PanelRight className="size-4" />}
+                  </button>
+                )}
                 <button
-                  onClick={(e) => { e.stopPropagation(); setExpanded((v) => !v); }}
+                  type="button"
+                  data-testid="compose-maximize"
+                  onClick={(e) => { e.stopPropagation(); if (expanded) toWindow(); else toFull(); }}
                   className="hidden md:flex rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
                   title={expanded ? t("minimize") : t("maximize")}
                 >
@@ -1229,7 +1388,7 @@ export function ComposeDialog() {
                         const newIdentity = identities.find((i) => i.id === newId);
                         const newSig = newIdentity?.signature_html || "";
                         setSignatureHtml(newSig);
-                        setField("body", replaceSignatureInBody(body, newSig));
+                        setField("body", replaceSignatureInBody(body, newSig, isHtml));
                       }
                     }}
                     className="flex-1 bg-transparent py-2 text-sm outline-none"
@@ -1366,6 +1525,7 @@ export function ComposeDialog() {
                   onChange={(html) => setField("body", html)}
                   onImageUpload={demo ? undefined : handleImageUpload}
                   imageUploadLocked={demo}
+                  imageSources={imageSources}
                   placeholder={t("bodyPlaceholder")}
                   className="flex-1 overflow-auto"
                   templates={{ to, subject, onSubject: (s) => setField("subject", s) }}
@@ -1374,6 +1534,24 @@ export function ComposeDialog() {
                 <textarea
                   value={body}
                   onChange={(e) => setField("body", e.target.value)}
+                  onPaste={(e) => {
+                    // A picture pasted into a plain-text mail: the mail becomes rich text with the
+                    // picture where the cursor was (plain text cannot hold one).
+                    const pictures = demo ? [] : picturesFrom(e.clipboardData);
+                    if (pictures.length === 0) return;
+                    e.preventDefault();
+                    const at = e.currentTarget.selectionStart ?? body.length;
+                    const before = body.slice(0, at);
+                    const after = body.slice(e.currentTarget.selectionEnd ?? at);
+                    void (async () => {
+                      const urls = (await Promise.all(pictures.map((f) => handleImageUpload(f)))).filter((u): u is string => !!u);
+                      if (urls.length === 0) return;
+                      const imgs = urls.map((u) => `<p><img src="${u.replace(/"/g, "&quot;")}" alt=""></p>`).join("");
+                      setField("body", plainToHtml(before) + imgs + (after ? plainToHtml(after) : ""));
+                      setIsHtml(true);
+                      toast.info(t("switchedToRichForPicture"));
+                    })();
+                  }}
                   placeholder={t("bodyPlaceholder")}
                   className="flex-1 resize-none overflow-auto bg-transparent px-4 py-3 text-sm outline-none placeholder:text-muted-foreground/50"
                 />
@@ -1403,8 +1581,8 @@ export function ComposeDialog() {
                   <div className="mt-2 overflow-y-auto border-l-2 border-border pl-3 text-sm text-muted-foreground" style={{ maxHeight: "11rem" }}>
                     {isHtml && quotedHtml ? (
                       <div
-                        className="prose prose-sm max-w-none dark:prose-invert"
-                        dangerouslySetInnerHTML={{ __html: sanitizedQuote }}
+                        className="mail-rich prose prose-sm max-w-none dark:prose-invert"
+                        dangerouslySetInnerHTML={quoteInner}
                       />
                     ) : (
                       <pre className="whitespace-pre-wrap font-sans text-xs">{quotedText}</pre>
@@ -1414,8 +1592,22 @@ export function ComposeDialog() {
               </div>
             )}
 
-            {/* Footer */}
-            <div className="flex items-center justify-between border-t border-border px-4 py-3">
+            {hasPgpKeys && pgpMode !== "off" && pgpInline && (
+              <p
+                data-testid="compose-pgp-inline-notice"
+                className="border-t border-border px-4 py-2 text-xs text-muted-foreground"
+              >
+                {t("pgpInlineNotice", { mode: pgpMode, html: isHtml ? "yes" : "no" })}
+              </p>
+            )}
+
+            {/* Footer: on phones a row that scrolls sideways (no bar), so
+                Discard and the buttons before it stay reachable on narrow
+                screens instead of being cut off. */}
+            <div
+              data-testid="compose-footer"
+              className="flex items-center justify-between gap-2 border-t border-border px-4 py-3 max-md:overflow-x-auto max-md:overscroll-x-contain max-md:[scrollbar-width:none] max-md:[&::-webkit-scrollbar]:hidden [&>*]:shrink-0"
+            >
               <div className="flex items-center gap-2">
                 <div className="inline-flex items-stretch">
                 <button
@@ -1477,6 +1669,7 @@ export function ComposeDialog() {
                   onPick={(at) => handleSend(at)}
                 />
                 </div>
+                <FollowUpMenu days={followUpDays} onChange={setFollowUpDays} />
                 {demo ? (
                 <DemoLocked reason="lockedUploads" note="popover" side="top" align="start">
                   {(locked) => (
@@ -1491,6 +1684,7 @@ export function ComposeDialog() {
                   )}
                 </DemoLocked>
                 ) : (
+                <>
                 <button
                   onClick={handleAttachFiles}
                   disabled={attachmentsBusy}
@@ -1503,6 +1697,28 @@ export function ComposeDialog() {
                     <Paperclip className="size-4" />
                   )}
                 </button>
+                {filesOn && (
+                  <button
+                    type="button"
+                    onClick={() => setPickingFromFiles(true)}
+                    disabled={attachmentsBusy || fetchingFromFiles}
+                    className="rounded-lg p-2 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+                    title={t("attachFromFiles")}
+                    aria-label={t("attachFromFiles")}
+                    data-testid="compose-attach-from-files"
+                  >
+                    {fetchingFromFiles ? <Loader2 className="size-4 animate-spin" /> : <FolderOpen className="size-4" />}
+                  </button>
+                )}
+                </>
+                )}
+                {pickingFromFiles && (
+                  <AttachFromFilesDialog
+                    onAttach={(f) => void attachFromFiles(f)}
+                    onAttachImmich={(a) => void attachFromImmich(a)}
+                    onInsertLinks={linksOn && !demo ? (f) => void insertLinks(f) : undefined}
+                    onClose={() => setPickingFromFiles(false)}
+                  />
                 )}
                 <button
                   onClick={() => saveDraft(true)}
@@ -1537,11 +1753,11 @@ export function ComposeDialog() {
                     if (newEnabled) {
                       // Re-inject signature
                       if (signatureHtml) {
-                        setField("body", injectSignature(removeSignatureFromBody(body), signatureHtml));
+                        setField("body", injectSignature(removeSignatureFromBody(body, isHtml), signatureHtml, isHtml));
                       }
                     } else {
                       // Remove signature from body
-                      setField("body", removeSignatureFromBody(body));
+                      setField("body", removeSignatureFromBody(body, isHtml));
                     }
                   }}
                   className={cn(
@@ -1569,6 +1785,19 @@ export function ComposeDialog() {
                     ) : (
                       <LockOpen className="size-4" />
                     )}
+                  </button>
+                )}
+                {hasPgpKeys && pgpMode !== "off" && (
+                  // PGP/MIME (default) or inline PGP, for this message.
+                  <button
+                    type="button"
+                    onClick={() => setPgpInline(!pgpInline)}
+                    aria-pressed={pgpInline}
+                    data-testid="compose-pgp-format"
+                    className="rounded-lg px-2 py-1 text-xs font-medium text-primary hover:bg-accent"
+                    title={t("pgpFormatHint", { format: pgpInline ? "inline" : "mime" })}
+                  >
+                    {t("pgpFormat", { format: pgpInline ? "inline" : "mime" })}
                   </button>
                 )}
                 <input
@@ -1619,6 +1848,23 @@ export function ComposeDialog() {
         }}
       />
 
+
+      {/* PGP: over compose, as dialogs of their own (Escape closes only them). */}
+      {showPgpPassphraseModal && pgpMode !== "off" && (
+        <PgpPassphraseDialog
+          mode={pgpMode}
+          sending={pgpSending}
+          onSend={handlePgpSend}
+          onCancel={() => setShowPgpPassphraseModal(false)}
+        />
+      )}
+      {missingKeysPending !== null && (
+        <MissingKeysDialog
+          recipients={missingKeysPending.recipients}
+          onConfirm={handleMissingKeysConfirm}
+          onCancel={() => setMissingKeysPending(null)}
+        />
+      )}
 
       {/* Attachment preview dialog */}
       {previewAttachment && draftId && (

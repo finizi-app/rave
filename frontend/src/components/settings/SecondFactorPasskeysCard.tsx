@@ -8,7 +8,7 @@ import { useSecondFactorKeyDelete, useSecondFactorKeys } from "@/hooks/useMfa";
 import { apiPost } from "@/lib/api";
 import { securityCall } from "@/hooks/useReauth";
 import { ApiRequestError, errorMessage } from "@/lib/apiErrors";
-import { prepareCreationOptions, serializeCreationCredential } from "@/lib/webauthn";
+import { enrolFailedKey, prepareCreationOptions, serializeCreationCredential } from "@/lib/webauthn";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "./SettingsUi";
 import { cn } from "@/lib/utils";
@@ -65,8 +65,8 @@ export function SecondFactorPasskeysCard({
         cred = (await navigator.credentials.create({
           publicKey: prepareCreationOptions(begin.options.publicKey),
         })) as PublicKeyCredential | null;
-      } catch {
-        setError(t("passkeyCancelled"));
+      } catch (e) {
+        setError(t(enrolFailedKey(e)));
         return;
       }
       if (!cred) {

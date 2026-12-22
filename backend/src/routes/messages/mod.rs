@@ -9,7 +9,11 @@ pub mod invite;
 pub mod inline_image;
 pub mod unsubscribe;
 pub mod office_preview;
+pub mod heic_preview;
+pub mod attachment_thumb;
 pub mod raw;
+pub mod mbox;
+pub mod sender_trust;
 use types::*;
 
 use crate::auth::session::SessionState;
@@ -67,8 +71,53 @@ fn validate_flags(flags: &[String]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn cipher_for(session: &SessionState) -> crate::folder_cipher::FolderCipher {
+pub(crate) fn cipher_for(session: &SessionState) -> crate::folder_cipher::FolderCipher {
     crate::folder_cipher::FolderCipher::new(&session.folder_key)
+}
+
+/// The folder a request names: its id decrypted, refused (404) when it is a
+/// shared mailbox's the user is not a member of (any more), or an agent's
+/// session asks for a shared mailbox's.
+pub(crate) fn folder_for(session: &SessionState, folder_id: &crate::folder_cipher::FolderId) -> Result<String, AppError> {
+    let folder = cipher_for(session).decrypt(folder_id)?;
+    may_read(session, &folder)?;
+    Ok(folder)
+}
+
+/// [`folder_for`] for a change to the folder: a shared mailbox's needs the
+/// right to change it (`shared_mailbox::guard_change`).
+pub(crate) fn folder_to_change(session: &SessionState, folder_id: &crate::folder_cipher::FolderId) -> Result<String, AppError> {
+    let folder = cipher_for(session).decrypt(folder_id)?;
+    may_change(session, &folder)?;
+    Ok(folder)
+}
+
+/// Whether the session may read `folder` (a name, not an id): refused (404)
+/// in a shared mailbox the user is not a member of (any more), or for an
+/// agent's session in any shared mailbox (agents do not reach them in phase 1).
+pub(crate) fn may_read(session: &SessionState, folder: &str) -> Result<(), AppError> {
+    crate::shared_mailbox::guard(&session.email, folder)?;
+    if session.is_agent() && crate::shared_mailbox::is_shared(folder) {
+        return Err(AppError::NotFound("Folder not found".into()));
+    }
+    Ok(())
+}
+
+/// Flags on mail in `folder`: `\Seen` alone is reading (every member of a
+/// shared mailbox may), any other flag a change.
+pub(crate) fn may_set_flags(session: &SessionState, folder: &str, flags: &[String]) -> Result<(), AppError> {
+    if flags.iter().all(|f| f.eq_ignore_ascii_case("\\Seen")) {
+        may_read(session, folder)
+    } else {
+        may_change(session, folder)
+    }
+}
+
+/// [`may_read`], and the right to change a shared mailbox's folder (403
+/// `SHARED_MAILBOX_READ_ONLY` for a member who only reads).
+pub(crate) fn may_change(session: &SessionState, folder: &str) -> Result<(), AppError> {
+    may_read(session, folder)?;
+    crate::shared_mailbox::guard_change(&session.email, folder)
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +168,7 @@ pub async fn list_messages(
         db_pool_manager,
         ..
     } = services;
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_for(&session, &folder_id)?;
     let range = query.date_range()?;
     let source = query.list_source()?;
     let quick = (query.unread, query.flagged, query.has_attachment);
@@ -425,7 +474,7 @@ pub async fn list_folder_years(
     Path(folder_id): Path<FolderId>,
     Query(query): Query<FolderYearsQuery>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_for(&session, &folder_id)?;
     let tz = validate_tz_offset(query.tz_offset)?;
     let response = db::pool::with_user_db(&services.db_pool_manager, &session.user_hash, move |conn| {
         let years = db::messages::count_by_year(conn, &folder, tz)?;
@@ -457,7 +506,7 @@ pub async fn list_folder_sources(
     services: super::AppServices,
     Path(folder_id): Path<FolderId>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_for(&session, &folder_id)?;
     let response = db::pool::with_user_db(&services.db_pool_manager, &session.user_hash, move |conn| {
         let (unread, unknown) = db::messages::unread_by_source(conn, &folder)?;
         let accounts = db::fetch_accounts::list_accounts(conn)?
@@ -493,8 +542,7 @@ pub(crate) fn upsert_and_index_headers(
 ) -> Result<(), String> {
     // One transaction (one commit) for the whole batch; an error rolls it back.
     let direction = db::folders::mail_direction(conn, folder);
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| format!("Database error: {e}"))?;
+    let tx = crate::db::write_tx(conn).map_err(|e| format!("Database error: {e}"))?;
     // Which connected account each message belongs to (`fetch::source`).
     let sources = crate::fetch::source::SourceMatcher::load(conn, folder).unwrap_or_default();
     for header in headers {
@@ -654,8 +702,9 @@ pub async fn get_message_by_message_id(
     Json(body): Json<ByMessageIdRequest>,
 ) -> Result<Response, AppError> {
     let message_id = body.message_id.clone();
+    let reader = session.0.clone();
     let (folder, uid) = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        db::messages::find_by_message_id(conn, &message_id)
+        db::messages::find_by_message_id_in(conn, &message_id, |f| may_read(&reader, f).is_ok())
     })
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?
@@ -693,6 +742,21 @@ fn thread_message(cipher: &crate::folder_cipher::FolderCipher, m: db::messages::
     }
 }
 
+/// The conversation of a cached message across folders, oldest first; `None`
+/// when the message is not in the cache.
+pub(crate) fn thread_members(conn: &rusqlite::Connection, folder: &str, uid: u32) -> Result<Option<Vec<db::messages::CachedMessage>>, String> {
+    let Some(msg) = db::messages::get_single_message(conn, folder, uid)? else {
+        return Ok(None);
+    };
+    let thread = match msg.message_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => db::messages::get_full_thread(conn, id, msg.references_header.as_deref())?,
+        None => vec![],
+    };
+    // The message itself is always a member (a thread lookup by
+    // Message-ID that misses it would leave it out).
+    Ok(Some(if thread.iter().any(|m| m.uid == msg.uid && m.folder == msg.folder) { thread } else { vec![msg] }))
+}
+
 /// `GET /api/messages/{folder}/{uid}/thread`: the message's conversation
 /// across folders, oldest first, as the reading pane's `thread` lists it, from
 /// the cache only. For the message list's expanded conversations: unlike
@@ -705,26 +769,50 @@ pub async fn get_thread(
     Path((folder_id, uid)): Path<(FolderId, u32)>,
 ) -> Result<Json<ThreadResponse>, AppError> {
     let cipher = cipher_for(&session);
-    let folder = cipher.decrypt(&folder_id)?;
+    let folder = folder_for(&session, &folder_id)?;
     let members = {
         let folder = folder.clone();
-        db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-            let Some(msg) = db::messages::get_single_message(conn, &folder, uid)? else {
-                return Ok(None);
-            };
-            let thread = match msg.message_id.as_deref().filter(|id| !id.is_empty()) {
-                Some(id) => db::messages::get_full_thread(conn, id, msg.references_header.as_deref())?,
-                None => vec![],
-            };
-            // The message itself is always a member (a thread lookup by
-            // Message-ID that misses it would leave it out).
-            Ok(Some(if thread.iter().any(|m| m.uid == msg.uid && m.folder == msg.folder) { thread } else { vec![msg] }))
-        })
+        db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| thread_members(conn, &folder, uid))
         .await
         .map_err(AppError::InternalError)?
     };
     let members = members.ok_or_else(|| AppError::NotFound(format!("Message UID {uid} not found in folder {folder}")))?;
-    Ok(Json(ThreadResponse { thread: members.into_iter().map(|m| thread_message(&cipher, m)).collect() }))
+    // Only messages in folders the user may read (a shared mailbox's need membership).
+    let thread = members.into_iter().filter(|m| may_read(&session, &m.folder).is_ok()).map(|m| thread_message(&cipher, m)).collect();
+    Ok(Json(ThreadResponse { thread }))
+}
+
+/// `POST /api/messages/{folder}/conversations`: the messages the selected
+/// rows of a folder's list stand for with conversations on, so that acting
+/// on a conversation's row (delete, move, mark read) takes all of its
+/// messages in the folder, not only the newest. From the cache; grouped as
+/// the list groups them, and only those the list's filters (`list`) let
+/// through. UIDs no longer in the folder come back in `missing`.
+pub async fn conversation_uids(
+    Extension(session): Extension<SessionState>,
+    Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
+    Path(folder_id): Path<FolderId>,
+    Json(body): Json<ConversationUidsRequest>,
+) -> Result<Json<ConversationUidsResponse>, AppError> {
+    let folder = folder_for(&session, &folder_id)?;
+    let query = crate::routes::bulk_jobs::parse_list(&body.list)?;
+    let (uids, missing) = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+        match crate::routes::bulk_jobs::list_filter(conn, &query)? {
+            Some(filter) => db::messages::conversation_uids_in(conn, &folder, filter, &body.uids),
+            // A connected account no longer there: just the rows themselves.
+            None => {
+                let found = db::messages::filter_existing_uids(conn, &folder, &body.uids)?;
+                let (mut uids, mut missing): (Vec<u32>, Vec<u32>) = body.uids.iter().partition(|u| found.contains(u));
+                uids.dedup();
+                missing.sort_unstable();
+                missing.dedup();
+                Ok((uids, missing))
+            }
+        }
+    })
+    .await
+    .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
+    Ok(Json(ConversationUidsResponse { uids, missing }))
 }
 
 pub async fn get_message(
@@ -736,7 +824,7 @@ pub async fn get_message(
     link_proxy: Option<Extension<Arc<crate::link_proxy::LinkProxySecret>>>,
     Path((folder_id, uid)): Path<(FolderId, u32)>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_for(&session, &folder_id)?;
     let creds = build_creds(&session);
 
     // Check SQLite cache first. If it's usable, resolve fully here (sync-only,
@@ -873,14 +961,28 @@ pub async fn get_message(
                 let text_plain = body.text_plain.clone();
                 let raw_headers = body.raw_headers.clone();
                 let inline_key = inline_key.clone();
-                db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+                // A calendar answer, update or cancellation (iTIP) the sync
+                // did not apply (it does only with deep indexing): applied
+                // as the message is opened, once (`itip_log`).
+                let itip = invite_uid.as_ref().and_then(|_| crate::calendar::invite::calendar_text(&body));
+                let excluded = crate::folder_kind::is_excluded(&session.user_hash, &folder);
+                let (login, scheduling) = (session.email.clone(), crate::calendar::scheduling::settings());
+                let applied = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+                    let mut applied = None;
                     if let Some(ref ical) = invite_uid {
                         let _ = crate::calendar::invite::record_invite_message(conn, &folder, uid, ical);
+                        if let Some(ics) = itip.as_deref().filter(|_| !excluded) {
+                            applied = crate::realtime::sync::apply_itip(conn, &folder, uid, &raw_headers, ics, &login, &scheduling.trusted_authserv_ids);
+                        }
                     }
-                    db::messages::cache_message_body(conn, &folder, uid, CacheMessageBodyParams { html: resolved_html.as_deref(), text: text_plain.as_deref(), attachments_json: att_json.as_deref(), raw_headers: Some(&raw_headers), email_theme: detected_theme, inline_key: Some(&inline_key), inline_parts: &inline_parts, opened_at: Some(crate::body_cache::now()) })
+                    db::messages::cache_message_body(conn, &folder, uid, CacheMessageBodyParams { html: resolved_html.as_deref(), text: text_plain.as_deref(), attachments_json: att_json.as_deref(), raw_headers: Some(&raw_headers), email_theme: detected_theme, inline_key: Some(&inline_key), inline_parts: &inline_parts, opened_at: Some(crate::body_cache::now()) })?;
+                    Ok(applied)
                 })
                 .await
                 .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
+                if let Some(a) = applied {
+                    crate::realtime::sync::finish_itip(&db_pool_manager, &session.user_hash, &session.email, a).await;
+                }
             }
 
             BodyData {
@@ -960,7 +1062,11 @@ pub async fn get_message(
     }
 
     let resp_cipher = cipher_for(&session);
-    let thread: Vec<ThreadMessage> = thread_messages.into_iter().map(|m| thread_message(&resp_cipher, m)).collect();
+    let thread: Vec<ThreadMessage> = thread_messages
+        .into_iter()
+        .filter(|m| may_read(&session, &m.folder).is_ok())
+        .map(|m| thread_message(&resp_cipher, m))
+        .collect();
 
     // If link proxy is enabled, rewrite all http(s) hrefs in the HTML body.
     // We do this at response time (not cache time) so toggling the feature
@@ -1022,6 +1128,33 @@ pub async fn get_message(
             .unwrap_or(crate::remote_images::RemoteImages::Ask)
     };
 
+    // Sender trust (DKIM/SPF/DMARC from a trusted server, look-alike
+    // warnings). Worked out each time from the cached headers; a failure
+    // leaves the mark out rather than failing the message.
+    let sender_trust = {
+        let admin_ids = crate::sender_trust::parse_id_list(&config.trusted_authserv_ids);
+        let login = session.email.clone();
+        let raw = raw_headers.clone();
+        let (name, address, message_id, fetched_from, folder) =
+            (msg.from_name.clone(), msg.from_address.clone(), msg.message_id.clone(), msg.fetched_from.clone(), msg.folder.clone());
+        db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+            let facts = crate::sender_trust::MessageFacts {
+                folder: &folder,
+                raw_headers: &raw,
+                from_name: &name,
+                from_address: &address,
+                message_id: message_id.as_deref(),
+                fetched_from: fetched_from.as_deref(),
+            };
+            crate::sender_trust::for_message(conn, &admin_ids, &login, &facts)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "Could not work out the sender trust");
+            None
+        })
+    };
+
     // Not offered for junk or deleted mail: unsubscribing confirms the address.
     let unsubscribe = if crate::folder_kind::is_excluded(&session.user_hash, &msg.folder) {
         None
@@ -1057,6 +1190,7 @@ pub async fn get_message(
         pgp_status,
         remote_images: Some(remote_images),
         fetched_from: msg.fetched_from,
+        sender_trust,
     })
     .into_response())
 }
@@ -1073,6 +1207,7 @@ pub async fn update_flags(
 ) -> Result<Response, AppError> {
     let folder = cipher_for(&session).decrypt(&folder_id)?;
     validate_flags(&body.flags)?;
+    may_set_flags(&session, &folder, &body.flags)?;
 
     let creds = build_creds(&session);
 
@@ -1144,9 +1279,10 @@ pub async fn bulk_update_flags(
 ) -> Result<Response, AppError> {
     let folder = cipher_for(&session).decrypt(&folder_id)?;
     validate_flags(&body.flags)?;
+    may_set_flags(&session, &folder, &body.flags)?;
 
     if body.uids.is_empty() {
-        return Ok(Json(BulkMessageOpResponse { failed_uids: vec![] }).into_response());
+        return Ok(Json(BulkMessageOpResponse { failed_uids: vec![], filter_suggestion: None }).into_response());
     }
 
     let creds = build_creds(&session);
@@ -1170,9 +1306,7 @@ pub async fn bulk_update_flags(
     let add = body.add;
     let flags = body.flags.clone();
     let failed_uids = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("Transaction error: {e}"))?;
+        let tx = crate::db::write_tx(conn).map_err(|e| format!("Transaction error: {e}"))?;
 
         let found = db::messages::filter_existing_uids(&tx, &folder, &uids)?;
         let mut failed_uids: Vec<u32> = uids.iter().copied().filter(|u| !found.contains(u)).collect();
@@ -1216,7 +1350,7 @@ pub async fn bulk_update_flags(
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
-    Ok(Json(BulkMessageOpResponse { failed_uids }).into_response())
+    Ok(Json(BulkMessageOpResponse { failed_uids, filter_suggestion: None }).into_response())
 }
 
 /// Remove messages that were moved or deleted from the search index.
@@ -1255,15 +1389,23 @@ pub(crate) async fn remove_from_search_index(
 /// removes it from the source folder in SQLite cache and search index.
 pub async fn move_message_handler(
     Extension(session): Extension<SessionState>,
+    Extension(config): Extension<Arc<AppConfig>>,
     Extension(imap_client): Extension<Arc<dyn ImapClient>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Extension(search_engine): Extension<Arc<SearchEngine>>,
     Json(body): Json<MoveMessageRequest>,
 ) -> Result<Response, AppError> {
-    let cipher = cipher_for(&session);
-    let from_folder = cipher.decrypt(&body.from_folder)?;
-    let to_folder = cipher.decrypt(&body.to_folder)?;
+    let from_folder = folder_to_change(&session, &body.from_folder)?;
+    let to_folder = folder_to_change(&session, &body.to_folder)?;
     let creds = build_creds(&session);
+
+    // Filed by hand: counted for filter suggestions (#89), read before the
+    // move drops the row.
+    let senders = if from_folder == to_folder {
+        Vec::new()
+    } else {
+        crate::routes::filter_suggestions::senders_of(&session, &db_pool_manager, vec![(body.uid, from_folder.clone())], None).await
+    };
 
     // The client needs the message's new UID in the destination to undo the
     // move. Servers without UIDPLUS do not report it: then the Message-ID
@@ -1292,7 +1434,14 @@ pub async fn move_message_handler(
 
     remove_from_search_index(&search_engine, &session.user_hash, &from_folder, vec![body.uid]).await;
 
+    let user = session.user_hash.clone();
+    let filed_into = to_folder.clone();
+    let stats = db_pool_manager.stats().clone();
     db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+        // Moved into the inbox by hand: a muted conversation leaves it there.
+        crate::mute::note_move(conn, &user, &from_folder, &[body.uid], &to_folder);
+        stats.removed(conn, &user, &from_folder, Some(&to_folder), 1);
+
         // Check if the message was unread before removing it from the source
         // cache, so we can adjust the destination folder's unread count.
         let was_unread = db::messages::get_single_message(conn, &from_folder, body.uid)?
@@ -1324,7 +1473,20 @@ pub async fn move_message_handler(
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
-    Ok(Json(serde_json::json!({ "status": "ok", "new_uid": new_uid })).into_response())
+    let suggestion = crate::routes::filter_suggestions::after_user_action(
+        &session,
+        &config,
+        &db_pool_manager,
+        senders,
+        crate::filter_suggest::Kind::Folder,
+        filed_into,
+    )
+    .await;
+    let mut answer = serde_json::json!({ "status": "ok", "new_uid": new_uid });
+    if let Some(s) = suggestion {
+        answer["filter_suggestion"] = serde_json::to_value(s).unwrap_or_default();
+    }
+    Ok(Json(answer).into_response())
 }
 
 /// `POST /api/messages/move/bulk`
@@ -1333,40 +1495,61 @@ pub async fn move_message_handler(
 /// and one DB transaction, instead of one request per message.
 pub async fn bulk_move_messages(
     Extension(session): Extension<SessionState>,
+    Extension(config): Extension<Arc<AppConfig>>,
     Extension(imap_client): Extension<Arc<dyn ImapClient>>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Extension(search_engine): Extension<Arc<SearchEngine>>,
     Json(body): Json<BulkMoveMessagesRequest>,
 ) -> Result<Response, AppError> {
-    let cipher = cipher_for(&session);
-    let from_folder = cipher.decrypt(&body.from_folder)?;
-    let to_folder = cipher.decrypt(&body.to_folder)?;
+    let from_folder = folder_to_change(&session, &body.from_folder)?;
+    let to_folder = folder_to_change(&session, &body.to_folder)?;
 
     if body.uids.is_empty() {
-        return Ok(Json(BulkMessageOpResponse { failed_uids: vec![] }).into_response());
+        return Ok(Json(BulkMessageOpResponse { failed_uids: vec![], filter_suggestion: None }).into_response());
     }
 
     let creds = build_creds(&session);
 
+    // Filed by hand: counted for filter suggestions (#89), read before the
+    // move drops the rows.
+    let senders = if from_folder == to_folder {
+        Vec::new()
+    } else {
+        let messages = body.uids.iter().map(|uid| (*uid, from_folder.clone())).collect();
+        crate::routes::filter_suggestions::senders_of(&session, &db_pool_manager, messages, None).await
+    };
+    let filed_into = to_folder.clone();
+
     // Move on IMAP server. IMAP UID commands silently skip UIDs that don't
     // exist in the mailbox, so it's safe to send the full (possibly-bogus)
     // UID set in one command.
-    imap_client
+    let pairs = imap_client
         .move_message_bulk(&creds, &from_folder, &body.uids, &to_folder)
         .await
         .map_err(|e| AppError::ServiceUnavailable(format!("IMAP error: {e}")))?;
+    // What the server moved, when it says (UIDPLUS COPYUID): a UID the cache
+    // still had but the server did not is gone already; its stale row is
+    // dropped below and it is reported as not found, not as moved.
+    let moved: Option<std::collections::HashSet<u32>> =
+        (!pairs.is_empty()).then(|| pairs.iter().map(|(uid, _)| *uid).collect());
 
     remove_from_search_index(&search_engine, &session.user_hash, &from_folder, body.uids.clone()).await;
 
     let uids = body.uids.clone();
+    let user = session.user_hash.clone();
+    let stats = db_pool_manager.stats().clone();
     let failed_uids = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("Transaction error: {e}"))?;
+        // Moved into the inbox by hand: a muted conversation leaves it there.
+        crate::mute::note_move(conn, &user, &from_folder, &uids, &to_folder);
+        let tx = crate::db::write_tx(conn).map_err(|e| format!("Transaction error: {e}"))?;
 
         let found = db::messages::filter_existing_uids(&tx, &from_folder, &uids)?;
-        let mut failed_uids: Vec<u32> = uids.iter().copied().filter(|u| !found.contains(u)).collect();
+        let was_moved = |u: &u32| moved.as_ref().is_none_or(|m| m.contains(u));
+        let mut failed_uids: Vec<u32> = uids.iter().copied().filter(|u| !found.contains(u) || !was_moved(u)).collect();
+        let moved_count = found.iter().filter(|u| was_moved(u)).count() as u64;
+        stats.removed(&tx, &user, &from_folder, Some(&to_folder), moved_count);
         failed_uids.sort_unstable();
+        failed_uids.dedup();
 
         // Moved out of the Snoozed folder by hand: no longer snoozed.
         db::snooze::cancel_for_uids(&tx, &from_folder, &uids)?;
@@ -1376,7 +1559,7 @@ pub async fn bulk_move_messages(
             let was_unread = db::messages::get_single_message(&tx, &from_folder, *uid)?
                 .map(|m| !m.flags.contains("\\Seen"))
                 .unwrap_or(false);
-            if was_unread {
+            if was_unread && was_moved(uid) {
                 unread_moved += 1;
             }
 
@@ -1405,7 +1588,16 @@ pub async fn bulk_move_messages(
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
-    Ok(Json(BulkMessageOpResponse { failed_uids }).into_response())
+    let filter_suggestion = crate::routes::filter_suggestions::after_user_action(
+        &session,
+        &config,
+        &db_pool_manager,
+        senders,
+        crate::filter_suggest::Kind::Folder,
+        filed_into,
+    )
+    .await;
+    Ok(Json(BulkMessageOpResponse { failed_uids, filter_suggestion }).into_response())
 }
 
 /// A fetched body in the form it is cached in: the HTML with its cid:
@@ -1476,7 +1668,7 @@ pub(crate) fn prepare_body_for_cache(body: &crate::imap::client::ImapMessageBody
 /// type in another case; those are reported as `application/pdf` so they can
 /// be previewed. The filename alone is not trusted: the data must start with
 /// the PDF signature.
-fn attachment_content_type(content_type: &str, filename: Option<&str>, data: &[u8]) -> String {
+pub(crate) fn attachment_content_type(content_type: &str, filename: Option<&str>, data: &[u8]) -> String {
     let is_pdf = content_type.eq_ignore_ascii_case("application/pdf")
         || (content_type.eq_ignore_ascii_case("application/octet-stream")
             && filename.is_some_and(|name| name.to_ascii_lowercase().ends_with(".pdf"))
@@ -1490,17 +1682,22 @@ fn attachment_content_type(content_type: &str, filename: Option<&str>, data: &[u
 pub(crate) async fn fetch_attachment(
     session: &SessionState,
     imap_client: &Arc<dyn ImapClient>,
+    db_pool_manager: &db::pool::DbPoolManager,
     folder_id: &FolderId,
     uid: u32,
     attachment_id: &str,
 ) -> Result<(usize, crate::imap::client::ImapAttachment), AppError> {
-    let folder = cipher_for(session).decrypt(folder_id)?;
+    let folder = folder_for(session, folder_id)?;
     let creds = build_creds(session);
 
     // Parse the attachment index.
     let index: usize = attachment_id
         .parse()
         .map_err(|_| AppError::BadRequest(format!("Invalid attachment id: {attachment_id}")))?;
+
+    if let Some(attachment) = fetch_attachment_part(imap_client, db_pool_manager, &session.user_hash, &creds, &folder, uid, index).await {
+        return Ok((index, attachment));
+    }
 
     // Fetch the full message body from IMAP.
     let body = imap_client
@@ -1527,15 +1724,55 @@ pub(crate) async fn fetch_attachment(
     Ok((index, attachment))
 }
 
+/// Attachment `index` alone (`BODY.PEEK[<section>]`) instead of the whole
+/// message, when the message's attachment list as cached with its body
+/// (which the ids the client has come from) lists the same attachments in the
+/// same order as its BODYSTRUCTURE. `None` (fetch the whole message) when
+/// there is no cached list, they differ, or the server could not be asked.
+async fn fetch_attachment_part(
+    imap_client: &Arc<dyn ImapClient>,
+    db_pool_manager: &db::pool::DbPoolManager,
+    user_hash: &str,
+    creds: &crate::imap::client::ImapCredentials,
+    folder: &str,
+    uid: u32,
+    index: usize,
+) -> Option<crate::imap::client::ImapAttachment> {
+    let cached: Vec<AttachmentMeta> = {
+        let folder = folder.to_string();
+        let json = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
+            Ok(db::messages::get_cached_body(conn, &folder, uid)?.and_then(|b| b.attachments_json))
+        })
+        .await
+        .ok()??;
+        serde_json::from_str(&json).ok()?
+    };
+    if index >= cached.len() {
+        return None;
+    }
+    // Called once per part, in order: take only the one asked for.
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let want = |_: &str, _: Option<&str>, _: u64| seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == index;
+    let mut parts = imap_client.fetch_attachments(creds, folder, uid, &want).await.ok()?;
+    let same = parts.len() == cached.len()
+        && parts.iter().zip(&cached).all(|(p, c)| p.filename == c.filename && p.content_id == c.content_id);
+    if !same || parts[index].data.is_empty() {
+        tracing::debug!(folder, uid, "attachment: the parts differ from the cached list, fetching the whole message");
+        return None;
+    }
+    Some(parts.swap_remove(index))
+}
+
 /// `GET /api/messages/:folder/:uid/attachments/:attachment_id`
 ///
 /// Downloads an attachment by its index from the message.
 pub async fn download_attachment(
     Extension(session): Extension<SessionState>,
     Extension(imap_client): Extension<Arc<dyn ImapClient>>,
+    Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path((folder_id, uid, attachment_id)): Path<(FolderId, u32, String)>,
 ) -> Result<Response, AppError> {
-    let (index, attachment) = fetch_attachment(&session, &imap_client, &folder_id, uid, &attachment_id).await?;
+    let (index, attachment) = fetch_attachment(&session, &imap_client, &db_pool_manager, &folder_id, uid, &attachment_id).await?;
 
     // Build the response with appropriate headers.
     let raw_filename = attachment
@@ -1576,7 +1813,7 @@ pub async fn delete_message_handler(
     Extension(search_engine): Extension<Arc<SearchEngine>>,
     Path((folder_id, uid)): Path<(FolderId, u32)>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_to_change(&session, &folder_id)?;
     let creds = build_creds(&session);
 
     // Expunge on IMAP server.
@@ -1589,7 +1826,9 @@ pub async fn delete_message_handler(
 
     // Delete from SQLite cache, noting the deletion of fetched mail (for
     // cleanup at the other account, see `fetch::cleanup`).
+    let (stats, user) = (db_pool_manager.stats().clone(), session.user_hash.clone());
     db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+        stats.removed(conn, &user, &folder, None, 1);
         db::snooze::cancel_for_uids(conn, &folder, &[uid])?;
         db::fetch_accounts::record_deleted(conn, &folder, Some(&[uid]), db::fetch_accounts::origin::USER, crate::body_cache::now())?;
         db::messages::delete_message(conn, &folder, uid)?;
@@ -1616,10 +1855,10 @@ pub async fn bulk_delete_messages(
     Path(folder_id): Path<FolderId>,
     Json(body): Json<BulkDeleteMessagesRequest>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_to_change(&session, &folder_id)?;
 
     if body.uids.is_empty() {
-        return Ok(Json(BulkMessageOpResponse { failed_uids: vec![] }).into_response());
+        return Ok(Json(BulkMessageOpResponse { failed_uids: vec![], filter_suggestion: None }).into_response());
     }
 
     let creds = build_creds(&session);
@@ -1635,12 +1874,12 @@ pub async fn bulk_delete_messages(
     remove_from_search_index(&search_engine, &session.user_hash, &folder, body.uids.clone()).await;
 
     let uids = body.uids.clone();
+    let (stats, user) = (db_pool_manager.stats().clone(), session.user_hash.clone());
     let failed_uids = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| format!("Transaction error: {e}"))?;
+        let tx = crate::db::write_tx(conn).map_err(|e| format!("Transaction error: {e}"))?;
 
         let found = db::messages::filter_existing_uids(&tx, &folder, &uids)?;
+        stats.removed(&tx, &user, &folder, None, found.len() as u64);
         let mut failed_uids: Vec<u32> = uids.iter().copied().filter(|u| !found.contains(u)).collect();
         failed_uids.sort_unstable();
 
@@ -1659,7 +1898,7 @@ pub async fn bulk_delete_messages(
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
-    Ok(Json(BulkMessageOpResponse { failed_uids }).into_response())
+    Ok(Json(BulkMessageOpResponse { failed_uids, filter_suggestion: None }).into_response())
 }
 
 /// `POST /api/folders/{folder}/empty`
@@ -1675,7 +1914,7 @@ pub async fn empty_folder(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(folder_id): Path<FolderId>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_to_change(&session, &folder_id)?;
     // Only the trash or spam folder: by its special-use flag, or by its whole
     // name when no folder has that flag (as the web app decides).
     let folders: Vec<(String, String)> = db::pool::with_user_db(&db_pool_manager, &session.user_hash, |conn| {
@@ -1709,7 +1948,7 @@ pub async fn empty_folder(
     // Trash and spam are not in the search index; the cache up to the last
     // UID listed goes (also rows the server no longer had).
     db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        let tx = conn.unchecked_transaction().map_err(|e| format!("Transaction error: {e}"))?;
+        let tx = crate::db::write_tx(conn).map_err(|e| format!("Transaction error: {e}"))?;
         let cached: Vec<u32> = db::messages::get_all_uids_and_flags(&tx, &folder)?
             .into_iter()
             .map(|(uid, _)| uid)
@@ -1738,7 +1977,7 @@ pub async fn mark_all_read(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(folder_id): Path<FolderId>,
 ) -> Result<Response, AppError> {
-    let folder = cipher_for(&session).decrypt(&folder_id)?;
+    let folder = folder_for(&session, &folder_id)?;
     let creds = build_creds(&session);
 
     imap_client
@@ -1884,6 +2123,98 @@ fn oldest_unread_in(
         .query_map(rusqlite::params_from_iter(params), |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)))
         .map_err(|e| format!("Database error: {e}"))?;
     rows.next().transpose().map_err(|e| format!("Database error: {e}"))
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, patch, delete};
+
+    Routes::new()
+        .route("/folders/{folder}/messages", get(list_messages))
+        .route("/folders/{folder}/years", get(list_folder_years))
+        .route("/folders/{folder}/sources", get(list_folder_sources))
+        .route("/folders/mark-all-read", post(mark_all_folders_read))
+        .demo(Method::POST, Demo::Write)
+        .route("/folders/oldest-unread", post(oldest_unread))
+        .demo(Method::POST, Demo::Search)
+        .route("/folders/{folder}/mark-all-read", post(mark_all_read))
+        .demo(Method::POST, Demo::Write)
+        .route("/folders/{folder}/empty", post(empty_folder))
+        .route("/messages/by-message-id", post(get_message_by_message_id))
+        .demo(Method::POST, Demo::Write)
+        .route("/messages/{folder}/{uid}/unsubscribe", post(unsubscribe::unsubscribe))
+        .route(
+            "/messages/{folder}/{uid}/sender-trust",
+            post(sender_trust::trust_server).delete(sender_trust::untrust_server),
+        )
+        .route("/messages/{folder}/{uid}", get(get_message))
+        .route("/messages/{folder}/{uid}/raw", get(raw::download_raw))
+        // Export as mbox: prepared by the POST, downloaded by a plain link
+        // (no CSRF header; the one-time ticket stands in for it).
+        .route("/export/mbox", post(mbox::start_mbox_export))
+        .demo_hidden()
+        .route("/export/mbox/{token}", get(mbox::download_mbox_export))
+        .demo_hidden()
+        .route("/messages/{folder}/{uid}/thread", get(get_thread))
+        .route("/messages/{folder}/conversations", post(conversation_uids))
+        .demo(Method::POST, Demo::Search)
+        .route(
+            "/messages/{folder}/{uid}/invite",
+            get(invite::get_invite).post(invite::reply_invite),
+        )
+        .demo(Method::POST, Demo::Send)
+        .route(
+            "/messages/{folder}/{uid}/flags",
+            patch(update_flags),
+        )
+        .demo(Method::PATCH, Demo::Write)
+        .route(
+            "/messages/{folder}/flags/bulk",
+            patch(bulk_update_flags),
+        )
+        .demo(Method::PATCH, Demo::Write)
+        .route(
+            "/messages/{folder}/{uid}/attachments/{attachment_id}",
+            get(download_attachment),
+        )
+        .route(
+            "/messages/{folder}/{uid}/attachments/{attachment_id}/preview.pdf",
+            get(office_preview::preview_pdf),
+        )
+        // HEIC/HEIF pictures as JPEG (capability heic_preview).
+        .route(
+            "/messages/{folder}/{uid}/attachments/{attachment_id}/preview.jpg",
+            get(heic_preview::preview_jpg),
+        )
+        // A video the browser cannot play, as H.264 (capability video_transcode).
+        .route("/messages/{folder}/{uid}/attachments/{attachment_id}/video.mp4", get(super::video_preview::attachment))
+        // A picture's, HEIC photo's or PDF's thumbnail (Files → Mail attachments, #115).
+        .route(
+            "/messages/{folder}/{uid}/attachments/{attachment_id}/thumb",
+            get(attachment_thumb::thumb),
+        )
+        .route(
+            "/inline/{key}/{part}/{name}",
+            get(inline_image::inline_image),
+        )
+        .route("/messages/move", post(move_message_handler))
+        .demo(Method::POST, Demo::Write)
+        .route("/messages/move/bulk", post(bulk_move_messages))
+        .demo(Method::POST, Demo::Write)
+        .route(
+            "/messages/{folder}/{uid}",
+            delete(delete_message_handler),
+        )
+        .demo(Method::DELETE, Demo::Write)
+        .route(
+            "/messages/{folder}/delete/bulk",
+            post(bulk_delete_messages),
+        )
+        .demo(Method::POST, Demo::Write)
+        .authed()
 }
 
 #[cfg(test)]

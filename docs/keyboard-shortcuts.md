@@ -2,20 +2,56 @@
 
 Rave has three sets of keyboard shortcuts, like Outlook on the web: **Gmail** (the default),
 **Outlook** and **Thunderbird**, or **Off**. Choose one in Settings → Reading → *Shortcut set*; the
-choice is saved with your account, so every browser and device you sign in on follows it. Press
-`?` to see the keys of the set in use (the list has a *Change* link to the setting).
+choice is saved with your account, so every browser and device you sign in on follows it. You can
+also [change single keys](#your-own-keys) of a set. Press `?` to see the keys in use, your own
+included (the list has a *Change* link to the setting).
 
-Shortcuts do nothing while you type in a text field, except Ctrl+K (⌘K on a Mac) for search and
-Ctrl+P (⌘P) for the command palette. On a Mac, Ctrl+Enter, Ctrl+K and Ctrl+P also work with ⌘ (the
+Ctrl+K (⌘K on a Mac) and `/` open the [global search](search.md) in every set but *Off*:
+mail, chats, files, contacts, calendar and tasks at once, with *Show all in …* for a product's
+own search. Shortcuts do nothing while you type in a text field, except Ctrl+K for the global
+search, the search keys below and Ctrl+P (⌘P) for the command palette. On a Mac, Ctrl+Enter, Ctrl+K and Ctrl+P also work with ⌘ (the
 ? list shows ⌘); the other Ctrl keys of the Outlook and Thunderbird sets are the Control key on a
 Mac as well, since several ⌘ keys (⌘Q, ⌘M, ⌘N) belong to the browser there.
 
+The command palette (Ctrl+P, ⌘P) runs commands by name from any view and shows each one's key in
+the set in use; Ctrl+P again (or Esc) closes it, and in the global search Ctrl+P goes on to it.
+See [Search](search.md).
+
 While messages are selected (with `x`, the `*` keys or the checkboxes), archive, delete, star,
-read/unread, move, tags and snooze act on the selection instead of the open message.
+read/unread, move, tags, snooze and mute act on the selection instead of the open message.
 
 <p align="center">
   <img src="screenshots/desktop-shortcuts.webp" alt="The keyboard shortcut reference opened with ? over the inbox: the Gmail set's keys for composing, navigation, actions and selection, with a Change link to the setting" width="100%">
 </p>
+
+## Your own keys
+
+Settings → Reading → *Your own keys* → *Customize* lists every action of the set in use with its
+keys:
+
+- **Click a key** and press the new one: it takes the old key's place. **+** adds a key (up to
+  four per action), **×** takes one away (an action can be left without a key).
+- A key with Ctrl, ⌘ or Alt is taken at once. A plain key waits a moment for a second one, so two
+  keys pressed one after the other make a sequence like Gmail's `g` then `i`. Esc cancels (so Esc
+  itself cannot be recorded; *Reset* gives an action its Esc back).
+- **A key another action already has** is not taken silently: Rave says which action has it and
+  moves it only if you say so. A single key that starts another action's sequence (`g` in the
+  Gmail set) counts as taken too, as does a sequence that starts with another action's key.
+- **↺** next to a changed action gives it the set's keys again; **Reset all** does that for the
+  whole set.
+
+Your keys are saved with your account and belong to the set they were made in: switching to
+another set uses that set's keys (with your changes to it), and switching back brings yours back.
+*Off* stays off. The `?` list, the command palette and the tooltips show the keys in use. As with
+the sets, single keys without Ctrl, ⌘ or Alt do nothing while you type, so a letter you chose types
+that letter in a draft. The *Reset* button at the end of Settings → Reading leaves your own keys
+alone.
+
+Some keys cannot be used, because the browser or the system keeps them or they must keep their
+usual job: Tab and Shift+Tab, Ctrl+C, Ctrl+X and Ctrl+V, Ctrl+N, Ctrl+T, Ctrl+W (with or without
+Shift), Ctrl+Tab and Ctrl+Shift+Tab, Ctrl+Space, Alt+Tab, Alt+F4, F5, F11, F12,
+Ctrl+Shift+I and Ctrl+Shift+J; on a Mac the same with ⌘, and also ⌘Q, ⌘H and ⌘M. A key recorded with ⌘
+on a Mac is Ctrl on Windows and Linux (and the other way round), so it works on all your devices.
 
 ## Gmail (default)
 
@@ -40,7 +76,7 @@ The keys of [Gmail's list](https://support.google.com/mail/answer/6594), for wha
 | `n` / `p` | Next / previous message in the conversation (conversation view) |
 | `o` or Enter | Open message |
 | `u` or Esc | Back to the list (Esc also clears a search) |
-| `/` or Ctrl+K | Search mail; in Settings, search the settings |
+| `/` or Ctrl+K | Search everything (global search); Gmail's own `/` searched mail, which *Show all in Mail* in the global search does |
 | Ctrl+P | Command palette |
 | `?` | Show the keyboard shortcuts |
 
@@ -59,6 +95,7 @@ The keys of [Gmail's list](https://support.google.com/mail/answer/6594), for wha
 | `v` | Move to folder (opens the menu; arrow keys and Enter pick) |
 | `l` | Tags (opens the tag menu) |
 | `b` | Snooze |
+| `m` | Mute the conversation (again: unmute) |
 | Shift+T | Make a task from the message ([tasks](tasks.md)) |
 
 ### Selection
@@ -86,7 +123,12 @@ The keys of [Gmail's list](https://support.google.com/mail/answer/6594), for wha
 
 Press the second key of a pair within 1.5 seconds.
 
-Not in Rave, so not in the set: mute (`m`), importance (`+`, `-`), chat, going to Tasks
+With Settings → Reading → *Mark as read* set to *On open*, a message opened with Enter (or a
+click) is marked read at once; one reached with `j`/`k` or the arrow keys, or the next one shown
+after a delete or archive, is marked read after 1.5 seconds, so the messages you step past stay
+unread.
+
+Not in Rave, so not in the set: importance (`+`, `-`), chat, going to Tasks
 (`g k` is the Calendar; Tasks is in the rail and the command palette), the toolbar and
 "more actions" keys (`,`, `.`), compose in a new tab (`d`), reply or forward in a new window
 (Shift+R, Shift+A, Shift+F), next/previous page (`g n`, `g p`) and labels by name (`g l`).
@@ -96,7 +138,7 @@ Not in Rave, so not in the set: mute (`m`), importance (`+`, `-`), chat, going t
 The keys of Outlook on the web and the new Outlook (Microsoft's "Keyboard shortcuts for
 Outlook", Outlook set), for what Rave has: `n` new message, `r` or Ctrl+R reply, Shift+R or
 Ctrl+Shift+R reply all, Shift+F or Ctrl+Shift+F forward, Ctrl+Enter send, ↓ or Ctrl+. next, ↑ or
-Ctrl+, previous, Enter open, Esc back to the list, Alt+Q search, `e` archive, Delete delete,
+Ctrl+, previous, Enter open, Esc back to the list, Alt+Q search mail (in Settings: the settings), Ctrl+K or `/` search everything, `e` archive, Delete delete,
 Ctrl+Z undo, Insert flag (star), `q` or Ctrl+Q read, `u` or Ctrl+U unread, Ctrl+Shift+V move to
 folder, Ctrl+A select all, Ctrl+Alt+1 / 2 / 4 Mail / Calendar / People, and Shift+T make a task
 from the message (Outlook's own Ctrl+Shift+K opens the browser console in Firefox).
@@ -108,8 +150,8 @@ message is `n` only.
 
 Thunderbird's keys, for what Rave has: Ctrl+M write, Ctrl+R reply, Ctrl+Shift+R reply all, Ctrl+L
 forward, Ctrl+Enter send, `f` or ↓ next message, `b` or ↑ previous, Enter open, Esc back to the
-list, Ctrl+Shift+K or Ctrl+K search, `a` archive, Delete delete, `j` junk, Ctrl+Z undo, `s` star,
-`m` read/unread, Ctrl+A select all, Ctrl+Shift+B address book (Contacts), and Shift+T make a task
+list, Ctrl+Shift+K search mail (in Settings: the settings), Ctrl+K or `/` search everything, `a` archive, Delete delete, `j` junk, Ctrl+Z undo, `s` star,
+`m` read/unread, `k` mute the conversation (Thunderbird's *Ignore thread*), Ctrl+A select all, Ctrl+Shift+B address book (Contacts), and Shift+T make a task
 from the message (Thunderbird has no key for that; its Ctrl+D for a new task bookmarks the page
 in a browser).
 
@@ -120,13 +162,43 @@ forward while Rave has the focus (click the address bar first to use them for th
 
 ## Chat
 
-In a chat (beta) these keys act on the message under the pointer or
+In a chat these keys act on the message under the pointer or
 with the focus, whatever the shortcut set: `e` edit (your own message), `u` mark the chat unread,
 `l` copy a link to the message, Ctrl+Shift+S save or forget it, Ctrl+C copy its text (when no
-text is selected) and Delete delete it (your own, after asking). In the empty composer ↑ edits
+text is selected) and Delete delete it (your own, after asking). With text selected inside one
+message, `q` quotes it in a reply (the [*Quote* button](chat.md)), and Esc hides the button. In the empty composer ↑ edits
 your last message in its place; there Esc cancels and Enter saves (Shift+Enter is a new line).
+
+## Tasks
+
+In the [task panel](tasks.md#the-task-panel), while it has the focus and you are not typing, in
+every set but *Off*: `e` edit the notes, `c` write a comment, `a` assignees (on a list of your own:
+assign the task to yourself or not), `l` labels, `m` milestone, `d` due date, and Esc closes the
+task. The `?` overlay lists them when the Tasks view is open.
+
+## Notes
+
+In [Notes](notes.md#tabs), in every set but *Off*, also while you write in a note: Ctrl+J (⌘+J
+on a Mac) opens the [jump box](notes.md#jump-to-a-note) (in Notes only; elsewhere the key stays the
+browser's), Alt+W closes
+the note's tab, Alt+→ and Alt+← go to the next and previous tab (round the end), and
+Alt+Shift+T reopens the last closed tab. Ctrl+W, Ctrl+Tab and Ctrl+Shift+T stay the browser's
+own. On a Mac, ⌥+← and ⌥+→ still move by word while you type, and switch tabs only when the
+focus is outside the text; with a single tab, Alt+← keeps its usual meaning (Back). The `?`
+overlay lists these keys when Notes is open.
+
+## Previews
+
+In an attachment's or a file's preview, whatever the shortcut set: ← and → step to the previous
+and next file. On a picture `+` and `-` zoom, `0` fits it, `1` shows it at 100 %, and `R` and
+`Shift+R` turn the view right and left. While *Quick edit* is open, `R` and `Shift+R` rotate the
+picture itself, Ctrl/⌘+Z undoes the last step, Enter applies a crop, and `D` opens *Draw*. While
+drawing, `P` pen, `A` arrow, `E` circle, `R` rectangle, `T` text and `B` blur pick the tool, `[`
+and `]` make lines thinner and thicker, Ctrl/⌘+Z undoes a mark, Ctrl/⌘+Shift+Z (or Ctrl+Y)
+redoes it, Enter is *Done*, and Esc drops the text being typed, then leaves *Draw* (asking first
+when marks would be lost) instead of closing the preview.
 
 ## Off
 
 No shortcuts at all, also not `?`, Esc in the message list or Ctrl+Enter in compose. Turn them
-back on in Settings → Reading.
+back on in Settings → Reading; your own keys of the other sets are kept.

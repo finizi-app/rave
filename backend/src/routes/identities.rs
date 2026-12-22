@@ -109,6 +109,11 @@ fn inherit_account_route(conn: &rusqlite::Connection, identity_id: i64, account_
 }
 
 /// An identity with this address already exists (case-insensitive).
+fn shared_mailbox_identity() -> AppError {
+    AppError::BadRequest("A shared mailbox's address goes with the membership".to_string())
+        .with_code(crate::error::codes::IDENTITY_SHARED_MAILBOX)
+}
+
 fn email_exists() -> AppError {
     AppError::BadRequest("An identity with this address already exists".to_string())
         .with_code(crate::error::codes::IDENTITY_EMAIL_EXISTS)
@@ -146,6 +151,7 @@ enum Refused {
     EmailExists,
     NoAccount,
     OwnAddress,
+    SharedMailbox,
 }
 
 /// `PUT /api/identities/:id` — update an identity.
@@ -163,6 +169,13 @@ pub async fn update_identity_handler(
             return Ok(Err(Refused::EmailExists));
         }
         let Some(before) = db::identities::get_identity(conn, id)? else { return Ok(Ok((None, false))) };
+        // A shared mailbox's address is the server's to keep: name,
+        // signature and Reply-To are the member's, the address is not.
+        if before.shared_mailbox_id.is_some()
+            && (data.email.as_deref().is_some_and(|e| !e.trim().eq_ignore_ascii_case(before.email.trim())) || account_id.is_some())
+        {
+            return Ok(Err(Refused::SharedMailbox));
+        }
         // A connected account's own address is the account's: it is not
         // changed here (renamed, it would no longer be guarded as the
         // account's and could be deleted on its own).
@@ -216,6 +229,7 @@ pub async fn update_identity_handler(
     match identity {
         Err(Refused::EmailExists) => Err(email_exists()),
         Err(Refused::NoAccount) => Err(AppError::BadRequest("No such account".to_string())),
+        Err(Refused::SharedMailbox) => Err(shared_mailbox_identity()),
         Err(Refused::OwnAddress) => Err(AppError::BadRequest("A connected account's own address stays with the account".to_string())
             .with_code(crate::error::codes::IDENTITY_ACCOUNT_ADDRESS)),
         Ok(Some(identity)) => Ok(Json(identity).into_response()),
@@ -238,6 +252,10 @@ pub async fn delete_identity_handler(
         if db::identities::is_account_own_address(conn, id)? {
             return Ok(Err(crate::error::codes::IDENTITY_ACCOUNT_ADDRESS));
         }
+        // A shared mailbox's goes when the membership does.
+        if db::identities::shared_mailbox_of(conn, id).map_err(|e| e.to_string())?.is_some() {
+            return Ok(Err(crate::error::codes::IDENTITY_SHARED_MAILBOX));
+        }
         let account = crate::fetch::source::identity_account(conn, id)?;
         let deleted = db::identities::delete_identity(conn, id)?;
         if deleted && let Some(account) = &account {
@@ -252,6 +270,7 @@ pub async fn delete_identity_handler(
         Err(code) if code == crate::error::codes::IDENTITY_DEFAULT => {
             return Err(AppError::BadRequest("The default identity cannot be deleted; make another one the default first".to_string()).with_code(code));
         }
+        Err(code) if code == crate::error::codes::IDENTITY_SHARED_MAILBOX => return Err(shared_mailbox_identity()),
         Err(code) => return Err(AppError::BadRequest("A connected account's own address is removed with the account".to_string()).with_code(code)),
     };
     if deleted && account.is_some() {
@@ -263,4 +282,25 @@ pub async fn delete_identity_handler(
     } else {
         Err(AppError::NotFound("Identity not found".to_string()))
     }
+}
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::get;
+
+    Routes::new()
+        .route(
+            "/identities",
+            get(list_identities_handler).post(create_identity_handler),
+        )
+        .route(
+            "/identities/{id}",
+            get(get_identity_handler)
+                .put(update_identity_handler)
+                .delete(delete_identity_handler),
+        )
+        .demo(Method::PUT, Demo::Write)
+        .authed()
 }

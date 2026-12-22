@@ -11,6 +11,14 @@ environment:
       - "true"
       - "false"
     note: Administrators must set up an authenticator app before they can manage users. false only makes it a recommendation.
+  - name: FILES_ENABLED
+    services:
+      - web
+    default: "true"
+    options:
+      - "true"
+      - "false"
+    note: Files, each user's own files and folders next to their mail (5 GB each). false hides it.
   - name: RAVE_ADMINS
     services:
       - web
@@ -25,13 +33,13 @@ environment:
     note: For passkeys, the full https address you open Rave by, e.g. https://mail.example.com. Then sign in only over that address.
 category: social
 name: Rave
-version: "0.13.0"
+version: "0.24.0"
 tagline: All your mail in one self-hosted mailbox
 description: >-
   Rave is a fast webmail that collects the mail of your Gmail, Outlook.com, work and other
   accounts into a mailbox of your own. It runs your filters on everything, sends each reply
-  through the account it belongs to, and searches all of it, including the text inside PDF and
-  Office attachments.
+  through the account it belongs to, and searches all of it, including the text inside PDF,
+  Office and OpenDocument attachments and scans (Rave reads them itself, with OCR).
 
 
   **First start:** sign in to Rave with the default credentials umbrelOS shows for the app:
@@ -46,9 +54,13 @@ description: >-
   Administration, Users.
 
 
-  This app includes Dovecot (the mailbox store) and Apache Tika (attachment search). There is
-  no mail server facing the internet: Rave fetches from your existing accounts and sends
-  through their SMTP servers. It needs about 2 GB of free memory with attachment search.
+  Word, PowerPoint, Excel, OpenDocument text and RTF attachments and files open as previews.
+
+
+  This app includes Dovecot (the mailbox store) and the rave-office converter for those
+  previews, which has no network access. There is no mail server facing the internet: Rave
+  fetches from your existing accounts and sends through their SMTP servers. It needs about
+  1.5 GB of free memory.
 releaseNotes: ""
 developer: Henrik Ekblad
 website: https://rave.sensnology.se

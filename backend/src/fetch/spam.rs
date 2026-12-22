@@ -12,6 +12,9 @@
 //! - The message is found at the source by Message-ID (in the folder it was
 //!   fetched from or last moved to, else in Gmail's All Mail), so mail
 //!   without one is not reported.
+//! - Moved with UID MOVE, or COPY + UID EXPUNGE (UIDPLUS); a server with
+//!   neither gets nothing reported (a plain EXPUNGE would remove other
+//!   messages marked `\Deleted` too).
 //! - No loop: the reported message reappears in the source's spam folder
 //!   with a new UID, and the spam fetch skips it because the ledger has its
 //!   Message-ID.
@@ -57,6 +60,7 @@ impl FetchService {
 
     #[allow(unreachable_code, unused_variables)]
     pub(super) async fn report_account(&self, user_hash: &str, id: i64, changes: &[SpamChange]) -> Result<(), FetchError> {
+        use crate::activity_log::{self as alog, kind, outcome, status, trigger};
         // Read-only contract: never move a customer message to the source's spam folder.
         if super::is_read_only() {
             return Ok(());
@@ -64,13 +68,41 @@ impl FetchService {
         let lock = self.account_lock(user_hash, id);
         let _one = lock.lock().await;
         let account = self.load_fetchable(user_hash, id).await?;
-        let login = self.login_for(user_hash, &account).await?;
-        let mut session = self.connector.connect(&login).await?;
+        // The Activity log: written when something is about to move; shown
+        // as interrupted if this is dropped before it is finished.
+        let mut entry: Option<i64> = None;
+        let mut watch: Option<alog::Watch> = None;
+        let mut moved = 0u32;
+        let connected = match self.login_for(user_hash, &account).await {
+            Ok(login) => self.connector.connect(&login).await,
+            Err(e) => Err(e),
+        };
+        let mut session = match connected {
+            Ok(s) => s,
+            Err(e) => {
+                let e2 = alog::failed(alog::account_entry(&account, kind::SPAM, trigger::LOCAL_MOVE, ""), &e);
+                alog::record_failure(&self.db, user_hash, e2).await;
+                return Err(e);
+            }
+        };
         let result = async {
             let folders = session.list_folders().await?;
             let spam = folder_for(&folders, Role::Spam)
                 .ok_or_else(|| FetchError::new(codes::FOLDER_MISSING, "The other account has no spam folder"))?;
             let inbox = folder_for(&folders, Role::Inbox).unwrap_or_else(|| "INBOX".into());
+            // Without MOVE or UIDPLUS a move would need a plain EXPUNGE, which
+            // removes every other message marked \Deleted in the folder: not
+            // reported, and noted as seen so it is not tried every minute.
+            if !super::remote::can_move(session.as_mut()).await? {
+                tracing::warn!(account = id, "Other accounts: the server cannot move messages safely (no MOVE or UIDPLUS), spam not reported");
+                for c in changes {
+                    let (ledger_id, state) = (c.ledger_id, if c.to_spam { "spam" } else { "ham" });
+                    db::pool::with_user_db(&self.db, user_hash, move |conn| db::fetch_accounts::set_local_state(conn, ledger_id, state))
+                        .await
+                        .map_err(|e| FetchError::new(codes::PROTOCOL, &e))?;
+                }
+                return Ok(());
+            }
             let all = folders.iter().find(|f| f.has("\\All") && !f.has("\\Noselect")).map(|f| f.name.clone());
             for c in changes {
                 let (state, target) = if c.to_spam { ("spam", &spam) } else { ("ham", &inbox) };
@@ -94,12 +126,33 @@ impl FetchService {
                         break;
                     }
                 }
+                if entry.is_none() {
+                    let mut e = alog::account_entry(&account, kind::SPAM, trigger::LOCAL_MOVE, outcome::RUNNING);
+                    e.details = serde_json::json!({ "policy": { "spam_folder": spam, "inbox": inbox } });
+                    entry = alog::record(&self.db, user_hash, e).await;
+                    watch = Some(alog::Watch::new(&self.db, user_hash, entry));
+                }
                 let place = match found {
                     // Already there (e.g. moved back at the source too).
-                    Some((folder, uids)) if &folder == target => Some((folder, uids[0], 0)),
+                    Some((folder, uids)) if &folder == target => {
+                        let row = alog::message(status::UNCHANGED, Some(folder.as_str()), Some(target.as_str()), "", "", "", Some(&c.message_id));
+                        alog::add_messages(&self.db, user_hash, entry, vec![row]).await;
+                        Some((folder, uids[0], 0))
+                    }
                     Some((folder, uids)) => {
                         session.select(&folder).await?;
-                        session.move_to(&uids, target).await?;
+                        // Who and what, for the log (the message is about to leave the folder).
+                        let meta = session.fetch_meta(&uids[..1]).await.ok().and_then(|m| m.into_iter().next());
+                        let row = |st: &str| match &meta {
+                            Some(m) => alog::message(st, Some(folder.as_str()), Some(target.as_str()), &m.subject, &m.from, &m.date, Some(&c.message_id)),
+                            None => alog::message(st, Some(folder.as_str()), Some(target.as_str()), "", "", "", Some(&c.message_id)),
+                        };
+                        if let Err(e) = session.move_to(&uids, target).await {
+                            alog::add_messages(&self.db, user_hash, entry, vec![row(alog::move_failed(&e))]).await;
+                            return Err(e);
+                        }
+                        alog::add_messages(&self.db, user_hash, entry, vec![row(status::MOVED)]).await;
+                        moved += 1;
                         let sel = session.select(target).await?;
                         let uid = session.search_message_id(&c.message_id).await?.last().copied().unwrap_or(0);
                         tracing::info!(account = id, to_spam = c.to_spam, "Other accounts: reported to the source");
@@ -107,6 +160,8 @@ impl FetchService {
                     }
                     None => {
                         tracing::info!(account = id, "Other accounts: message to report is gone at the source");
+                        let row = alog::message(status::GONE, Some(c.remote_folder.as_str()), Some(target.as_str()), "", "", "", Some(&c.message_id));
+                        alog::add_messages(&self.db, user_hash, entry, vec![row]).await;
                         None
                     }
                 };
@@ -122,6 +177,19 @@ impl FetchService {
         }
         .await;
         session.logout().await;
+        if entry.is_some() {
+            let details = serde_json::json!({ "counts": { "moved": moved, "reported": changes.len() } });
+            let f = alog::finish_from(result.as_ref().map(|_| ()), moved > 0, details);
+            // Tried again every minute while it fails: a failure like the
+            // last one adds to its entry instead of a new one each time.
+            alog::finish_folded(&self.db, user_hash, entry, f).await;
+            if let Some(w) = watch.as_mut() {
+                w.done();
+            }
+        } else if let Err(e) = &result {
+            let e2 = alog::failed(alog::account_entry(&account, kind::SPAM, trigger::LOCAL_MOVE, ""), e);
+            alog::record_failure(&self.db, user_hash, e2).await;
+        }
         result
     }
 }

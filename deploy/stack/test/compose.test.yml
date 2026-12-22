@@ -10,7 +10,21 @@ services:
       - ./test/provider.conf:/etc/dovecot/conf.d/zz-test.conf:ro
     networks:
       - internal
+  mock-oidc:
+    image: ${MOCK_OIDC_IMAGE:-python:3.12-alpine}
+    command: ["python3", "/test/mock-oidc.py"]
+    volumes:
+      - ./test/mock-oidc.py:/test/mock-oidc.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    networks:
+      - internal
   rave:
     depends_on:
       provider:
         condition: service_started
+      mock-oidc:
+        condition: service_healthy

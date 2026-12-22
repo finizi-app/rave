@@ -10,8 +10,11 @@ import { useSettingsTarget } from "@/lib/settingsTarget";
 import { useCalDavDialog } from "@/hooks/useCalDavAccounts";
 import { AccountsSettings } from "../accounts/AccountsSettings";
 import { CARDS_STORAGE_KEY } from "../accounts/useCardsOpen";
+import { answerConfirm } from "@/test/confirm";
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() }));
+// Paths without the browser's zone (hooks/__tests__/fetchedTodayTimeZone.test.tsx has it).
+vi.mock("@/lib/timeZoneQuery", () => ({ timeZoneQuery: () => "" }));
 vi.mock("@/lib/api", () => ({ apiGet: api.get, apiPost: api.post, apiPut: api.put, apiDelete: api.del }));
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), toast) }));
@@ -478,7 +481,7 @@ describe("Accounts", () => {
     }
   });
 
-  it("shows the demo's example accounts switched off, with nothing to change and no errors", async () => {
+  it("labels the demo's example accounts as demo accounts, not Off, with nothing to change and no errors (#85)", async () => {
     capabilities = ["demo", "smtp_default"];
     googleConfigured = false;
     calendars = [];
@@ -490,10 +493,16 @@ describe("Accounts", () => {
     renderIt();
     const g = await card("Gmail");
     expect(g.querySelector("[data-provider]")?.getAttribute("data-provider")).toBe("google");
-    expect(within(g).getByText("Off")).toBeTruthy();
+    // Never fetched, yet their mail is in the inbox: a Demo account chip and why, not Off.
+    expect(within(g).getAllByTestId("service-chip").map((c) => c.textContent)).toEqual(["Demo account"]);
+    expect(within(g).queryByText("Off")).toBeNull();
+    expect(within(g).getByTestId("demo-account-hint").textContent).toBe(
+      "Its mail is already in the demo's inbox; the demo doesn't connect to real servers.",
+    );
     expect(within(g).queryByTestId("summary-error")).toBeNull();
     expect(within(g).queryByTestId("account-status")).toBeNull();
-    expect(within(g).getByText("Fetching mail from other accounts is turned off on this server.")).toBeTruthy();
+    expect(within(g).getByText("Nothing is fetched: this account's mail is already in the demo.")).toBeTruthy();
+    expect(within(g).queryByText("Fetching mail from other accounts is turned off on this server.")).toBeNull();
     // One locked "Example account" in place of the sign-in and remove buttons.
     expect(within(g).queryByRole("button", { name: /Sign-in settings/i })).toBeNull();
     expect(within(g).queryByRole("button", { name: /Remove/i })).toBeNull();
@@ -502,10 +511,11 @@ describe("Accounts", () => {
     expect(lock.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(lock);
     expect(within(g).getByRole("tooltip").textContent).toBe("Not available in the demo: it can't connect to other servers");
-    // The address table names the account, marked off.
+    // The address table names the account, marked as a demo account.
     const rows = screen.getAllByTestId("overview-row");
     const gmailRow = rows.find((r) => r.textContent?.includes("anna@gmail.example"))!;
-    expect(gmailRow.textContent).toContain("Gmail (off)");
+    expect(gmailRow.textContent).toContain("Gmail (demo account)");
+    expect(gmailRow.textContent).not.toContain("(off)");
     expect(within(g).queryByRole("button", { name: /Fetch now|Check now/ })).toBeNull();
     expect(within(g).getByText("Google contacts are not set up on this server.")).toBeTruthy();
     expect(within(g).queryByText(/coming later/i)).toBeNull();
@@ -517,6 +527,16 @@ describe("Accounts", () => {
     expect(add.getAttribute("aria-disabled")).toBe("true");
     expect(add.hasAttribute("data-demo-locked")).toBe(true);
     expect(within(d).queryByText(/coming later/i)).toBeNull();
+  });
+
+  it("still shows a switched-off account as Off outside the demo (#85)", async () => {
+    calendars = [];
+    accounts = [{ ...work, enabled: false, last_ok_at: null, deliver_folder: null }];
+    renderIt();
+    const d = await card("Work");
+    expect(within(d).getAllByTestId("service-chip").map((c) => c.textContent)).toEqual(["Off"]);
+    expect(within(d).queryByTestId("demo-account-hint")).toBeNull();
+    expect(screen.queryByText(/demo account/i)).toBeNull();
   });
 
   it("has no demo notes outside the demo", async () => {
@@ -815,6 +835,160 @@ describe("Accounts", () => {
     expect(plan.textContent).toContain("fetched, then deleted by another mail program (not from the Trash)");
   });
 
+  it("turns on deleting at the source, with the Trash as an extra opt-in", async () => {
+    api.put.mockResolvedValue({});
+    renderIt();
+    const d = await card("Work");
+    const on = within(d).getByRole("checkbox", { name: "Delete at the source what I delete here" });
+    expect(on.getAttribute("aria-checked")).toBe("false");
+    expect(within(d).queryByRole("checkbox", { name: "Also when I move it to the Trash here" })).toBeNull();
+    // Cleanup by age is off: no cleanup preview either.
+    expect(within(d).queryByRole("button", { name: /Preview/ })).toBeNull();
+    fireEvent.click(on);
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/fetch-accounts/2", expect.objectContaining({ mirror_deletes: "deleted", cleanup_days: null })));
+  });
+
+  it("offers the Trash level and previews the deletions that go at the source", async () => {
+    accounts = [gmail, { ...work, mirror_deletes: "deleted" }];
+    api.put.mockResolvedValue({});
+    api.post.mockResolvedValue({
+      trash: null,
+      folders: [],
+      by_ledger: 0,
+      by_local: 0,
+      kept: 0,
+      not_delivered: 0,
+      kept_examples: [],
+      capped: false,
+      moved: 0,
+      mirror: {
+        level: "deleted",
+        trash: "Deleted Items",
+        deleted: 2,
+        trashed: 0,
+        gone: 1,
+        different: 0,
+        still_here: 0,
+        items: [{ folder: "INBOX", date: "", from: "carol@example.com", subject: "Lunch", reason: "deleted" }],
+        capped: false,
+        moved: 0,
+      },
+    });
+    renderIt();
+    const d = await card("Work");
+    expect(within(d).getByTestId("delivery-hint").textContent).toMatch(/goes to the account's trash on the next run, whatever its age/);
+    // Only the preview: the deletions go by themselves, and cleanup by age is off.
+    expect(within(d).queryByRole("button", { name: "Clean up now" })).toBeNull();
+    fireEvent.click(within(d).getByRole("button", { name: "Preview deletions at the source" }));
+    const plan = await within(d).findByTestId("mirror-plan");
+    expect(api.post).toHaveBeenCalledWith("/fetch-accounts/2/cleanup", { days: 7, execute: false, mirror_only: true });
+    expect(plan.textContent).toContain("2 messages deleted here go to Deleted Items on the next run.");
+    expect(plan.textContent).toContain("Deleted for good: 2, in the Trash: 0.");
+    expect(plan.textContent).toContain("1 is already gone at the source.");
+    expect(plan.textContent).toContain("Lunch — carol@example.com: deleted for good here");
+    expect(within(d).queryByTestId("cleanup-plan")).toBeNull();
+
+    const trash = within(d).getByRole("checkbox", { name: "Also when I move it to the Trash here" });
+    expect(trash.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(trash);
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/fetch-accounts/2", expect.objectContaining({ mirror_deletes: "trash" })));
+  });
+
+  it("says why deletions are not passed on at the source, and never offers to delete outright", async () => {
+    accounts = [gmail, { ...work, mirror_deletes: "deleted", mirror_blocked: "no_move" }];
+    api.post.mockResolvedValue({
+      trash: null,
+      blocked: null,
+      folders: [],
+      by_ledger: 0,
+      by_local: 0,
+      kept: 0,
+      not_delivered: 0,
+      kept_examples: [],
+      capped: false,
+      moved: 0,
+      mirror: { level: "deleted", trash: null, blocked: "no_trash", deleted: 0, trashed: 0, gone: 0, different: 0, still_here: 0, items: [], capped: false, moved: 0 },
+    });
+    renderIt();
+    const d = await card("Work");
+    expect(within(d).getByTestId("mirror-blocked").textContent).toMatch(/neither MOVE nor UIDPLUS/);
+    expect(within(d).getByTestId("delivery-hint").textContent).toMatch(/already in the Trash here when this is turned on stays at the source/);
+    fireEvent.click(within(d).getByRole("button", { name: "Preview deletions at the source" }));
+    const plan = await within(d).findByTestId("mirror-plan");
+    expect(plan.textContent).toMatch(/no folder marked as its trash, and mail there is never deleted outright/);
+    expect(plan.textContent).not.toMatch(/will be deleted/);
+  });
+
+  it("lets the user pick the trash folder at the source when the server marks none, after confirming", async () => {
+    accounts = [gmail, { ...work, mirror_deletes: "deleted", mirror_blocked: "no_trash" }];
+    const base = api.get.getMockImplementation()!;
+    api.get.mockImplementation(async (path: string) =>
+      path === "/fetch-accounts/2/trash-folders"
+        ? {
+            marked: null,
+            picked: null,
+            picked_present: false,
+            folders: [
+              { name: "Papierkorb", likely: true },
+              { name: "Gel&APY-scht", likely: true },
+              { name: "Projects", likely: false },
+            ],
+          }
+        : base(path),
+    );
+    api.put.mockResolvedValue({ trash_folder: "Gel&APY-scht" });
+    renderIt();
+    const d = await card("Work");
+    const section = within(d).getByTestId("trash-folder");
+    expect(section.textContent).toMatch(/marks no folder as its trash/);
+    fireEvent.click(within(section).getByRole("button", { name: "Choose trash folder" }));
+    const select = (await within(section).findByRole("combobox", { name: "Trash folder at the source" })) as HTMLSelectElement;
+    // Likely trash folders first, names decoded; the first of them preselected.
+    expect(Array.from(select.querySelectorAll("optgroup")).map((g) => g.label)).toEqual(["Likely trash folders", "Other folders"]);
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual(["Papierkorb", "Gelöscht", "Projects"]);
+    expect(select.value).toBe("Papierkorb");
+    fireEvent.change(select, { target: { value: "Gel&APY-scht" } });
+
+    // Cancelling the question changes nothing.
+    fireEvent.click(within(section).getByRole("button", { name: "Use as trash" }));
+    expect(await answerConfirm("Cancel")).toMatch(/will be moved to Gelöscht at the source\. It is never deleted outright/);
+    expect(api.put).not.toHaveBeenCalled();
+
+    fireEvent.click(within(section).getByRole("button", { name: "Use as trash" }));
+    await answerConfirm("Use as trash");
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/fetch-accounts/2/trash-folder", { folder: "Gel&APY-scht" }));
+  });
+
+  it("hides the trash folder choice when the server marks one, and says when the picked one is gone", async () => {
+    accounts = [gmail, { ...work, mirror_deletes: "deleted", mirror_blocked: "trash_missing", trash_folder: "Old" }];
+    const base = api.get.getMockImplementation()!;
+    api.get.mockImplementation(async (path: string) =>
+      path === "/fetch-accounts/2/trash-folders"
+        ? { marked: "Trash", picked: "Old", picked_present: false, folders: [{ name: "Old", likely: false }] }
+        : base(path),
+    );
+    renderIt();
+    const d = await card("Work");
+    expect(within(d).getByTestId("mirror-blocked").textContent).toMatch(/picked as the account's trash is gone there/);
+    const section = within(d).getByTestId("trash-folder");
+    expect(section.textContent).toMatch(/The folder picked as the trash, Old, is gone at the source/);
+    fireEvent.click(within(section).getByRole("button", { name: "Change trash folder" }));
+    expect((await within(section).findByTestId("trash-marked")).textContent).toMatch(/marks Trash as its trash: that one is used/);
+    expect(within(section).queryByRole("combobox")).toBeNull();
+    // Forgetting needs no question: nothing is moved anywhere new.
+    api.put.mockResolvedValue({ trash_folder: null });
+    fireEvent.click(within(section).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Forget" }));
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/fetch-accounts/2/trash-folder", { folder: null }));
+  });
+
+  it("offers no trash folder choice while nothing is blocked", async () => {
+    accounts = [gmail, { ...work, mirror_deletes: "deleted" }];
+    renderIt();
+    const d = await card("Work");
+    expect(within(d).queryByTestId("trash-folder")).toBeNull();
+  });
+
   it("says how a sign-in went when the provider sends the browser back", async () => {
     window.history.replaceState(null, "", "/mail?fetch_oauth=imap#/settings/accounts");
     renderIt();
@@ -823,6 +997,24 @@ describe("Accounts", () => {
     window.history.replaceState(null, "", "/mail?google=connected#/settings/accounts");
     renderIt();
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith(expect.stringMatching(/Google account connected/)));
+  });
+
+  it("names the Google account and what the connect turned on", async () => {
+    window.history.replaceState(null, "", "/mail?google=connected&account=anna%40example.com&connected=calendar%2Cdrive#/settings/accounts");
+    renderIt();
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("anna@example.com connected: calendars and Google Drive"));
+    expect(window.location.search).toBe("");
+    toast.success.mockClear();
+    window.history.replaceState(null, "", "/mail?google=connected&account=anna%40example.com&connected=contacts#/settings/accounts");
+    renderIt();
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("anna@example.com connected: contacts"));
+    // A Drive connect started in Files is announced there, not here.
+    toast.success.mockClear();
+    window.history.replaceState(null, "", "/mail?google=connected&account=anna%40example.com&connected=drive&google_for=files-import#/files");
+    renderIt();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(toast.success).not.toHaveBeenCalled();
+    window.history.replaceState(null, "", "/");
   });
 
   it("speaks Swedish", async () => {
@@ -933,45 +1125,36 @@ describe("Accounts", () => {
 
     it("deletes an address from its form in the table, after asking", async () => {
       api.del.mockResolvedValue({ status: "deleted" });
-      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-      try {
-        renderIt();
-        await screen.findByTestId("accounts-overview");
-        fireEvent.click(within(rowOf("info@here.example")).getByRole("button", { name: "Edit info@here.example" }));
-        const form = screen.getByTestId("identity-form");
-        fireEvent.click(within(form).getByRole("button", { name: "Delete info@here.example" }));
-        expect(confirm).toHaveBeenCalledWith(expect.stringContaining("info@here.example"));
-        await waitFor(() => expect(api.del).toHaveBeenCalledWith("/identities/12"));
-        await waitFor(() => expect(screen.queryByTestId("identity-form")).toBeNull());
-        // An alias of a connected account is deleted the same way.
-        fireEvent.click(within(rowOf("news@gmail.com")).getByRole("button", { name: "Edit news@gmail.com" }));
-        fireEvent.click(within(screen.getByTestId("identity-form")).getByRole("button", { name: "Delete news@gmail.com" }));
-        await waitFor(() => expect(api.del).toHaveBeenCalledWith("/identities/13"));
-      } finally {
-        confirm.mockRestore();
-      }
+      renderIt();
+      await screen.findByTestId("accounts-overview");
+      fireEvent.click(within(rowOf("info@here.example")).getByRole("button", { name: "Edit info@here.example" }));
+      const form = screen.getByTestId("identity-form");
+      fireEvent.click(within(form).getByRole("button", { name: "Delete info@here.example" }));
+      expect(await answerConfirm("Delete")).toContain("info@here.example");
+      await waitFor(() => expect(api.del).toHaveBeenCalledWith("/identities/12"));
+      await waitFor(() => expect(screen.queryByTestId("identity-form")).toBeNull());
+      // An alias of a connected account is deleted the same way.
+      fireEvent.click(within(rowOf("news@gmail.com")).getByRole("button", { name: "Edit news@gmail.com" }));
+      fireEvent.click(within(screen.getByTestId("identity-form")).getByRole("button", { name: "Delete news@gmail.com" }));
+      await answerConfirm("Delete");
+      await waitFor(() => expect(api.del).toHaveBeenCalledWith("/identities/13"));
     });
 
     it("keeps the default address and a connected account's own address", async () => {
-      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-      try {
-        renderIt();
-        await screen.findByTestId("accounts-overview");
-        // The default: the button says why, and nothing is asked or deleted.
-        fireEvent.click(within(rowOf("anna@here.example")).getByRole("button", { name: "Edit anna@here.example" }));
-        const button = within(screen.getByTestId("identity-form")).getByRole("button", { name: "Delete anna@here.example" });
-        expect(button.getAttribute("aria-disabled")).toBe("true");
-        expect(button.getAttribute("title")).toBe("Cannot delete default identity");
-        fireEvent.click(button);
-        expect(toast.error).toHaveBeenCalledWith("Cannot delete the default identity");
-        // The account's own address goes with the account: no Delete.
-        fireEvent.click(within(rowOf("anna@gmail.com")).getByRole("button", { name: "Edit anna@gmail.com" }));
-        expect(within(screen.getByTestId("identity-form")).queryByRole("button", { name: /Delete/ })).toBeNull();
-        expect(confirm).not.toHaveBeenCalled();
-        expect(api.del).not.toHaveBeenCalled();
-      } finally {
-        confirm.mockRestore();
-      }
+      renderIt();
+      await screen.findByTestId("accounts-overview");
+      // The default: the button says why, and nothing is asked or deleted.
+      fireEvent.click(within(rowOf("anna@here.example")).getByRole("button", { name: "Edit anna@here.example" }));
+      const button = within(screen.getByTestId("identity-form")).getByRole("button", { name: "Delete anna@here.example" });
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      expect(button.getAttribute("title")).toBe("Cannot delete default identity");
+      fireEvent.click(button);
+      expect(toast.error).toHaveBeenCalledWith("Cannot delete the default identity");
+      // The account's own address goes with the account: no Delete.
+      fireEvent.click(within(rowOf("anna@gmail.com")).getByRole("button", { name: "Edit anna@gmail.com" }));
+      expect(within(screen.getByTestId("identity-form")).queryByRole("button", { name: /Delete/ })).toBeNull();
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(api.del).not.toHaveBeenCalled();
     });
 
     it("says an address cannot send yet when this server has no outgoing server", async () => {

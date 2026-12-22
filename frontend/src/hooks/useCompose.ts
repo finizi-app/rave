@@ -30,6 +30,8 @@ export type SendParams = {
   pgp?: PgpSendRequest | null;
   /** "Send later": when to send (sent to the server as a UTC instant). */
   sendAt?: Date | null;
+  /** "Remind me if no reply in N days": the message comes back to the inbox then without a reply. */
+  followUpDays?: number | null;
 };
 
 /**
@@ -54,6 +56,7 @@ function toSendRequest(params: SendParams): SendRequest {
     from_identity_id: params.fromIdentityId,
     pgp: params.pgp ?? null,
     send_at: params.sendAt ? params.sendAt.toISOString() : null,
+    follow_up_days: params.followUpDays ?? null,
   };
 }
 
@@ -84,6 +87,8 @@ type SaveDraftParams = {
   references: string | null;
   /** The identity the draft is from (written as its From); absent: the login. */
   fromIdentityId?: number | null;
+  /** OpenPGP picked in compose ("encrypt inline", "sign", ...; null: off), kept with the draft. */
+  pgp?: string | null;
 };
 
 type SaveDraftResponse = {
@@ -227,6 +232,7 @@ export function useSaveDraft() {
         in_reply_to: params.inReplyTo,
         references: params.references,
         from_identity_id: params.fromIdentityId ?? null,
+        pgp: params.pgp ?? null,
       }),
     // The saved draft replaces the old one on the server under a new UID;
     // refresh the lists so Drafts shows (and opens) the new copy.

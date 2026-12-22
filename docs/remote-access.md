@@ -19,19 +19,19 @@ itself. A LAN address such as `http://192.168.1.10:3011` is not one.
 | Feature | Plain http on the LAN | https |
 |---|---|---|
 | Reading, searching, writing and sending mail, calendar, contacts, settings | ✓ | ✓ |
-| Sign-in and two-step verification with an authenticator app (TOTP) | ✓ (`COOKIE_SECURE=auto`, [cookies](configuration.md#cookies-over-http-and-https)) | ✓ |
+| Sign-in and two-step verification with an authenticator app (TOTP) | ✓ (`COOKIE_SECURE=auto`, [cookies](configuration.md#cookies-over-http-and-https); the Docker stack always sets an https `WEBAUTHN_RP_ORIGIN`, so there set `RAVE_COOKIE_SECURE=false` in `.env` for plain http) | ✓ |
 | Installing Rave as an app (PWA), *Share to Rave*, opening `mailto:` links | – (needs a service worker) | ✓ |
 | Notifications while Rave is closed (Web Push) | – (needs a service worker) | ✓ |
 | Unread count on the app icon (Badging API) | – | ✓ |
 | Passkeys | – (WebAuthn needs https and a host name, never an IP address) | ✓ with `WEBAUTHN_RP_ID` and `WEBAUTHN_RP_ORIGIN` |
-| Copy buttons (the authenticator secret, app and agent tokens, an address) | – (the Clipboard API needs https) | ✓ |
+| Copy buttons (the authenticator secret, app and agent tokens, an address) and *Copy image* | – (the Clipboard API needs https) | ✓ |
 | The [Android app](android.md) | – (it accepts only `https://` addresses) | ✓ |
 | *Sign in with Google* / *Sign in with Microsoft*, Google calendars | – (see below) | ✓ |
 
 **Google and Microsoft sign-ins** (connected accounts, Google calendars, tasks and contacts, Outlook
 calendars) need a redirect URI registered with the provider: `GOOGLE_REDIRECT_URI` and
 `MICROSOFT_REDIRECT_URI` ([other accounts](other-accounts.md#sign-in-with-google--microsoft-oauth-20),
-[Google calendars](google-calendar.md)). Both providers require `https://` for it; plain `http://`
+[Google calendars](calendar.md#google-calendars)). Both providers require `https://` for it; plain `http://`
 is allowed only for `localhost`. Google also refuses raw IP addresses, so the redirect URI must be
 an https host name. It does not have to be reachable from the internet: the provider only sends
 your browser back to it, and Rave alone talks to Google and Microsoft. It must be the address you
@@ -172,7 +172,7 @@ Before opening it:
   Administrators must have it while `RAVE_ADMIN_REQUIRE_2FA=true` (the default): keep it so.
 - **Sign-in limits.** Five wrong answers from one address lock that address out of the account
   for 15 minutes, and sign-in is rate-limited per address
-  ([details](features.md)); this works only when Rave sees the client's real address (above).
+  ([details](privacy-security.md#two-step-verification-and-passkeys)); this works only when Rave sees the client's real address (above).
 - Leave `ALLOW_CUSTOM_MAIL_SERVERS` off (the default), so the sign-in form only takes logins of
   your own mail server.
 - A login page in front (Cloudflare Access, Authelia) adds protection, but the Android app and
@@ -215,6 +215,7 @@ Some things are tied to the exact address (scheme, host and port) they were set 
 | The Android app | the address typed at first start | *Change server* in the app |
 | Google and Microsoft sign-ins | `GOOGLE_REDIRECT_URI`, `MICROSOFT_REDIRECT_URI` | register the new redirect URI with the provider and change the settings |
 | Sign-in | cookies per address | sign in again |
+| Document editors (optional) | `OFFICE_EDITOR_URL`, and rave-office's `RAVE_ORIGIN` (Rave's address) | change both; the editors' own address must stay a different one from Rave's ([the editors' address](../deploy/office/README.md#the-editors-address)) |
 
 So decide on the final https address first, then install the app, turn on notifications and
 register passkeys. Moving from the LAN address to the ts.net name later costs nothing more than

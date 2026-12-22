@@ -37,6 +37,11 @@ pub struct OutboxEntry {
     /// UID of the entry's draft in the Drafts folder, so the message list can
     /// show that draft as scheduled. Filled in by the outbox list route.
     pub draft_uid: Option<u32>,
+    /// The iCalendar part of a calendar invitation, update or cancellation
+    /// (V156, `crate::calendar::scheduling`): sent as `text/calendar`.
+    #[serde(skip_serializing)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub calendar: Option<String>,
 }
 
 /// Fields needed to enqueue a new send. `id` and `send_after` are supplied
@@ -57,17 +62,19 @@ pub struct NewOutboxEntry<'a> {
     pub pgp_json: Option<&'a str>,
     pub send_after: &'a str,
     pub scheduled: bool,
+    /// See [`OutboxEntry::calendar`].
+    pub calendar: Option<&'a str>,
 }
 
 const SELECT_COLUMNS: &str = "id, draft_id, to_addrs, cc_addrs, bcc_addrs, subject, text_body, \
      html_body, in_reply_to, references_hdr, from_identity_id, pgp_json, state, fail_reason, \
-     attempt_count, created_at, send_after, scheduled, pgp_json IS NOT NULL";
+     attempt_count, created_at, send_after, scheduled, pgp_json IS NOT NULL, calendar";
 
 /// The same without the PGP body (up to 128 MB with attachments): for the
 /// Outbox list, refreshed on every change.
 const LIST_COLUMNS: &str = "id, draft_id, to_addrs, cc_addrs, bcc_addrs, subject, text_body, \
      html_body, in_reply_to, references_hdr, from_identity_id, NULL, state, fail_reason, \
-     attempt_count, created_at, send_after, scheduled, pgp_json IS NOT NULL";
+     attempt_count, created_at, send_after, scheduled, pgp_json IS NOT NULL, NULL";
 
 fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<OutboxEntry> {
     let to_json: String = row.get(2)?;
@@ -94,6 +101,7 @@ fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<OutboxEntry> {
         scheduled: row.get(17)?,
         pgp: row.get(18)?,
         draft_uid: None,
+        calendar: row.get(19)?,
     })
 }
 
@@ -106,8 +114,8 @@ pub fn enqueue(conn: &Connection, entry: &NewOutboxEntry) -> Result<OutboxEntry,
     conn.execute(
         "INSERT INTO outbox (id, draft_id, to_addrs, cc_addrs, bcc_addrs, subject, text_body,
                               html_body, in_reply_to, references_hdr, from_identity_id, pgp_json,
-                              send_after, scheduled)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                              send_after, scheduled, calendar)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             entry.id,
             entry.draft_id,
@@ -123,6 +131,7 @@ pub fn enqueue(conn: &Connection, entry: &NewOutboxEntry) -> Result<OutboxEntry,
             entry.pgp_json,
             entry.send_after,
             entry.scheduled,
+            entry.calendar,
         ],
     )
     .map_err(|e| format!("Failed to enqueue outbox entry: {e}"))?;
@@ -238,6 +247,28 @@ pub fn mark_retry(conn: &Connection, id: &str, next_send_after: &str, reason: &s
     Ok(())
 }
 
+/// Why an entry that was `sending` when Rave stopped is now `failed`.
+pub const INTERRUPTED_REASON: &str =
+    "Sending was interrupted when Rave stopped, so it may have gone out: check Sent before sending it again.";
+
+/// Entries left `sending` by a worker that stopped mid-send (Rave restarted
+/// or crashed, the user's worker was stopped). No worker is sending them, so
+/// they would stay in the Outbox for good; nobody knows whether the server
+/// took the message, so they become `failed` for the user to check and
+/// resend rather than going out again on their own. Returns their ids.
+/// Only for a worker that is starting: the user's previous one is gone.
+pub fn fail_interrupted(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("UPDATE outbox SET state = 'failed', fail_reason = ?1 WHERE state = 'sending' RETURNING id")
+        .map_err(|e| format!("Failed to prepare interrupted-send recovery: {e}"))?;
+    let ids = stmt
+        .query_map(params![INTERRUPTED_REASON], |row| row.get::<_, String>(0))
+        .map_err(|e| format!("Failed to recover interrupted sends: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to read interrupted sends: {e}"))?;
+    Ok(ids)
+}
+
 pub fn mark_failed(conn: &Connection, id: &str, reason: &str) -> Result<(), String> {
     conn.execute(
         "UPDATE outbox SET state = 'failed', fail_reason = ?2 WHERE id = ?1",
@@ -315,6 +346,7 @@ mod tests {
             pgp_json: None,
             send_after: "2026-01-01T00:00:05Z",
             scheduled: false,
+            calendar: None,
         }
     }
 

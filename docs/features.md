@@ -1,4 +1,4 @@
-# Features
+# Overview
 
 <p align="center">
   <img src="screenshots/desktop-inbox.webp" alt="Rave on the desktop in the dark theme: the Inbox expanded into its accounts, quick filters (Unread, Starred, Attachments) above the message list, and an open message" width="100%">
@@ -13,9 +13,9 @@ Many people use Gmail as the one place for all their mail: it fetches the work a
 ISP account, and *Send mail as* answers from the right address. According to
 [Gmail Help](https://support.google.com/mail/answer/17101213) (as of December 2026), Gmail on the
 web removes POP fetching from other accounts, Gmailify and *Send mail as* through other providers
-in January 2027. Google suggests the Gmail mobile app, each provider's own app, or a mail client
-that connects to every account over IMAP and SMTP. Rave is the third, in the browser and on your
-own server:
+in January 2027. Google's suggested replacements are the Gmail mobile app, each provider's own
+app, or a mail client that connects to every account over IMAP and SMTP. Rave is such a mail
+client, in the browser and on your own server:
 
 - **One inbox for every address.** Rave fetches your Gmail, Outlook.com and work accounts into a
   mailbox you own and replies through the account each message belongs to.
@@ -27,480 +27,100 @@ in place of Roundcube or SnappyMail. It is not a mail platform: it connects to t
 
 ## What it does
 
+A short tour; each part has a page of its own with the details.
+
 ### Connected accounts
 
-More in [other accounts](other-accounts.md).
-
-- Fetch from any IMAP account: *Sign in with Google* or *Microsoft* (your own OAuth app), or a password.
-- Spam both ways: the source's spam folder is fetched into Junk, and marking junk (or not junk)
-  is reported back to the account the message came from.
-- Fetched mail goes through your Sieve filters (in the stack, or with `LMTP_HOST`), or into a
-  folder per account.
-- The inbox per account: under Inbox in the folder list, your mailbox's own address and each
-  account that delivers into the inbox, with their unread counts; each opens the inbox showing
-  only that account's mail. A message belongs to the account it was sent to: its address or one of
-  its identities' in To or Cc (the first that matches, in header order), else in `Delivered-To` /
-  `X-Original-To` (Bcc, lists); when the account that fetched it is among them, that one. So mail a
-  work address forwards to Gmail counts as the work account's. Without a matching address it is the
-  fetching account's, and the rest is your own address's (case-insensitive; Gmail addresses also
-  without dots and `+suffix`). *Settings → Reading → Show the inbox by account* switches the
-  entries off.
-- With those entries switched off, each message in the inbox shows the account it belongs to
-  instead (by the same rule): its icon beside the date in the message list, with the account's
-  name in the tooltip, and *via* and the account at the right end of the From line in the reading
-  pane. So does mail in a folder an account delivers into ("Deliver to folder"), which counts as
-  that account's even when no address matches. Mail of your own address, and mail in other
-  folders, shows none; only a connected account is ever named (an `X-Rave-Fetched-From` header in
-  mail delivered directly is ignored unless it names one).
-- Each address sends through its own account's SMTP server, or one you choose.
-- Import a whole Gmail account once: All Mail with labels as tags, in the background within
-  Gmail's daily limit, with an estimate first, progress on the card, Stop and Resume.
-- Optional cleanup at the source after N days, off by default and with a preview first.
+Rave fetches mail from your other accounts (Gmail, Outlook.com, a work account, any IMAP server)
+into the mailbox you own, keeps an inbox per account, reports spam back to the source and sends
+each address through its own account's server, or one you choose. A whole account can be imported
+once. More in [Accounts](other-accounts.md).
 
 <p align="center">
   <img src="screenshots/desktop-accounts.webp" alt="Settings, Accounts: the addresses, the mailbox card, and two connected accounts, Gmail and Lumen &amp; Pine" width="100%">
 </p>
 
+### Mail
+
+Conversations as a tree or one row per conversation, a compose window you can move, attachment
+and PDF previews, quick filters, selecting thousands of messages at once, mute and follow-up
+reminders, tags that other mail programs see, and filters and a vacation reply that run on the
+server. More in [Mail](mail.md).
+
 ### Search
 
-More in [attachment search](attachment-search.md).
-
-- Results as you type, ranked, across all folders, from Rave's own index (Tantivy).
-- Words inside PDF, Office and OpenDocument attachments (with Tika), and in scanned PDFs and
-  images with `TIKA_OCR`; a result says which attachment matched.
-- The search terms are marked in the results (subject, sender, the text around a body match,
-  the attachment's text) and in the message opened from them.
-- The search stays while you move around a conversation in the thread view: a message of it that
-  is not a hit itself shows up under the hit you came from, with the rest of the conversation
-  (the messages that are not hits subdued).
-- `from:`, `to:`, `subject:`, `has:attachment`, `filename:`, `has:invite`, `is:starred`,
-  `is:unread`, `is:read`, `after:`/`before:`, `-word` to exclude, `"a phrase"`, `word*`. Saved
-  searches sit in the folder list.
-- Chat (beta): messages in all your chats and chat accounts, encrypted
-  chats and the text of files posted in them included, from a search field over the chat list
-  and in their own block in mail search; a hit opens the chat at that message. Rave reads older
-  history into the index in the background (Settings → Chat shows how far). The index is kept on
-  the server like the mail index, so it holds the text of encrypted chats too; it goes when you
-  disconnect.
-
-<p align="center">
-  <img src="screenshots/desktop-search.webp" alt="Search results for invoice across all folders, with the folder of each hit and the attachment that matched" width="100%">
-</p>
-
-### Reading and writing
-
-- Conversations as a tree: the replies of a thread in order, with the open message marked.
-- In conversation view the message list has one row per conversation; its count badge expands it
-  into its messages (newest first, those in other folders such as Sent marked with the folder),
-  as in Outlook. Opening an older message of a conversation expands its row by itself and marks
-  the message there; another conversation opened folds it away again, unless you expanded it.
-- Compose in a window you can move and enlarge; recipients complete from your contacts and the
-  people you write to most recently (or A–Z). Templates, *Send later*, undo send, a
-  reminder when the text mentions an attachment that is not there, and in-browser PGP.
-- Attachment previews: images, and PDFs drawn with pdf.js (page counter, zoom, pinch on phones).
-  Word, Excel, PowerPoint and OpenDocument files open as PDF too when the server has
-  [Gotenberg](../deploy/stack/README.md#office-previews) (optional, `OFFICE_CONVERTER_URL`).
-- Print a message from the toolbar's *⋯* menu, also on phones and in the Android app (Android's
-  print service, or *Save as PDF*).
-- The reading pane's buttons fit on one line: Reply, Reply all and Forward with their text, the
-  rest as icons whose tooltips name the action and its shortcut, and Snooze, Print and *Make task*
-  in the *⋯* menu. *Settings → Appearance → Reading pane buttons* puts text on all of them or on
-  none; *Automatic* drops the text of the reply buttons too when the pane is narrow.
-- Quick filters above the message list: *Unread*, *Starred* and *Attachments*, alone or together,
-  in any folder, year of the archive or account's inbox. Over search results the same chips add
-  or take out their search operator (`is:unread`, `is:starred`, `has:attachment`) in the search
-  field; each chip's tooltip names its operator. Settings → Reading → *Quick filters* hides the
-  row or chooses which chips it has (saved with your account); a filter that is on, say from a
-  link, still shows its chip so it can be cleared.
-- The Mail icon (the left rail, or the bottom bar on a phone) shows the unread count of every
-  subscribed folder except Junk, Trash, Drafts and Sent, as the tab title does. Right-click it,
-  long-press it or press Shift+F10 on it for *Mark all as read*, which asks first and leaves those
-  folders as they are.
-  With unread mail, a tap on it opens the oldest unread message in those folders, so tapping
-  again and again works through them oldest first.
-- Stars, snooze, undo, and several accounts side by side.
-- Selecting messages: a checkbox at each row's left edge (or a click on the sender's circle),
-  Shift-click for the range from the last one; the selection's actions take the place of the
-  list's header (on phones, of the top bar) so the list does not move. On a phone the circle
-  flips round to a check.
-- A long subject in the reading pane is cut at two lines; a click or tap unfolds it.
-- After Delete or Junk the reader opens the next message, or with Settings → Reading → *After
-  Delete or Junk* set to *Return to message list*, goes back to the list with nothing open (also
-  for keyboard shortcuts and deleting for good from Trash). Undo works either way.
-- [Keyboard shortcuts](keyboard-shortcuts.md) in three sets, like Outlook on the web offers:
-  Gmail's (the default), Outlook's or Thunderbird's, or none. `?` shows the keys of the set in use.
-- Light and dark themes in seven colour palettes (Rave, Nordic, Forest, Ocean, Rosé, Graphite and
-  High contrast), or a custom one from your own accent colour and a warm, neutral or cool tone.
-
-<p align="center">
-  <img src="screenshots/desktop-thread.webp" alt="A conversation of five messages shown as a tree above the open message" width="49%">
-  <img src="screenshots/desktop-compose.webp" alt="A new message with the recipient field completing an address" width="49%">
-</p>
-
-<p align="center">
-  <img src="screenshots/desktop-pdf-preview.webp" alt="A PDF invoice opened in the attachment preview" width="70%">
-</p>
-
-### Tags and the archive
-
-- Tags are IMAP keywords, so other mail programs see them. They sit as a tree in the folder list
-  ("/" in a name makes a branch), with a colour and, like a folder, a count of its unread
-  messages. A tag can show messages from several folders. Open messages or select them and use bulk actions directly from the tag list.
-- Comfortable lists and search results show up to six tag names below the subject.
-  Compact lists show tags beside the subject and use coloured dots in narrow lists.
-  A count such as `+2` shows how many names are hidden when chips are shown. Hover over the chips
-  or dots to see every tag name.
-- Settings → Tags lists every tag with its total message count, and renames, recolours, merges and
-  hides them in the sidebar.
-- A folder tree can be archived as tags: the messages are tagged with the folder's path, moved
-  to the archive folder and the empty folders deleted; each tag can be restored as a folder.
-- A big archive folder by year: the years sit under it in the folder list with their counts, and
-  each opens the archive's list for that year.
-
-<p align="center">
-  <img src="screenshots/desktop-tags-settings.webp" alt="Settings, Tags: a Clients branch with three tags, two more tags, message counts and sidebar switches" width="80%">
-</p>
+Ctrl+K searches mail, chats, files, contacts, events and tasks at once, as you type, with the
+words inside attachments, scans and photos. More in [Search](search.md), and below: [how fast is
+search?](#how-fast-is-search)
 
 ### Calendar
 
-More in [calendar](calendar.md).
+Rave's own calendar next to your Google, Outlook and CalDAV calendars and the calendars you
+subscribe to, with invitations in mail and reminders as notifications. More in
+[Calendar](calendar.md).
 
-- Rave's own calendar and the Google calendars of your connected accounts in one month, week or
-  day view, editable both ways.
-- Invitations in mail with *Accept*, *Maybe* and *Decline*.
-- Reminders as notifications in the browser, the installed app and the Android app.
-- A dot on the Calendar icon (the left rail, the phone's bottom bar) while a meeting is in
-  progress (filled) or starts within 15 minutes (a ring); its tooltip names the meeting. All-day,
-  cancelled and declined events don't count. Right-click or long-press the icon to open the
-  meeting, or join it when it has a meeting link.
-- Calendar & contacts accounts (CalDAV and CardDAV: iCloud, Fastmail, Nextcloud, Radicale, Baïkal
-  ...): their calendars, their address books or both, with one app password; each calendar and
-  each address book can be switched on or off. Contacts from an address book are synced both
-  ways, with phone numbers, email addresses and postal addresses by kind, birthdays and photos.
-  Contacts without an email address (a phone number, a name or a company is enough) come in from
-  address books, Google and vCard files too; they are never matched to another contact, and
-  are not offered as recipients.
-- Google Contacts (*Sync contacts* on a Google account): its My Contacts as an address book, both
-  ways, with photos; your own contacts with the same address are linked, not doubled, and stay
-  yours if you switch it off ([google-calendar.md](google-calendar.md)).
-- Contacts: the whole address book in one list, sorted # A–Z Å Ä Ö with a letter per section and
-  an A–Ö rail to jump with (press, drag or the keyboard); the search filters as you type by name,
-  address, company or phone. On a wider screen the cards of the contacts in view fill the right
-  side, the selected one in full.
+### Contacts
 
-<p align="center">
-  <img src="screenshots/desktop-calendar-week.webp" alt="The calendar's week view with the week's events" width="100%">
-</p>
+One address book of your own contacts, CardDAV address books and Google Contacts, both ways, with
+vCard and CSV import and export, filters, and duplicates found and merged. More in
+[Contacts](contacts.md).
 
 ### Tasks
 
-More in [tasks](tasks.md).
+Lists of Rave's own, CalDAV task lists and Google Tasks; any list as a Kanban board, and boards
+shared with other people over chat. More in [Tasks and boards](tasks.md).
 
-- A Tasks view of its own: lists of Rave's own, the task lists (VTODO) of your CalDAV accounts and
-  your Google Tasks, both ways.
-- Title, notes, due date or time, priority, subtasks and reminders; tasks with a due date show in
-  the calendar, where they can be ticked off.
-- *Make task* from an email (Shift+T), with a link back to the mail.
-- Tasks are never lost when a list or account goes away: they stay in Rave as a list of its own.
+### Files
 
-### Phone and desktop
+Your own files next to the mail, when the administrator turns Files on: folders, versions, a
+trash, the same tags as mail, search inside documents, every mail attachment and chat file in one
+place, an import from Google Drive, and editors for Word, Excel, PowerPoint, PDF and pictures
+(beta). More in [Files](files.md), and [editing](files.md#editing-beta).
 
-More in [browser, PWA and app](apps.md).
+### Notes
 
-- Installable as an app (Chrome and Edge on desktop, Chrome on Android; Safari's home-screen and
-  Dock web apps should work but are not yet tested), plus a native Android app.
-- Push notifications, also with no window open; new mail within a second through IMAP IDLE and
-  NOTIFY. Notifications can be turned off on one device only (Settings → Notifications → *On
-  this device*), so the phone keeps them while the desktop is quiet.
-- A phone layout with a folder drawer, swipe actions (each side chosen in Settings → Mobile) and
-  pull to refresh; a three-pane desktop.
-- Share to Rave from other apps on Android: links, text and files open a new message (files as
-  attachments).
-- `mailto:` links open Rave; the unread count on the app icon (on Linux with
-  [contrib/linux-badge](../contrib/linux-badge), through a read-only app token and the
-  [badge API](badge-api.md)).
-- AI agents: Claude Desktop, Claude Code and other MCP clients can search your mail, read
-  threads, write drafts for you to review, organise mail, use the calendar, tasks and contacts, and
-  read your vacation reply, filters and tags, with a token whose permissions you choose and an
-  activity log ([MCP](mcp.md)).
-- Webhooks: tell Home Assistant, n8n or your own script when new mail or a chat message arrives,
-  signed, retried and never with the content; the receiver reads the message through MCP
-  ([webhooks](webhooks.md), example in [contrib/webhook-mcp-mail](../contrib/webhook-mcp-mail/)).
-- 11 languages: English, Swedish, Danish, German, Spanish, Finnish, French, Italian, Norwegian
-  (bokmål), Dutch and Brazilian Portuguese. Automatic follows the browser, or choose one under
-  Settings → Appearance ([translations welcome](translating.md)).
+A notebook next to the mail (beta), inspired by Trilium: a tree of Markdown notes at any depth
+where one note can be in several places, tabs, a jump box (Ctrl+J), a slash menu, tables, code
+blocks and Mermaid diagrams, links between notes with backlinks, the same tags as mail, templates,
+a journal of day notes with the day's agenda beside them, revisions, a trash, attachments (also
+from Files and Immich), search, mail saved as a note, an import of your Trilium export and AI
+agents that read and write notes you have not hidden from them. More in [Notes](notes.md).
 
-<p align="center">
-  <img src="screenshots/phone-list.webp" alt="The message list on a phone, with the quick filters on top" width="25%">
-  <img src="screenshots/phone-swipe.webp" alt="Swiping a message to archive it on a phone" width="25%">
-</p>
+### Chat
 
-<p align="center">
-  <img src="screenshots/phone-drawer.webp" alt="The folder drawer on a phone, with the Inbox expanded into its accounts" width="25%">
-  <img src="screenshots/phone-message.webp" alt="Reading a message on a phone" width="25%">
-</p>
-
-### Chat (beta)
-
-Your chats next to your mail, in the same app. The full guide: [Chat](chat.md).
+WhatsApp, Signal, Telegram, Slack and other networks, and your own Matrix account, next to your
+mail, with one search, one unread count and one set of notifications. More in [Chat](chat.md).
 
 <p align="center">
   <img src="screenshots/chat-desktop.webp" alt="Rave's chat on the desktop in the dark theme: the chat list with People, Groups and network filters, and an open group chat with reactions, a thread reply and the composer's formatting bar" width="73%">
   <img src="screenshots/chat-phone.webp" alt="The chat list on a phone in the dark theme: chats from several networks with their icons, unread counts and the latest message of each" width="22%">
 </p>
 
-- **Networks:** WhatsApp, Signal, Telegram, Slack, Google Messages (SMS and RCS), Messenger,
-  Instagram, LinkedIn, Bluesky and X through [mautrix](https://docs.mau.fi/bridges/) bridges on
-  an internal Matrix homeserver (the Docker stack's `chat` profile only), and your own Matrix
-  account on any homeserver (every install, with `MATRIX_EXTERNAL=on`), with emoji verification
-  and the recovery key for end-to-end encryption. In the published images, off until the
-  administrator sets it up; see the [known limits](chat.md#known-limits).
-- **Signing in** from Settings → Chat: QR codes and pairing codes for the phone networks, phone
-  number and code for Telegram, a request copied from the browser for Slack's token and cookie and
-  the other website sign-ins. Settings lists the networks the server has not set up, with what
-  the administrator does to add them.
-- **The chat list:** People, Groups, one filter per network (and per account when you have two)
-  and Saved messages; filters in the search field (`is:unread`, `network:`, ...) with a help list,
-  and saved filters. Pictures, network icons and unread counts. The Chat icon counts unread chats;
-  a tap opens the one waiting longest.
-- **New chats:** start a chat with someone on a network, or join a Matrix room by its address or
-  a matrix.to link. A person in chat can be linked to one of your contacts, so the contact's name
-  shows.
-- **Messages:** reactions, replies, threads, edits, deletions, forwarding to a chat or as mail,
-  saved messages, *Remind me* as a task, link previews, polls and contact cards, bots with their
-  own names, call lines, bubbles or a compact layout. *typing…* where the network passes it on.
-  Optionally keep messages others delete (Settings → Chat), greyed and marked.
-- **Writing:** a composer with a formatting bar (**Aa**), @-mentions, emoji, files, camera, voice
-  messages; share to chat from Android and the installed app.
-- **Pictures and files** through Rave, with a zoomable viewer (pinch, wheel, drag) and the files'
-  own names.
-- **Your own messages show as yours** (double puppeting), with your name and picture on each
-  network.
-- **History** from the networks when a chat is made (1,000 messages by default, adjustable per
-  bridge); WhatsApp sends about three months from the phone; Signal's history transfer is
-  untested.
-- Search and notifications: below and under [Search](#search).
+### Phone and desktop
 
-### Chat notifications (beta)
-
-- Each chat notifies for **all messages**, **mentions and replies only** (for busy groups) or
-  **not at all**: from its menu in the chat list (right-click, long press or the ⋮ button) or the
-  bell in its header. The level is kept in your Matrix push rules, so Element and other Matrix
-  apps follow the same choice.
-- **Mute for a while**: 1 hour, 8 hours, until tomorrow 08:00 or a week; the menu shows until
-  when, and the chat goes back to its level by itself (also after a server restart).
-- A chat that is off or muted for a while sends no push and is left out of the Chat icon's count;
-  its row keeps its own unread number, greyed, with a crossed-out bell. A chat set to mentions
-  counts and notifies only for mentions of you and replies to your messages.
-- Settings → Chat turns notifications off per network (WhatsApp, Signal, ...) and per connected
-  account on a network (two WhatsApp numbers, two Slack workspaces), and lists the muted chats
-  with a button to unmute each.
-
-### Filters and vacation
-
-- Filters are your server-side Sieve script, so they run when Rave is closed
-  (`SIEVE_HOST` and `SIEVE_SCRIPT`, set in the stack): conditions on sender, recipients, subject,
-  body, size or attachments; actions move, tag, star, mark read, forward or delete.
-- A vacation reply with a subject, a message, optional dates and how often one sender gets it.
-
-<p align="center">
-  <img src="screenshots/desktop-filters.webp" alt="Settings, Filters: a new filter rule with a condition and a move-to-folder action" width="55%">
-</p>
+An app to install on the desktop and on Android, push notifications with no window open, a phone
+layout with swipe actions and a bottom tab bar, and [keyboard shortcuts](keyboard-shortcuts.md)
+in the Gmail, Outlook or Thunderbird set. More in [Browser, PWA and Android app](apps.md).
 
 ### Privacy and security
 
-- Remote images through Rave's proxy, so senders never see your IP; tracking pixels dropped (on
-  in the provided configurations).
-- Settings → Reading → Privacy → *Remote images* chooses when a message's images load by
-  themselves: *Load through the image proxy* (the default when the server has the proxy),
-  *Only from contacts and allowed senders* (any of a contact's addresses, and addresses or whole
-  domains such as `@example.com`, which also covers its subdomains, on your own list) or *Never
-  automatically*. Without the proxy images would come straight from the sender's server, so they
-  wait unless the sender is allowed. *Show images* on a message always loads them (through the
-  proxy when it is on); in *Only from contacts and allowed senders* the banner also offers *Always
-  show images from this sender*. Mail whose images wait is not prefetched, so no server hears of
-  it before you let it.
-- Chat search (beta): Rave holds the keys of your chat accounts on the
-  server and decrypts messages there, so its chat search index (`DATA_DIR/<user>/tantivy-chat/`,
-  next to the mail index) holds the plain text of encrypted chats and of files posted in them,
-  as the mail index holds your mail. Whoever can read the data directory can read it. It is
-  deleted when you disconnect a chat account (the whole index once none is left) and with the
-  user.
-- In-browser PGP, passkeys and TOTP. Passwords and tokens of connected accounts are stored
-  encrypted (AES-256-GCM) under keys in the data volume and never sent to the browser.
-- Several users: an administrator page to add users, reset passwords, disable, export a
-  mailbox (Maildir) and delete with a 30-day grace period (in the stack).
+Remote images through Rave's proxy, a sender check on every message, passkeys and two-step
+verification, and connected accounts' passwords stored encrypted. More in [Privacy and
+security](privacy-security.md).
 
-#### Sender images
+### Agents, webhooks and languages
 
-The message list (on phones, and on wider screens if you choose), the conversation and the
-reading pane show a picture for each sender, from the first of these sources that has one
-(Settings → Reading → Senders):
-
-1. **Your contacts' photos** (on). Looked up in your browser from your own contacts; nothing is
-   asked of anyone else.
-2. **Brand logos (BIMI)** (on). The SVG logo a domain publishes at `default._bimi.<domain>`
-   (`v=BIMI1; l=https://...`). Only for domains whose DMARC policy is enforcing (`p=quarantine` or
-   `p=reject`, at 100 %; a subdomain without a record of its own follows its organisational
-   domain's `sp=`), never for freemail domains (gmail.com, outlook.com, hotmail.*, yahoo.*,
-   icloud.com, proton.me, gmx.*, ... where anyone can have an address).
-3. **Gravatar and Libravatar** (off). The SHA-256 of the address: the domain's own Libravatar
-   server when it announces one (DNS SRV `_avatars-sec._tcp`, asked on port 443 only, and only
-   for new mail, see below), else Gravatar, else Libravatar, always with `d=404`.
-4. **Website icons** (off). `/apple-touch-icon.png`, then `/favicon.ico` (the largest PNG inside
-   it), then the icon the home page declares, on the address's domain and then its registrable
-   domain; never for freemail domains.
-5. Otherwise the coloured letter, as before.
-
-**Relay senders.** Services that mail on someone's behalf from one shared address, with the
-person's name as the display name ("Derek Battams <notifications@github.com>", "Peter Meiser via
-LinkedIn", "Y. Vos (Jira)"), show the person's coloured letter (the colour from the name, the
-suffixes "(via ...)", "(Google Docs)", "via ..." taken off) with the service's image, whatever the
-address finds above, as a small badge in the corner. An address is a relay when it is one of the
-known services (GitHub, GitLab, Atlassian, Bitbucket, Slack, Google Docs, Drive and Calendar,
-Microsoft Teams and SharePoint, LinkedIn, Facebook, Discord, Figma, Notion, Trello, Asana, Linear;
-`frontend/src/lib/relaySenders.ts`), or when your own mail has it with three or more clearly
-different display names (no word in common; worked out on the server from the message index
-and kept an hour, `GET /api/relay-senders`). Mail whose name is the service's own ("GitHub",
-"github-actions[bot]", "LinkedIn Messages", the address) keeps the big logo. No contact photo is
-looked for, as there is no address of the person's to match.
-
-**When lookups happen, and what the outside learns.** Your browser only ever loads these images
-from Rave. Rave's server does the lookups (through the same guarded client as the image proxy:
-public addresses only, https on port 443 only on every redirect, no cookies or Referer, three
-redirects at most) at two moments:
-
-- **When new mail arrives** (synced from the last `IMAGE_PREFETCH_DAYS`, like the image proxy's
-  prefetch), for its sender, in the background. This may ask the sender's own domain, a
-  subdomain too: `_dmarc` and `default._bimi` TXT records, the BIMI logo, the Libravatar SRV
-  record and server, the site's icons. The sender learns that the mail reached your server, at
-  the time it arrived, not whether or when you read it.
-- **When a row is shown** whose sender is not in the cache yet (older mail, another choice of
-  sources, an entry that expired). Then only the **registrable domain** is asked (`example.com`
-  for `news@u8f3a.mail.example.com`: its DMARC `sp=` policy, its BIMI record, its icons), never
-  the subdomain, and Gravatar and Libravatar's own server, never the domain's Libravatar server
-  (it would get the address's hash). A subdomain's own logo or icon is used only when it was
-  found when mail from it arrived. What is still visible: the registrable domain's DNS servers
-  (often only through your resolver's cache) and web server can see that the domain was looked
-  up at that time, and Gravatar and Libravatar see the address's hash. A sender that
-  gives every recipient its own domain can still tell from that when you looked at its mail,
-  but not from a per-recipient subdomain or address of a shared domain.
-- **When the Contacts view shows a contact without a photo of its own**: each of its addresses
-  is looked up as for a row shown (registrable domain only), so with Gravatar and Libravatar on,
-  the hash of **every address in your contacts** you scroll past goes to them, not only those of
-  people who wrote to you.
-
-Results are kept per user under the image cache: an image for 30 days, "none" for 7 days (1 hour
-when a lookup failed). BIMI logos and site icons are kept once per domain, for every address
-there; Gravatar per address. The cache is kept under 32 MB per user (the oldest entries go).
-Lookups are limited: one at a time per domain over the server (other addresses wait for its
-answer), six at a time over the server and two per user, and 2,000 new ones per user and hour
-(rows, the conversation and the Contacts view together; as many again for new mail). A row whose lookup cannot start within a few seconds, or whose
-user's hourly lookups are used up, shows the letter, nothing is remembered and it is asked
-again on a later view. Gravatar and website icons tell those services about every sender you
-look at, which is why they are off by default. `AVATARS_ENABLED=false` turns the lookups off for
-the whole server; the public demo never makes them (contact photos only).
-
-**Safety.** Only PNG, JPEG, GIF and WebP (recognised by their bytes, not the sender's
-Content-Type) and BIMI's SVG are kept, at most 256 KB, served with `nosniff`, `no-referrer` and
-`Content-Security-Policy: sandbox`. SVG logos are not passed through: they are parsed (no DTD or
-entities) and written out again from an allow-list close to BIMI's SVG Tiny PS profile (shapes,
-paths, gradients, text, plain styles). Scripts, event attributes, `foreignObject`, `image`,
-animation, links to other documents, every `url()` except `#fragment`, CSS image functions
-(`image-set()`, `image()`, `src()`, `element()`, `cross-fade()`) and anything with `://` are
-dropped; a logo with more than 200 `<use>` is refused, and a `<use>` of a part holding a `<use>`
-(copies of copies) is dropped. The pages only ever show them through `<img>`, where browsers run
-no script anyway. Logos are not
-rasterised: that would need an SVG renderer in the server for little gain once they are rebuilt
-this way.
-
-**Caveat (spoofing).** Rave does not yet read `Authentication-Results`, so the logo is chosen by
-the From address alone, not by whether that message passed DMARC. Requiring an enforcing DMARC
-policy means a forged message from such a domain is rejected or sent to spam by a receiving server
-that checks DMARC; if yours does not, a forgery that reaches the inbox would show the real
-domain's logo. Verified Mark Certificates (`a=`) are not checked either, so a logo only says what
-the domain's owner chose to publish, like a website's icon: a look-alike domain can publish a
-look-alike logo.
-
-#### Two-step verification and passkeys
-
-Settings → My account → Security offers three ways to protect the Rave sign-in. They protect
-Rave only: mail apps that connect over IMAP and SMTP are not affected.
-
-- **Authenticator app (TOTP)**: after the password, a six-digit code from an app such as
-  Google Authenticator or Aegis.
-- **Passkeys for two-step verification**: after the password, confirm with a passkey instead of
-  (or besides) the code. Any passkey provider works: password managers such as Bitwarden and
-  1Password, the device's own passkeys (Touch ID, Face ID, Windows Hello, Android) and security
-  keys. User verification (PIN or biometric) is *preferred*, not required: the password is the
-  other factor. Each passkey has a name and is listed and removed one by one.
-- **Passwordless passkeys**: sign in with the passkey alone, without the password. Rave signs in
-  to your mailbox over IMAP with your mail password, which it does not keep in usable form: at
-  enrolment it encrypts the password with a key only the passkey can produce, through the
-  WebAuthn **PRF extension**, and a passwordless sign-in decrypts it with the same output. So a
-  passwordless passkey needs a provider and browser that support PRF (most built-in
-  authenticators and FIDO2 security keys do; some password managers do not, and some save the
-  passkey anyway, leaving an unusable entry you can delete there). Where the browser reports
-  through `PublicKeyCredential.getClientCapabilities()` that it has no PRF, Rave says so before
-  starting and suggests a passkey for two-step verification instead. A password change removes
-  passwordless passkeys (they wrap the old password); passkeys for two-step verification stay.
-  *Passkey-only sign-in* turns password sign-in off for the account.
-
-With both TOTP and passkeys for two-step verification, sign-in asks for the passkey first and
-offers the code instead. A second factor is asked for before the password is checked, so the
-question does not tell whether the password was right. What that question does tell, to anyone
-who types the address: whether the account has two-step verification, which kinds
-(`mfa_methods`), and, with a passkey for two-step verification, the passkeys' credential ids in
-the challenge (the browser needs them to find the passkey). A login without two-step
-verification, or one Rave does not know, gets no challenge: its answer is the one a wrong
-password gets. Two more answers come before the password is checked and are kept on purpose:
-`409 ACCOUNT_NEEDS_ADMIN` when two data directories could be the login's (an administrator must
-look; see `LOGIN_CASE` in [configuration.md](configuration.md)), and `503` when the two-step
-settings or the user directory cannot be read (sign-in fails closed). Both tell that the login is
-known to Rave, nothing about the password.
-
-Two-step verification belongs to the person, not to a spelling of their login: sign-in finds
-the same data directory whatever case is typed (see `LOGIN_CASE` in
-[configuration.md](configuration.md)), with a user directory only the logins it lists sign in,
-and a login on another mail server (`ALLOW_CUSTOM_MAIL_SERVERS`; another host, port or TLS
-setting than the configured one) never reaches the configured server's data. That guarantee
-needs a user directory, or a mail server that accepts one spelling of each user apart from case:
-one that also takes `erik` for `erik@example.com` makes `erik` another person to Rave, with its
-own data and without the second factor. Set `LOGIN_REQUIRE_ADDRESS=true` for such a server
-([configuration.md](configuration.md#one-data-directory-per-person)). If the two-step settings cannot be read, sign-in is refused (503) rather than let
-through with the password alone.
-
-Wrong answers are counted per source (an IPv4 address, or an IPv6 /64; behind a reverse proxy
-the address the proxy saw, see [reverse-proxy.md](reverse-proxy.md#the-clients-address)): five
-wrong passwords, codes or passkey answers in a row from one source lock that source out of the
-account for 15 minutes, so a stranger sending wrong passwords cannot lock the owner out. Five
-wrong codes after the *right* password lock the account itself for 15 minutes, from anywhere:
-whoever does that knows the password. Codes sent side by side are checked one after the other,
-each seeing the failures before it, so no more than five are ever compared before the lock. Each
-lock of the account in a row lasts twice as long as the one before (15 minutes, 30, 60 ... up to
-a day) until a sign-in succeeds; a source's lock is always 15 minutes, as a source may be shared
-(a NAT, an office) and a growing lock would let anyone there keep the owner out. A lock that runs
-out starts the count over; an answer to a challenge that was
-never made for the account, and a mail server that cannot be reached, are not counted.
-Sign-in, re-authentication and starting a passkey ceremony are rate-limited per source too. Each
-passkey challenge works once, for the account and purpose (sign-in or re-authentication) it was
-made for, within five minutes; at most five wait per account, purpose and source, a new one
-replacing that source's oldest, so nobody can throw out the challenge someone else is answering.
-One source keeps at most 20 waiting across all accounts (its oldest replaced), and a made-up
-challenge for an unknown address is not kept at all. When too many wait altogether (20 000),
-new ones are refused for a while (503) rather than others' evicted.
-
-Adding or removing a factor (the authenticator app, either kind of passkey) and turning
-passkey-only on or off ask for the password again, and the second factor when one is enrolled,
-unless that was done in the last ten minutes. A taken-over session alone cannot change how the
-account signs in. A new authenticator app replaces the old one only after the old one was
-removed.
-
-Rave has no recovery codes: a user who lost every second factor asks an administrator to reset
-their two-step verification (Administration → Users → *Reset two-step*), which removes the
-authenticator app and all their passkeys and signs them out everywhere (their app tokens too).
-Passkeys need `WEBAUTHN_RP_ID` and `WEBAUTHN_RP_ORIGIN` ([configuration.md](configuration.md)).
-The public demo turns the Security settings off.
+- AI agents: Claude Desktop, Claude Code and other MCP clients can search your mail, read
+  threads, look at pictures and files in it, write drafts for you to review, organise mail, use the calendar, tasks and contacts, and
+  read your vacation reply, filters and tags, and make filters that file and tag mail, with a token
+  whose permissions you choose and an activity log ([MCP](mcp.md)).
+- Webhooks: tell Home Assistant, n8n or your own script when new mail or a chat message arrives
+  (signed, retried and never with the content; the receiver reads the message through MCP), or
+  when a task or board card is added, changed, done or deleted
+  ([webhooks](webhooks.md), example in [contrib/webhook-mcp-mail](../contrib/webhook-mcp-mail/)).
+- 12 languages: English, Swedish, Danish, German, Spanish, Finnish, French, Italian, Norwegian
+  (bokmål), Dutch, Brazilian Portuguese and Russian. Automatic follows the browser, or choose one under
+  Settings → Appearance ([translations welcome](translating.md)).
 
 ## How fast is search?
 
@@ -528,7 +148,7 @@ As of Roundcube 1.6 (December 2026); plugins can add more.
 | | Rave | Roundcube |
 |---|---|---|
 | Search | as you type, Rave's own index | on Enter, the IMAP server's search |
-| Words inside attachments | yes, with Tika | if the mail server's full-text search indexes them |
+| Words inside attachments | yes | if the mail server's full-text search indexes them |
 | Fetch mail from other accounts | yes | not in core |
 | Send through other providers' SMTP | yes, per address | not in core (third-party plugins) |
 | Push notifications with no window open | yes | not in core |
@@ -536,4 +156,4 @@ As of Roundcube 1.6 (December 2026); plugins can add more.
 | Contacts from CardDAV and Google, both ways | yes | not in core (third-party plugins) |
 | Tasks (own, CalDAV, Google Tasks) | yes | not in core (third-party plugins) |
 
-More: [what Rave adds to Rav](changes.md) · [roadmap](../ROADMAP.md) · [changelog](../CHANGELOG.md)
+More: [what Rave adds to Rav](changes.md) · [roadmap](https://rave.sensnology.se/roadmap) · [changelog](../CHANGELOG.md)

@@ -465,3 +465,25 @@ pub async fn create_admin(services: AppServices, Json(body): Json<SetupRequest>)
     resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
     resp
 }
+
+/// First-run setup (`routes::registry`): the status for the sign-in page,
+/// and making the first administrator: GovernorLayer -> CSRF -> handler.
+pub(crate) fn routes(limits: &crate::routes::RateLimits) -> crate::routes::Routes {
+    use std::time::Duration;
+
+    use axum::middleware;
+    use axum::routing::{get, post};
+    use tower_governor::GovernorLayer;
+
+    use crate::auth::csrf::csrf_protection;
+    use crate::routes::Routes;
+
+    Routes::new().route(
+        "/setup",
+        get(status).merge(
+            post(create_admin)
+                .layer::<_, std::convert::Infallible>(middleware::from_fn(csrf_protection))
+                .layer::<_, std::convert::Infallible>(GovernorLayer::new(limits.config(Duration::from_secs(12), 5))),
+        ),
+    )
+}

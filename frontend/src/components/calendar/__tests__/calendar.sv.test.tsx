@@ -35,9 +35,23 @@ vi.mock("@/stores/useCalendarStore", () => ({
 vi.mock("@/stores/useUiStore", () => ({
   useUiStore: (selector: (s: { effectiveAnimationMode: string }) => unknown) => selector({ effectiveAnimationMode: "off" }),
 }));
+vi.mock("@/hooks/useOwnCalendars", () => ({ useOwnCalendarList: () => [], useSharedCalendarList: () => [], useOwnCalendars: () => ({ data: undefined }) }));
 vi.mock("@/hooks/useGraphCalendars", () => ({ useGraphCalendars: () => ({ data: undefined }), graphOrigin: () => null }));
 vi.mock("@/hooks/useTasks", () => ({ useTasks: () => ({ data: undefined }), useUpdateTask: () => ({ mutate: vi.fn() }) }));
+vi.mock("@/hooks/useCalendarTaskLists", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/hooks/useCalendarTaskLists")>()),
+  useHiddenCalendarTaskLists: () => new Set<number>(),
+}));
 vi.mock("@/hooks/useCalDavAccounts", () => ({ useCalDavAccounts: () => ({ data: undefined }) }));
+vi.mock("../CalendarQuickList", () => ({ CalendarQuickList: () => null, CalendarQuickListButton: () => null }));
+vi.mock("@/hooks/useCalendarQuickList", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useCalendarQuickList")>();
+  return {
+    ...actual,
+    useQuickHiddenCalendars: () => new Set<string>(),
+    useShownEvents: (events: Parameters<typeof actual.shownEvents>[0] | undefined) => actual.shownEvents(events ?? [], new Set<string>()),
+  };
+});
 vi.mock("@/hooks/useCalendar", () => ({
   useCalendarEvents: () => ({ data: { events: [] } }),
   useGoogleCalendars: () => ({ data: undefined }),
@@ -50,6 +64,11 @@ vi.mock("@/hooks/useCalendarStickers", () => ({
   useCalendarStickers: () => ({ data: undefined }),
   usePutSticker: () => ({ mutate: vi.fn() }),
   useDeleteSticker: () => ({ mutate: vi.fn() }),
+}));
+vi.mock("../dayNotes", () => ({
+  useCalendarDayNotes: () => ({ notes: new Map(), open: undefined }),
+  useOpenDayNoteAction: () => undefined,
+  DayNoteMark: () => null,
 }));
 vi.mock("@/hooks/useFloatingWindow", () => ({
   useFloatingWindow: () => ({

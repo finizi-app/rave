@@ -21,13 +21,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-NOTICE
-
-Rav is a fork of oxi (https://github.com/c0h1b4/oxi), originally created by
-c0h1b4 and licensed under the MIT License. This project contains substantial
-modifications, including: locking the client to a single configured mail
-server instead of accepting arbitrary user IMAP logins, and adding PGP,
-passkey, TOTP, and CalDAV/CardDAV sync support.

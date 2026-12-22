@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatKeepDeletedSetting } from "../ChatKeepDeleted";
 import { callsTo, json, stubChatServer } from "@/test/chatServer";
+import { answerConfirm } from "@/test/confirm";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -47,12 +48,12 @@ describe("ChatKeepDeletedSetting", () => {
   it("deletes the kept messages after asking", async () => {
     const { fetchMock } = setup({ enabled: false, kept: 3 });
     expect(await screen.findByText("3 deleted messages kept")).toBeTruthy();
-    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
     fireEvent.click(screen.getByTestId("chat-kept-purge"));
+    expect(await answerConfirm("Cancel")).toBe("Delete the 3 kept messages for good?");
     expect(callsTo(fetchMock, "DELETE", "/chat/kept")).toHaveLength(0);
     fireEvent.click(screen.getByTestId("chat-kept-purge"));
+    await answerConfirm("Delete");
     await waitFor(() => expect(callsTo(fetchMock, "DELETE", "/chat/kept")).toHaveLength(1));
     await waitFor(() => expect(screen.queryByTestId("chat-kept-purge")).toBeNull());
-    expect(confirm).toHaveBeenCalledWith("Delete the 3 kept messages for good?");
   });
 });

@@ -18,12 +18,15 @@ const { mockUiState, mockSearchData, mockMessages, updateFlags } = vi.hoisted(()
     setCommandPaletteOpen: vi.fn(),
     setKeyboardNav: vi.fn(),
     readingPane: "right" as "right" | "bottom" | "off",
-    viewMode: "mail" as "mail" | "settings",
+    viewMode: "mail" as "mail" | "settings" | "notes",
     setSettingsTab: vi.fn(),
     shortcutPreset: "gmail" as "gmail" | "outlook" | "thunderbird" | "off",
+    shortcutOverrides: {} as Record<string, Record<string, string[]>>,
     selectedMessageUids: [] as number[],
     shortcutsOpen: false,
     commandPaletteOpen: false,
+    globalSearchOpen: false,
+    setGlobalSearchOpen: vi.fn(),
     setViewMode: vi.fn(),
     toggleBulkSelect: vi.fn(),
     selectAllMessages: vi.fn(),
@@ -63,6 +66,7 @@ vi.mock("@/hooks/useIdentities", () => ({
   useIdentities: () => ({ data: [] }),
 }));
 
+vi.mock("@/hooks/useMyAddresses", () => ({ useMyAddresses: () => new Set(["me@example.com"]) }));
 vi.mock("@/hooks/useReplyIdentity", () => ({
   useReplyIdentity: () => () => null,
 }));
@@ -88,23 +92,101 @@ describe("useKeyboardShortcuts", () => {
     vi.useRealTimers();
   });
 
-  it("focuses search without activating empty search", () => {
+  it("Ctrl/⌘+K and / open the global search in every set, the mail search field stays as it is", () => {
     const searchInput = document.createElement("input");
     searchInput.setAttribute("data-search-input", "");
     document.body.appendChild(searchInput);
-
-    renderHook(() => useKeyboardShortcuts());
-
-    act(() => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true }));
-      vi.runAllTimers();
-    });
-
-    expect(document.activeElement).toBe(searchInput);
-    expect(mockUiState.setSearchActive).not.toHaveBeenCalled();
+    try {
+      for (const preset of ["gmail", "outlook", "thunderbird"] as const) {
+        mockUiState.shortcutPreset = preset;
+        mockUiState.setGlobalSearchOpen.mockClear();
+        const { unmount } = renderHook(() => useKeyboardShortcuts());
+        press("k", { metaKey: true });
+        press("k", { ctrlKey: true });
+        press("/");
+        act(() => {
+          vi.runAllTimers();
+        });
+        expect(mockUiState.setGlobalSearchOpen.mock.calls, preset).toEqual([[true], [true], [true]]);
+        expect(document.activeElement).not.toBe(searchInput);
+        unmount();
+      }
+      expect(mockUiState.setSearchActive).not.toHaveBeenCalled();
+    } finally {
+      mockUiState.shortcutPreset = "gmail";
+    }
   });
 
-  it("in Settings, / and Ctrl+K focus the settings search, not the mail search", () => {
+  it("the note tab keys (Alt+W, Alt+←/→, Alt+Shift+T) work in Notes, also while writing, and leave Ctrl+W to the browser", () => {
+    const calls: string[] = [];
+    const editor = document.createElement("div");
+    editor.contentEditable = "true";
+    document.body.appendChild(editor);
+    mockUiState.viewMode = "notes";
+    try {
+      renderHook(() => {
+        useKeyboardShortcuts();
+        useShortcutHandlers("notes", {
+          noteTabClose: () => void calls.push("close"),
+          noteTabNext: () => void calls.push("next"),
+          noteTabPrev: () => false,
+          noteTabReopen: () => void calls.push("reopen"),
+        });
+      });
+      editor.focus();
+      const events: KeyboardEvent[] = [];
+      const send = (key: string, init: KeyboardEventInit) =>
+        act(() => {
+          const e = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+          events.push(e);
+          editor.dispatchEvent(e);
+        });
+      send("w", { altKey: true, code: "KeyW" });
+      send("ArrowRight", { altKey: true });
+      send("T", { altKey: true, shiftKey: true, code: "KeyT" });
+      send("w", { ctrlKey: true, code: "KeyW" });
+      send("ArrowLeft", { altKey: true });
+      expect(calls).toEqual(["close", "next", "reopen"]);
+      expect(events.map((e) => e.defaultPrevented)).toEqual([true, true, true, false, false]);
+      // Outside Notes the keys are not taken.
+      mockUiState.viewMode = "mail";
+      send("w", { altKey: true, code: "KeyW" });
+      expect(calls).toHaveLength(3);
+      expect(events[5].defaultPrevented).toBe(false);
+    } finally {
+      mockUiState.viewMode = "mail";
+      editor.remove();
+    }
+  });
+
+  it("Ctrl+K opens the global search from a text field; / is typed there", () => {
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    input.focus();
+    mockUiState.setGlobalSearchOpen.mockClear();
+    renderHook(() => useKeyboardShortcuts());
+    press("/");
+    expect(mockUiState.setGlobalSearchOpen).not.toHaveBeenCalled();
+    press("k", { ctrlKey: true });
+    expect(mockUiState.setGlobalSearchOpen).toHaveBeenCalledWith(true);
+    input.remove();
+  });
+
+  it("leaves the keys to the global search while it is open", () => {
+    mockUiState.globalSearchOpen = true;
+    mockUiState.setGlobalSearchOpen.mockClear();
+    try {
+      renderHook(() => useKeyboardShortcuts());
+      press("/");
+      press("?");
+      expect(mockUiState.setGlobalSearchOpen).not.toHaveBeenCalled();
+      expect(mockUiState.setShortcutsOpen).not.toHaveBeenCalled();
+    } finally {
+      mockUiState.globalSearchOpen = false;
+    }
+  });
+
+  it("Outlook's Alt+Q and Thunderbird's Ctrl+Shift+K still focus the search of the view (in Settings the settings search)", () => {
     const mailSearch = document.createElement("input");
     mailSearch.setAttribute("data-search-input", "");
     const settingsSearch = document.createElement("input");
@@ -112,24 +194,30 @@ describe("useKeyboardShortcuts", () => {
     // jsdom does no layout: make the field count as shown.
     Object.defineProperty(settingsSearch, "offsetParent", { get: () => document.body });
     document.body.append(mailSearch, settingsSearch);
-    mockUiState.viewMode = "settings";
     try {
-      renderHook(() => useKeyboardShortcuts());
-
+      mockUiState.shortcutPreset = "outlook";
+      const { unmount } = renderHook(() => useKeyboardShortcuts());
       act(() => {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "/" }));
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "q", altKey: true }));
+        vi.runAllTimers();
       });
-      expect(document.activeElement).toBe(settingsSearch);
+      expect(document.activeElement).toBe(mailSearch);
+      expect(mockUiState.setSearchActive).not.toHaveBeenCalled();
+      unmount();
 
-      settingsSearch.blur();
+      mailSearch.blur();
+      mockUiState.shortcutPreset = "thunderbird";
+      mockUiState.viewMode = "settings";
+      renderHook(() => useKeyboardShortcuts());
       act(() => {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "K", ctrlKey: true, shiftKey: true }));
         vi.runAllTimers();
       });
       expect(document.activeElement).toBe(settingsSearch);
       expect(mockUiState.setSettingsTab).not.toHaveBeenCalled();
     } finally {
       mockUiState.viewMode = "mail";
+      mockUiState.shortcutPreset = "gmail";
     }
   });
 
@@ -262,23 +350,23 @@ describe("useKeyboardShortcuts", () => {
       try {
         const { rerender } = renderHook(() => useKeyboardShortcuts());
         press("j");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(5);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(5, undefined, "step");
         mockUiState.selectedMessageUid = 5;
         rerender();
         press("j");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(4);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(4, undefined, "step");
         mockUiState.selectedMessageUid = 4;
         rerender();
         press("j");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(8);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(8, undefined, "step");
         press("k");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(5);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(5, undefined, "step");
         // A message shown by its collapsed conversation's row (at 1): from there.
         mockUiState.selectedMessageUid = 3;
         rerender();
         act(() => useConversationRowsStore.getState().setOrder([{ folder: "INBOX", uid: 7 }, { folder: "INBOX", uid: 9 }, { folder: "INBOX", uid: 8 }], 1));
         press("j");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(8);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(8, undefined, "step");
       } finally {
         act(() => useConversationRowsStore.getState().setOrder(null));
       }
@@ -309,15 +397,15 @@ describe("useKeyboardShortcuts", () => {
         // To the line under it (not the first or last hit, as before).
         press("j");
         expect(mockUiState.setActiveFolder).toHaveBeenLastCalledWith("INBOX");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(7);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(7, undefined, "step");
         press("k");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(9);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(9, undefined, "step");
         // Onto a message that is no hit, in its own folder.
         mockUiState.activeFolder = "INBOX";
         mockUiState.selectedMessageUid = 7;
         rerender();
         press("j");
-        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(5);
+        expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(5, undefined, "step");
       } finally {
         act(() => useConversationRowsStore.getState().setSearchOrder(null));
         mockUiState.searchActive = false;
@@ -326,6 +414,23 @@ describe("useKeyboardShortcuts", () => {
         mockUiState.selectedMessageUid = null;
         delete mockSearchData.data;
       }
+    });
+
+    // Settings → Reading → "On open": a message opened with Enter is marked
+    // read at once, one stepped to with j / k waits a moment (ReadingPane).
+    it("Enter opens a message, j / k step to one", () => {
+      mockUiState.selectedMessageUid = null;
+      const { rerender } = renderHook(() => useKeyboardShortcuts());
+      press("Enter");
+      expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(7, undefined, "open");
+      mockUiState.selectedMessageUid = 7;
+      rerender();
+      press("j");
+      expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(8, undefined, "step");
+      mockUiState.selectedMessageUid = 8;
+      rerender();
+      press("ArrowUp");
+      expect(mockUiState.selectMessage).toHaveBeenLastCalledWith(7, undefined, "step");
     });
 
     it("u goes back to the list (it no longer toggles read)", () => {
@@ -514,6 +619,43 @@ describe("useKeyboardShortcuts", () => {
       renderHook(() => useKeyboardShortcuts());
       press("m");
       expect(updateFlags).toHaveBeenLastCalledWith({ folder: "INBOX", uid: 7, flags: ["\\Seen"], add: true });
+    });
+
+    it("the user's own key replaces the set's: y archives, e no longer does, and y in a draft is just a letter", () => {
+      const archive = vi.fn();
+      renderHook(() => useShortcutHandlers("reader", { archive }));
+      mockUiState.shortcutOverrides = { gmail: { archive: ["y"] } };
+      try {
+        renderHook(() => useKeyboardShortcuts());
+        press("y");
+        expect(archive).toHaveBeenCalledTimes(1);
+        press("e");
+        expect(archive).toHaveBeenCalledTimes(1);
+        const draft = document.createElement("textarea");
+        document.body.appendChild(draft);
+        draft.focus();
+        press("y");
+        expect(archive).toHaveBeenCalledTimes(1);
+        draft.remove();
+      } finally {
+        mockUiState.shortcutOverrides = {};
+      }
+    });
+
+    it("own keys belong to their set: in another set its own keys work", () => {
+      const archive = vi.fn();
+      renderHook(() => useShortcutHandlers("reader", { archive }));
+      mockUiState.shortcutOverrides = { gmail: { archive: ["y"] } };
+      mockUiState.shortcutPreset = "thunderbird";
+      try {
+        renderHook(() => useKeyboardShortcuts());
+        press("y");
+        expect(archive).not.toHaveBeenCalled();
+        press("a");
+        expect(archive).toHaveBeenCalledTimes(1);
+      } finally {
+        mockUiState.shortcutOverrides = {};
+      }
     });
 
     it("Off: no keys at all", () => {

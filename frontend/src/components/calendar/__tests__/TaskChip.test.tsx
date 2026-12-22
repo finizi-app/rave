@@ -52,6 +52,8 @@ const base: Task = {
   updated_at: null,
   can_write: true,
   position: 0,
+  assignees: [],
+  assigned_to_me: false,
 };
 
 describe("tasks in the calendar", () => {
@@ -61,9 +63,9 @@ describe("tasks in the calendar", () => {
   });
 
   it("shows a task on its day with a checkbox that ticks it, and opens it in Tasks", async () => {
-    api.get.mockResolvedValue({
-      tasks: [base, { ...base, id: "t2", title: "Dentist", due: "2027-03-15T09:30:00", due_all_day: false, completed: true }],
-    });
+    const tasks = { tasks: [base, { ...base, id: "t2", title: "Dentist", due: "2027-03-15T09:30:00", due_all_day: false, completed: true }] };
+    // The server's health (Notes off: no day-note marks), then the tasks.
+    api.get.mockImplementation(async (path: string) => (path === "/health" ? { status: "ok", capabilities: [] } : tasks));
     api.patch.mockResolvedValue({ ...base, completed: true });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     renderWithIntl(
@@ -83,4 +85,24 @@ describe("tasks in the calendar", () => {
     expect(useUiStore.getState().taskListId).toBe(4);
     expect(useUiStore.getState().taskId).toBe("t1");
   });
+
+  it("leaves out the tasks of lists hidden from the calendar", async () => {
+    const tasks = { tasks: [base, { ...base, id: "t2", list_id: 9, title: "Call Alex back" }, { ...base, id: "t3", list_id: 2, title: "Water plants" }] };
+    api.get.mockImplementation(async (path: string) => {
+      if (path === "/health") return { status: "ok", capabilities: [] };
+      if (path === "/settings/display") return { calendar_hidden_task_lists: [9] };
+      return tasks;
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithIntl(
+      <QueryClientProvider client={client}>
+        <MonthView weekStartsOn={1} timeFormat="24h" />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.queryByText("Call Alex back")).toBeNull());
+    expect(await screen.findByText("Water plants")).toBeDefined();
+    expect(screen.getByText("Pay rent")).toBeDefined();
+    await waitFor(() => expect(screen.getAllByTestId("calendar-task-chip")).toHaveLength(2));
+  });
 });
+

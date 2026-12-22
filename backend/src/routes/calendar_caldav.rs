@@ -391,3 +391,32 @@ pub async fn set_task_list(
     svc.user_changed(&user).await;
     view(&pool, svc, &user, id).await
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, post, put};
+
+    Routes::new()
+        .route("/calendar/caldav", get(list).post(create))
+        .demo_hidden()
+        .route("/calendar/caldav/probe", post(probe))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}", put(update).delete(remove))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}/refresh", post(refresh))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}/contacts", put(set_contacts))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}/books/{book}", put(set_book))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}/calendars", put(set_calendars))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}/tasks", put(set_tasks))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}/task-lists/{list}", put(set_task_list))
+        .demo_hidden()
+        .route("/calendar/caldav/{id}/calendars/{cal}", put(update_calendar))
+        .demo_hidden()
+        .authed()
+}

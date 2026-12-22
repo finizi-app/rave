@@ -12,6 +12,18 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
 
 *Server side*
 
+- **Shared mailboxes** ([shared-mailboxes.md](shared-mailboxes.md)): `shared_mailboxes` and
+  `shared_members` in the server database (V019); the owner is a directory login with a random
+  password sealed under `DATA_DIR/shared_mailbox.key`, refused at sign-in and hidden from the
+  user list. Rights are Dovecot ACLs per `user=<login>` (never `anyone`, never `admin`), set by
+  `doveadm acl` and reconciled after every change, at start and hourly. Members reach the mailbox as
+  `shared/<owner>/…` with their own login; routes refuse folders of mailboxes they are not in
+  (`404`, the same as a mailbox that does not exist). Removal marks the member `revoking`, which
+  shuts the routes, then removes the ACLs, then deletes the member's cached copy and index
+  entries. Mail sent as a shared identity (`identities.shared_mailbox_id`, V154) uses the owner's
+  identity SMTP route after checking the member's role at send time. Admin routes
+  `/api/admin/shared-mailboxes…` (administrator, two-step, recent sign-in; hidden in
+  `DEMO_MODE`) and `/api/admin/shared-mailbox-accounts…?mailbox=` for its connected accounts.
 - **First-run setup** ([configuration.md](configuration.md#first-run-setup)): `GET /api/setup`
   tells the sign-in page whether the server has a user directory that lists nobody;
   `POST /api/setup` (`code`, `login`, `password`; CSRF header, rate-limited per address) adds the
@@ -26,7 +38,7 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
   (`routes::SecureCookies`): with `auto` any sign of https (an https `WEBAUTHN_RP_ORIGIN`,
   `X-Forwarded-Proto`/`Forwarded: proto=https`, an https `Origin` or `Referer`) makes it `Secure`;
   headers only ever add the flag.
-- **Passkeys for two-step verification** ([features.md](features.md#two-step-verification-and-passkeys)):
+- **Passkeys for two-step verification** ([privacy-security.md](privacy-security.md#two-step-verification-and-passkeys)):
   a second kind of passkey, asked for after the password like TOTP (webauthn-rs `SecurityKey`,
   user verification preferred, no PRF), in its own table `mfa_second_factor_keys` (V092). The
   login answers `mfa_required` with `mfa_methods` (`passkey`, `totp`) and a challenge before the
@@ -93,9 +105,10 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
   password change input as `set_password`, so the stack's `PASSWORD_CHANGE_COMMAND` points at it
   and Settings → Security → Password works there; the command may carry arguments now.
 
-- **Attachment contents in Rave's own index** ([attachment-search.md](attachment-search.md)):
-  Rave sends PDF/Office/OpenDocument/text attachments to an Apache Tika server (`TIKA_URL`, only
-  that URL, no redirects, size and type limits) and indexes the text, with per-message state,
+- **Attachment contents in Rave's own index** ([search.md](search.md)):
+  Rave reads the text of PDF, Office (including xlsb and Word/Excel 95), OpenDocument, RTF, text
+  and HTML attachments itself, within size, time and memory limits, and scans and photos with its
+  built-in OCR, and indexes the text, with per-message state,
   retries with backoff and a resumable backfill for mail indexed before. Results name the
   attachment that matched; `filename:` searches names. `SERVER_SEARCH=auto` stops asking the IMAP
   server once Rave's index covers the mailbox, so Dovecot can run without FTS.
@@ -182,6 +195,110 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
   `$Junk`/`NonJunk` and the like, `$Important`, Apple Mail's flag bits) are not tags. Folders whose
   PERMANENTFLAGS lack `\*` keep tags in Rave only (`message_tags`), with a note in the app; tags given
   before this change are pushed to the server once on the next sync.
+- **"Select all N matching"** (`routes::bulk_jobs`, `crate::bulk_jobs`): `POST /api/bulk-jobs/count`
+  counts a set (a folder with its list query string, or a search with its operators: the cache and
+  Rave's index, as the results list); `POST /api/bulk-jobs` runs one action over it (read, unread,
+  star, unstar, archive, move, trash, spam, delete, tag, untag) as a `tag_jobs` row of kind
+  `bulk:<action>`. The set is fixed at the start (a whole folder from the server's UID list, a
+  filtered list or a search from the cache), kept per folder as an IMAP sequence set with how far
+  each got, and worked through in batches of 500 that are harmless to repeat, so a restart resumes
+  it. Progress of every job is pushed as `JobProgress` over the WebSocket. A move keeps the
+  server's COPYUID per batch (saved before the batch counts as done), and
+  `POST /api/tag-jobs/{id}/undo` moves the messages back (once, a move that has ended); the job's
+  `undo_count` of `moved` says how many it can. Each step keeps its folder's UIDVALIDITY (and the
+  undo's, the destination's), checked by STATUS before every batch and before Undo: a change stops
+  the job, or refuses with `BULK_FOLDER_RENUMBERED`. `expected` (the count the user saw, required
+  for `delete`) makes the start refuse with `BULK_SET_CHANGED` and the new count as `detail` when
+  the set differs; a whole folder is counted by STATUS, as the job takes the server's UID list.
+  `delete` needs `confirmed` and refuses (`DELETE_NOT_CONFIRMED`) anything outside the trash
+  (`folder_kind::emptiable`, not a leaf name) unless the account has none. At most 100,000 messages; refused in the demo.
+  The same resolution serves the mbox export's `{"kind":"matching","set":…}` (at most 50,000).
+- **Create filter from a search or a message** ([#88](https://github.com/henrikekblad/rave/issues/88)):
+  the set of "Select all N matching" can also be a filter's conditions (`rule`: `conditions`,
+  `match_mode`), alone or within a search (`query`): the cached messages the conditions match as
+  the filter judges them (`db::filters::cached_matches`; a body condition looks at the snippet, the
+  trash and junk are left out), and only what the filter would have seen on arrival
+  (`db::filters::FilterScope`): the inbox plus the folder the search names with `in:`, no message
+  from the user's own addresses (`db::follow_up::own_addresses`). `as_filter: true` takes a
+  search's own results the same way; the action `filter` always does. A condition without a value
+  is refused (400). The bulk action `filter` takes the rule's `actions` and
+  `filter_name` (the job's title): flags and tags per batch, then the first move or delete (to the
+  `\Trash` folder) as a move that can be undone; forwarding is never applied to mail already there
+  (only forwarding: 400). `GET /api/filters` says with `sieve_push` whether Rave's own rules are
+  handed to ManageSieve for this login. `sieve::is_sieve_capable` now asks that every condition
+  and action has a Sieve form and that there is a condition: a regex condition, or no condition,
+  had been left out of the generated script while the IDLE path skipped the rule as "in Sieve",
+  and the sender-domain conditions are now generated as `address :domain`. Mail search's `cc:` /
+  `-cc:` are `PostFilters` on `cc_addresses`. A condition field
+  `subject_or_body` (Rave's own path only: either field matches, a negative comparison needs both)
+  takes a search's free text. `POST /api/filters` with `first: true` (the web's rules from a search
+  or a message) puts the rule first: in the list the lowest priority, in a server-side script at
+  the top after the *Spam senders* rule and any spam test on top (`X-Spam-*`, `spamtest`,
+  `virustest`; `Script::add_first`); agents' rules always go last. A From "contains" condition
+  looks at the display name too (`MessageContext::from_name`; `header :contains "from"` in Sieve),
+  is/starts/ends with at the address (`address`). Server-script rules carry `version` (a hash of
+  their text): `PUT /api/filters/{id}` (`version`) and `DELETE /api/filters/{id}?version=` refuse a
+  rule that changed place with 409 `FILTER_CHANGED`. In server-script mode Delete is written as
+  `fileinto` the `\Trash` folder (listed back as Delete), no longer `discard`. ManageSieve push
+  (`sieve::push_filters`): folder names in `fileinto` are UTF-8, Delete files into the `\Trash`
+  folder, pushes run per login in the order asked, and the IDLE path leaves Sieve-capable rules
+  to the server only while the server accepted the script they make (`sieve::pushed`), pushing
+  again when new mail comes; a pushed rule's stop now also stops the Rave-only rules after it.
+- **Filter suggestions** ([#89](https://github.com/henrikekblad/rave/issues/89),
+  `crate::filter_suggest`, migration V145): the user's own moves (`POST /api/messages/move`,
+  `/messages/move/bulk`) into a folder that is not a standard one (`tag_jobs::is_special_folder`)
+  and tags added (`POST /api/tags/{id}/messages`, `/messages/bulk`) to a message that did not have
+  it are counted per sender address, with its domain, and target (folder name or tag id) in
+  `filter_learning`: at most 50 times per row, none older than 90 days, once per sender per request.
+  Sessions an AI agent acts through (`AccountSession::is_agent`, account id `mcp:…`) are not
+  counted; filters, bulk jobs and sync do not go through these handlers. The answer carries
+  `filter_suggestion` (`key`, `by_domain`, `sender`, `kind`, `target`, `count`) when ≥ 3 times in
+  30 days and ≥ 80 % of the sender's (or, with ≥ 2 senders, the domain's) filings of that kind went
+  there, the domain is not webmail (`is_freemail`), no rule moves/tags there with a From condition
+  all those senders match (`covered`; the ManageSieve script's rules in `SIEVE_SCRIPT` mode), and
+  the key is not dismissed or paused (`filter_suggestion_muted`, 7 days after being shown).
+  Messages from the user's own addresses or moved out of Sent or Drafts are not counted, and a
+  domain of the user's own addresses is never suggested.
+  `GET/PUT /api/filters/suggestions` (`enabled`; off clears the counts),
+  `POST /api/filters/suggestions/dismissed` and `/dismissed/remove` (`key`).
+- **Global search** ([#116](https://github.com/henrikekblad/rave/issues/116),
+  [search.md](search.md)): `GET /api/search/all?q=&limit=` asks each product's own
+  search at once (the handlers of `POST /api/search` without the IMAP server, `GET /api/chat/search`,
+  `GET /api/files/search`, `GET /api/contacts`, `GET /api/tasks` (plus the comments in
+  `task_comments`; items with `list_name`, open before done, title matches first), and a `LIKE` over the title,
+  place and description of the own and the shown other calendars' events), each within 800 ms,
+  and answers `{query, groups: [{kind, status, total, items}]}` in the order mail, chat, files,
+  contacts, calendar, tasks. `status` is `ok`, `off` (Files not enabled, no chat index, a mail-only
+  query for chat), `timeout` or `error`; a slow product never holds up the others. Each group's
+  items are that product's own search items, `limit` (1–10, default 5) per group. In the app it is
+  an overlay (Ctrl/⌘+K, `/`, the rail's search button, the phones' *Search* tab) with the groups,
+  *Show all in …* and quick jumps (chats and folders by name; commands are in the command palette,
+  which the overlay's *Commands* link opens); mail search no longer shows chat hits.
+- **Command palette from any view**: every command of the Ctrl/⌘+P palette works wherever you
+  are; one for another product switches to it and acts once it is on screen (`lib/crossView.ts`:
+  views offer New/Upload with `useViewActions`, `runViewAction` waits for them). New commands for
+  creating things in each product, Files' New and Upload, Settings sections from the settings
+  registry, *Mark all mail as read* (asks first) and *Search everything*; each shows its key in
+  the shortcut set in use and has keywords in every language plus English.
+- **Text inside files** ([search.md](search.md#files)): a Tantivy index per
+  user for Files (`DATA_DIR/<user>/tantivy-files/`, `search::files`) with each live file's name
+  and the text of its current version, read by `search::extract::Extractor` (Rave's readers and the
+  built-in OCR) under the attachment rules. `files::text` reconciles it with the database
+  after every change (the routes' and imports' `FilesChanged`, the hourly maintenance) from the
+  file rows and the index's fast fields, so the reading queue lives in the index (no migration)
+  and a restart resumes it; at start every user with files is reconciled once (the backfill), and
+  one reader for the server works through the queue, a content (SHA-256) read once and its text
+  kept while its blob is. `GET /api/files/search` matches free words in the name or text (name
+  matches first, then by score), `content:` in the text only, `name:` in the name only, and adds
+  `snippet`/`snippet_highlights` to text matches; `GET /api/status` has `search.files_text`
+  (`files`, `pending`).
+- **OCR language order per file** ([search.md](search.md#languages), issue #161): the OCR's
+  languages stay `OCR_LANGS` or the derived list, but which comes first is chosen per file from
+  its content (`ocr::order`, whatlang limited to those languages): a mail's subject and text for
+  its attachments, a PDF's text layer for its scanned pages, else the configured order; then one
+  more reading when the first reading is clearly in another of the languages (also after a
+  mail's text chose the order: the page itself decides). `Ocr::key` keeps the configured list, and a change that
+  only drops or reorders languages reads nothing again (mail and Files).
 
 *In the app*
 
@@ -191,6 +308,15 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
   (`lib/shortcuts/engine.ts`), and drives both the key handler and the `?` list. Keys for what an
   action bar does run that bar's own code (`lib/shortcuts/handlers.ts`), so a key and its button
   behave the same, Undo included.
+- **Your own keys** ([keyboard-shortcuts.md](keyboard-shortcuts.md#your-own-keys), issue #39):
+  single keys changed on top of a set, per set, in `user_meta` (`display.shortcuts.<set>`, JSON
+  action → keys; no migration). `PUT /api/settings/display` takes `shortcut_overrides`
+  (`preset`, `actions` with keys or null for the set's own, `reset`) and changes only the actions
+  given, so two devices merge; `GET` gives `keyboard_shortcut_overrides`. The server checks shape
+  and size only; the app keeps actions it knows (`parseShortcutOverrides`). Recording, reserved
+  keys and conflicts (same key, or a single key that starts another action's sequence) are in
+  `lib/shortcuts/customize.ts`; everything that handles or shows a key reads
+  `useShortcutBindings`/`currentShortcutBindings`.
 - **Unread count on the app icon on Linux**: Chrome ignores web app badges there;
   [`contrib/linux-badge`](../contrib/linux-badge) shows it on the icon in Dash to Panel, Dash to
   Dock, Plank or KDE. It asks Rave with an app token (`--rave`), or counts over IMAP (IDLE) itself.
@@ -240,12 +366,25 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
   signed in; the share waits through a login and the files are deleted once attached, or after 30
   minutes if never picked up. Without the service worker the server answers `/share-target` itself:
   a link or text still arrives, files are asked for again.
-- **Phone layout**: rows with letter avatars and three lines (sender, subject, preview); pull down to
+- **Phone layout**: rows with letter avatars and three lines (sender, subject, preview), in either
+  density (`messageRowHeight` and the compact row are desktop only); pull down to
   check the folder on the server; the folder tree as a drawer over the list; search behind a button
   in the top bar; a one-line reading header; 44 px touch targets; a tapped message is marked read at
   once. The bottom tab bar only appears when it has more than one tab. The reading header has a
   trash button (with *Undo*); the floating button writes mail in the mail view, creates an event in
   the calendar and is hidden in contacts and settings. The logo goes to the inbox.
+- **Mail list rows** (`MessageListItem`, `ConversationSubRow`): compact rows read
+  `Subject [tags] — snippet` after the sender, the sender column takes a share of the row
+  (`clamp(6rem,22%,12rem)`); in compact and comfortable rows the snippet hides below a 24rem
+  subject area (container query), so on a narrow list the subject gets the whole line.
+  Unread rows have sender, subject and date in bold in the full text colour; read rows sit on
+  `bg-muted` with softer text, in compact and comfortable rows alike. The date column uses
+  `formatCompactListDate` (time today, day and month this year, the short date before; it follows
+  the date format setting; the full date and time are its tooltip), right-aligned with tabular figures, so it no longer jumps between
+  "11:52 PM" and "Dec 16 3:25 AM"; reminder and snooze notes keep their own text. Comfortable rows
+  put the star and the unread dot in the left column with the checkbox. Tags sit inline everywhere
+  (on phones after the preview, truncated), so `messageRowHeight` no longer takes the tags and a
+  tagged row is no taller.
 - **Swipe actions** (phones): swipe a message row right or left to act on it. The row follows the
   finger over a coloured strip with the action; past about 40% of the width letting go performs it
   (with a short vibration where the phone supports it), less springs back. Settings → Mobile →
@@ -285,7 +424,9 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
   device) or off (an opened message takes the list's place, with a back arrow and Escape); the list
   pane button turns it off and back on. *Conversation view* can be turned off to list every message
   on its own row (`threads=false` on the list endpoint). *Mark as read* when opened, after 2/5/10
-  seconds, or never; moving on before then leaves the message unread. Phones keep their own
+  seconds, or never; moving on before then leaves the message unread. *When opened* is at once for
+  a message picked (click, Enter, search hit, link) and 1.5 s for one stepped to with `j`/`k` or the
+  arrows (or the next one after a delete or archive) on computers. Phones keep their own
   layout.
 - **Translations** (use-intl, ICU MessageFormat): one messages file per language
   (`frontend/src/messages/en.json` and `sv.json`), with typed keys and a test that every language has
@@ -392,6 +533,20 @@ branch (search index, sync, sessions, UI and ports of oxi fixes), and two securi
   come from `GET /api/messages/{folder}/{uid}/thread` (cache only: no IMAP, no `\Seen`, no
   body-cache "opened" time), so expanding marks nothing read. Sub-rows are not bulk-selectable,
   draggable or swipeable.
+- **Selected conversation rows act on the whole conversation**: `useBulkActions` resolves the
+  selected rows with `POST /api/messages/{folder}/conversations` (`uids`, the list's `list` query
+  string) before delete, archive, move, junk, read/unread and snooze. The server
+  groups as the list does (`db::messages::conversation_uids_in`, `thread_id` within the folder and
+  the list's filters) and returns the rows' UIDs gone from the cache as `missing`, which the web
+  app counts as skipped and answers by loading the list again. Star, tags and mute keep the row's
+  message. `POST /api/messages/move/bulk` also reports as `failed_uids` the UIDs the cache still
+  had but the server's `COPYUID` left out (gone on the server), dropping their rows.
+  The mbox export of selected conversation rows sends them as `{"kind":"threads","messages":[…]}`:
+  the server takes each row's conversation across folders (`thread_members`, as the reading
+  pane's `thread` export), each message once, so a conversation's replies in Sent come along.
+- **mbox export links in the Android app**: the download link (`GET /api/export/mbox/{token}`)
+  can be followed up to three times within its minute: the app's WebView requests it, drops the
+  response on seeing a download, and the app fetches the link again to save it in Downloads.
 - **Conversations in search results**: when the open message is not a hit (a jump in the thread
   view), `SearchResults` lists its conversation under the hit last open (`cameFrom`; else the
   conversation's newest hit, by thread membership: the open message's `thread` matched against

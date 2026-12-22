@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   Bell,
@@ -11,17 +11,23 @@ import {
   Clock,
   Copy,
   CornerUpLeft,
+  Download,
   FileCode,
+  FilePlus2,
+  FolderInput,
+  Image as ImageIcon,
   Forward,
   Link as LinkIcon,
   MailOpen,
   MessageSquareText,
   MoreVertical,
+  NotebookPen,
   Pencil,
   SmilePlus,
   Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Sheet } from "@/components/ui/Sheet";
 import { DateTimeField } from "@/components/calendar/DateTimeField";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/snooze";
 import { reminderTime, type ReminderPick } from "@/lib/chatActions";
@@ -33,6 +39,7 @@ import { ReactionPicker } from "./MessageReactions";
 
 /** What the user can do to a message here (null: not offered). */
 export interface MessageHandlers {
+  select?: () => void;
   react: ((key: string) => void) | null;
   thread: (() => void) | null;
   reply: (() => void) | null;
@@ -50,6 +57,16 @@ export interface MessageHandlers {
   copyText: (() => void) | null;
   /** The event's JSON ("View source"). */
   viewSource?: (() => void) | null;
+  /** A file or picture: a copy in My files (Files on). */
+  saveToFiles?: (() => void) | null;
+  /** A file or picture: download it under its name. */
+  saveAs?: (() => void) | null;
+  /** A picture: on the clipboard. */
+  copyImage?: (() => void) | null;
+  /** Save as note: a new note in the Notes Inbox (Notes on). */
+  saveAsNote?: (() => void) | null;
+  /** Add to note…: pick a note, the message goes at its end (Notes on). */
+  addToNote?: (() => void) | null;
 }
 
 /** The menu's shortcuts (active while the message is hovered or focused), as shown beside each entry. */
@@ -142,9 +159,35 @@ function ReminderChoices({ onPick }: { onPick: (at: Date) => void }) {
   );
 }
 
+/**
+ * A place in the message for its toolbar (a snippet's header, beside its own buttons): the row
+ * gives the toolbar, the place shows it and says so (`claim`), and the row then has no floating one.
+ */
+export const ToolbarSlot = createContext<{ toolbar: ReactNode; claim: (on: boolean) => void } | null>(null);
+
+/** The message's toolbar for a place of its own (null outside a message row), claimed while shown. */
+export function useToolbarSlot(): ReactNode {
+  const slot = useContext(ToolbarSlot);
+  const claim = slot?.claim;
+  useLayoutEffect(() => {
+    if (!claim) return;
+    claim(true);
+    return () => claim(false);
+  }, [claim]);
+  return slot?.toolbar ?? null;
+}
+
+/** A request to open a message's ⋮ menu from elsewhere: `n` counts requests, `at` is where. */
+export interface MenuRequest {
+  n: number;
+  at?: { x: number; y: number };
+}
+
 /** The ⋮ menu's entries (also the phone's long-press sheet, below its quick actions). */
 function MoreItems({ h, close }: { h: MessageHandlers; close: () => void }) {
   const t = useTranslations("chat");
+  const ti = useTranslations("imageMenu");
+  const tn = useTranslations("notes.capture");
   const [reminders, setReminders] = useState(false);
   const run = (f: (() => void) | null) => () => {
     close();
@@ -184,6 +227,13 @@ function MoreItems({ h, close }: { h: MessageHandlers; close: () => void }) {
         />
       )}
       {h.follow && <MenuItem icon={<Bell className="size-4" />} label={t("followThread")} onClick={run(h.follow)} testId="chat-menu-follow" />}
+      {(h.saveAsNote || h.addToNote) && <div className="my-1 border-t border-border" />}
+      {h.saveAsNote && <MenuItem icon={<NotebookPen className="size-4" />} label={tn("saveAsNote")} onClick={run(h.saveAsNote)} testId="chat-menu-save-as-note" />}
+      {h.addToNote && <MenuItem icon={<FilePlus2 className="size-4" />} label={tn("addToNote")} onClick={run(h.addToNote)} testId="chat-menu-add-to-note" />}
+      {(h.saveToFiles || h.saveAs || h.copyImage) && <div className="my-1 border-t border-border" />}
+      {h.saveToFiles && <MenuItem icon={<FolderInput className="size-4" />} label={ti("saveToFiles")} onClick={run(h.saveToFiles)} testId="chat-menu-save-to-files" />}
+      {h.saveAs && <MenuItem icon={<Download className="size-4" />} label={ti("saveAs")} onClick={run(h.saveAs)} testId="chat-menu-save-as" />}
+      {h.copyImage && <MenuItem icon={<ImageIcon className="size-4" />} label={ti("copyImage")} onClick={run(h.copyImage)} testId="chat-menu-copy-image" />}
       <div className="my-1 border-t border-border" />
       {h.copyLink && <MenuItem icon={<LinkIcon className="size-4" />} label={t("copyLink")} shortcut={SHORTCUT_LABELS.copyLink} onClick={run(h.copyLink)} testId="chat-menu-copy-link" />}
       {h.copyMatrixLink && (
@@ -191,6 +241,7 @@ function MoreItems({ h, close }: { h: MessageHandlers; close: () => void }) {
       )}
       {h.copyText && <MenuItem icon={<Copy className="size-4" />} label={t("copyText")} shortcut={SHORTCUT_LABELS.copyText} onClick={run(h.copyText)} testId="chat-menu-copy-text" />}
       {h.viewSource && <MenuItem icon={<FileCode className="size-4" />} label={t("viewSource")} onClick={run(h.viewSource)} testId="chat-menu-view-source" />}
+      {h.select && <MenuItem icon={<CheckCircle2 className="size-4" />} label={t("selectMessages")} onClick={run(h.select)} testId="chat-menu-select" />}
       {h.remove && (
         <>
           <div className="my-1 border-t border-border" />
@@ -202,13 +253,29 @@ function MoreItems({ h, close }: { h: MessageHandlers; close: () => void }) {
 }
 
 /** A menu floating at a button (in the window, above it when there is no room below). */
-function FloatingMenu({ anchor, onClose, children }: { anchor: React.RefObject<HTMLElement | null>; onClose: () => void; children: ReactNode }) {
+function FloatingMenu({
+  anchor,
+  at = null,
+  onClose,
+  children,
+}: {
+  anchor: React.RefObject<HTMLElement | null>;
+  /** A point to open at instead of the button (a right-click). */
+  at?: { x: number; y: number } | null;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  // The button, or a point as a rectangle of no size.
+  const rect = useCallback(
+    () => (at ? { left: at.x, right: at.x, top: at.y, bottom: at.y } : anchor.current?.getBoundingClientRect()),
+    [at, anchor],
+  );
   const t = useTranslations("chat");
   const root = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   useLayoutEffect(() => {
     const place = () => {
-      const r = anchor.current?.getBoundingClientRect();
+      const r = rect();
       if (!r) return;
       const width = 280;
       const below = window.innerHeight - r.bottom - 8;
@@ -218,18 +285,19 @@ function FloatingMenu({ anchor, onClose, children }: { anchor: React.RefObject<H
       // Above the button: by the menu's own height (measured once shown), not its largest.
       const height = Math.min(root.current?.offsetHeight || maxHeight, maxHeight);
       setPos({
-        left: Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8)),
+        // At a point the menu opens to its right, at the button it ends at the button's right edge.
+        left: Math.max(8, Math.min(at ? r.left : r.right - width, window.innerWidth - width - 8)),
         top: down ? r.bottom + 4 : Math.max(8, r.top - 4 - height),
         maxHeight,
       });
     };
     place();
-  }, [anchor]);
+  }, [rect, at]);
   // Once shown, its height is known: placed again (it only matters above the button).
   const shown = pos !== null;
   useLayoutEffect(() => {
     if (!shown) return;
-    const r = anchor.current?.getBoundingClientRect();
+    const r = rect();
     const h = root.current?.offsetHeight;
     if (!r || !h) return;
     setPos((p) => {
@@ -237,7 +305,7 @@ function FloatingMenu({ anchor, onClose, children }: { anchor: React.RefObject<H
       const top = Math.max(8, r.top - 4 - Math.min(h, p.maxHeight));
       return top === p.top ? p : { ...p, top };
     });
-  }, [shown, anchor]);
+  }, [shown, rect]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -302,10 +370,33 @@ function ToolbarButton({ label, onClick, children, testId, btnRef }: { label: st
  * Slack's message toolbar, on hover (or focus) on a computer: add a reaction, answer in a thread
  * (a plain answer where the network has no threads), forward, make a task, and ⋮ for the rest.
  */
-export function MessageToolbar({ h, features, open }: { h: MessageHandlers; features: RoomFeatures | null | undefined; open: boolean }) {
+export function MessageToolbar({
+  h,
+  features,
+  open,
+  menuRequest = null,
+  inline = false,
+}: {
+  h: MessageHandlers;
+  features: RoomFeatures | null | undefined;
+  open: boolean;
+  /** Raised to open the ⋮ menu from elsewhere (a right-click on a picture), at its point. */
+  menuRequest?: MenuRequest | null;
+  /** In a row of the message's own (a snippet's header), not floating over its corner. */
+  inline?: boolean;
+}) {
   const t = useTranslations("chat");
   const [picking, setPicking] = useState(false);
   const [menu, setMenu] = useState(false);
+  const [seenRequest, setSeenRequest] = useState(menuRequest);
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  if (menuRequest !== seenRequest) {
+    setSeenRequest(menuRequest);
+    if (menuRequest) {
+      setMenuAt(menuRequest.at ?? null);
+      setMenu(true);
+    }
+  }
   const smile = useRef<HTMLButtonElement>(null);
   const more = useRef<HTMLButtonElement>(null);
   const sticky = picking || menu;
@@ -318,7 +409,9 @@ export function MessageToolbar({ h, features, open }: { h: MessageHandlers; feat
       aria-label={t("messageActions")}
       data-testid="chat-message-toolbar"
       className={cn(
-        "absolute -top-4 right-2 z-10 items-center gap-0.5 rounded-lg border border-border bg-popover p-0.5 shadow-md",
+        "z-10 items-center gap-0.5",
+        // In a snippet's header: its buttons as small as the header's own, so the row keeps its height.
+        inline ? "shrink-0 [&_button]:size-7" : "absolute -top-4 right-2 rounded-lg border border-border bg-popover p-0.5 shadow-md",
         open || sticky ? "flex" : "hidden group-focus-within:flex group-hover:flex",
       )}
     >
@@ -347,7 +440,7 @@ export function MessageToolbar({ h, features, open }: { h: MessageHandlers; feat
           <Pencil className="size-4" />
         </ToolbarButton>
       )}
-      <ToolbarButton label={t("moreActions")} onClick={() => setMenu((o) => !o)} testId="chat-action-more" btnRef={more}>
+      <ToolbarButton label={t("moreActions")} onClick={() => (setMenuAt(null), setMenu((o) => !o))} testId="chat-action-more" btnRef={more}>
         <MoreVertical className="size-4" />
       </ToolbarButton>
       {picking && h.react && (
@@ -362,7 +455,7 @@ export function MessageToolbar({ h, features, open }: { h: MessageHandlers; feat
         />
       )}
       {menu && (
-        <FloatingMenu anchor={more} onClose={() => setMenu(false)}>
+        <FloatingMenu anchor={more} at={menuAt} onClose={() => setMenu(false)}>
           <MoreItems h={menuHandlers} close={() => setMenu(false)} />
         </FloatingMenu>
       )}
@@ -377,30 +470,27 @@ const QUICK = ["\u{1F44D}", "❤️", "\u{1F602}", "\u{1F62E}", "\u{1F622}", "\u
 export function MessageActionSheet({ h, features, allowed, onClose }: { h: MessageHandlers; features: RoomFeatures | null | undefined; allowed: string[] | null; onClose: () => void }) {
   const t = useTranslations("chat");
   const [picking, setPicking] = useState(false);
-  const smile = useRef<HTMLButtonElement>(null);
+  // The emoji picker opens over the screen's bottom edge, where the sheet was:
+  // the sheet steps aside for it (a modal sheet would keep focus from its search).
+  const pickerAnchor = useRef<HTMLDivElement>(null);
   const quick = (allowed ?? QUICK).slice(0, 6);
   const run = (f: (() => void) | null) => () => {
     onClose();
     f?.();
   };
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  if (typeof document === "undefined") return null;
-  return createPortal(
+  return (
     <>
-      <div className="fixed inset-0 z-[60] bg-black/40" onClick={onClose} aria-hidden data-testid="chat-sheet-overlay" />
-      <div
-        role="menu"
-        aria-label={t("messageActions")}
-        data-testid="chat-message-sheet"
-        className="fixed inset-x-0 bottom-0 z-[61] max-h-[85vh] overflow-y-auto rounded-t-2xl border border-border bg-popover pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl"
+      <Sheet
+        open={!picking}
+        onClose={onClose}
+        title={t("messageActions")}
+        testId="chat-message-sheet"
+        overlayTestId="chat-sheet-overlay"
+        className="z-[61]"
+        overlayClassName="z-[60]"
       >
-        <div className="mx-auto my-2 h-1 w-10 rounded-full bg-muted-foreground/30" aria-hidden />
         {h.react && (
-          <div className="flex items-center justify-between gap-1 px-3 pb-2">
+          <div role="group" aria-label={t("addReaction")} className="flex items-center justify-between gap-1 px-3 pb-2">
             {quick.map((k) => (
               <button key={k} type="button" onClick={run(() => h.react?.(k))} className="flex size-11 items-center justify-center rounded-full bg-muted text-xl" data-testid="chat-sheet-quick">
                 {k}
@@ -408,7 +498,6 @@ export function MessageActionSheet({ h, features, allowed, onClose }: { h: Messa
             ))}
             {!allowed && (
               <button
-                ref={smile}
                 type="button"
                 aria-label={t("addReaction")}
                 onClick={() => setPicking(true)}
@@ -419,26 +508,32 @@ export function MessageActionSheet({ h, features, allowed, onClose }: { h: Messa
             )}
           </div>
         )}
-        <div className="border-t border-border py-1">
+        <div role="menu" aria-label={t("messageActions")} className="border-t border-border py-1">
           {h.thread && <MenuItem icon={<MessageSquareText className="size-4" />} label={t("replyInThread")} onClick={run(h.thread)} testId="chat-sheet-thread" />}
           {h.forward && <MenuItem icon={<Forward className="size-4" />} label={t("forward")} onClick={run(h.forward)} testId="chat-sheet-forward" />}
           {h.task && <MenuItem icon={<CheckCircle2 className="size-4" />} label={t("makeTask")} onClick={run(h.task)} testId="chat-sheet-task" />}
           <MoreItems h={h} close={onClose} />
         </div>
-      </div>
-      {picking && h.react && (
-        <ReactionPicker
-          features={features}
-          anchor={smile}
-          onPick={(k) => {
-            setPicking(false);
-            onClose();
-            h.react?.(k);
-          }}
-          onClose={() => setPicking(false)}
-        />
+      </Sheet>
+      {picking && h.react && typeof document !== "undefined" && (
+        <>
+          {createPortal(
+            <div ref={pickerAnchor} aria-hidden className="pointer-events-none fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 size-0" />,
+            document.body,
+          )}
+          <ReactionPicker
+            features={features}
+            anchor={pickerAnchor}
+            onPick={(k) => {
+              setPicking(false);
+              onClose();
+              h.react?.(k);
+            }}
+            // Back to the sheet.
+            onClose={() => setPicking(false)}
+          />
+        </>
       )}
-    </>,
-    document.body,
+    </>
   );
 }

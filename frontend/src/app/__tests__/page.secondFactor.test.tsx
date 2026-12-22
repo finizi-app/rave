@@ -11,7 +11,7 @@ const { apiPost, push, answerSecondFactor } = vi.hoisted(() => ({
   answerSecondFactor: vi.fn(),
 }));
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), push }) }));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), push }), useSearchParams: () => new URLSearchParams(window.location.search) }));
 vi.mock("@/lib/api", () => ({
   apiPost,
   apiGet: vi.fn(async () => ({ capabilities: [] })),

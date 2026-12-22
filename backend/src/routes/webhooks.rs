@@ -5,7 +5,8 @@
 //! - `POST /api/webhooks` `{name, url, events[], options?, token_id?}`: make
 //!   one (needs a recent re-authentication); the secret is in this response only.
 //! - `PATCH /api/webhooks/{id}` `{name?, url?, events?, options?, enabled?,
-//!   token_id?}`: a new URL, more events, wider chat options or turning it
+//!   token_id?}`: a new URL, more events, wider chat options, more mail
+//!   folders (`options.mail_folders`, `mail_folder_list`) or turning it
 //!   on need a recent re-authentication; narrowing does not.
 //! - `POST /api/webhooks/{id}/secret` `{grace?}`: a new secret (shown once);
 //!   with `grace` (default) the old one also signs for a day.
@@ -232,7 +233,7 @@ pub async fn create(
         check_token(&server_db, &session.user_hash, t, &scopes).await?;
     }
     // A stolen session must not set up a silent, lasting feed.
-    if !admin.recently_authenticated(&session.account_id) {
+    if !admin.session_recently_authenticated(&session) {
         return Ok(reauth());
     }
     let id = hooks::new_hook_id();
@@ -266,6 +267,7 @@ pub async fn create(
         if added {
             // Only mail that arrives from now on (docs/webhooks.md, Events).
             db::webhooks::set_mail_baseline(c, &row.id, db::webhooks::inbox_baseline(c)?)?;
+            db::webhooks::set_mail_since(c, &row.id, row.created_at)?;
         }
         Ok(added)
     })
@@ -339,10 +341,22 @@ pub async fn update(
         h.scopes = scopes;
         changes.insert("events".into(), json!(h.events));
     }
+    let mut more_folders = false;
     if let Some(options) = req.options.clone() {
         let options = options.normalized().map_err(AppError::BadRequest)?;
-        if HookOptions::parse(&old.options).widened_by(&options) {
+        let before = HookOptions::parse(&old.options);
+        if before.widened_by(&options) {
             widens = true;
+        }
+        if options.mail_folders != before.mail_folders || options.mail_folder_list != before.mail_folder_list {
+            // Which of the picked folders "All folders" leaves out, by their flags.
+            let folders = db::pool::with_user_db(&pool, &user, db::folders::get_all_folders).await.map_err(db_error)?;
+            let excluded = |name: &str| {
+                let flags = folders.iter().find(|f| f.name == name).map_or("", |f| f.flags.as_str());
+                hooks::folders::excluded_from_all(name, flags)
+            };
+            more_folders = before.folders_widened_by(&options, excluded);
+            widens |= more_folders;
         }
         h.options = serde_json::to_string(&options).unwrap_or_else(|_| "{}".into());
         changes.insert("options".into(), json!(options));
@@ -367,7 +381,7 @@ pub async fn update(
         h.enabled = enabled;
         changes.insert("enabled".into(), json!(enabled));
     }
-    if widens && !admin.recently_authenticated(&session.account_id) {
+    if widens && !admin.session_recently_authenticated(&session) {
         return Ok(reauth());
     }
     h.updated_at = now();
@@ -376,10 +390,15 @@ pub async fn update(
     let rebase = h.enabled
         && h.has_event(hooks::EVENT_MAIL)
         && (!old.enabled || !old.has_event(hooks::EVENT_MAIL));
+    // Mail filed into folders the hook did not cover before is not news either.
+    let rebase_folders = h.enabled && h.has_event(hooks::EVENT_MAIL) && (rebase || more_folders);
     let saved = db::pool::with_user_db(&pool, &user, move |c| {
         let saved = db::webhooks::save(c, &row)?;
         if saved && rebase {
             db::webhooks::set_mail_baseline(c, &row.id, db::webhooks::inbox_baseline(c)?)?;
+        }
+        if saved && rebase_folders {
+            db::webhooks::set_mail_since(c, &row.id, row.updated_at)?;
         }
         Ok(saved)
     })
@@ -415,7 +434,7 @@ pub async fn rotate_secret(
     let svc = service()?;
     let user = session.user_hash.clone();
     let mut h = load(&pool, &user, &id).await?;
-    if !admin.recently_authenticated(&session.account_id) {
+    if !admin.session_recently_authenticated(&session) {
         return Ok(reauth());
     }
     let grace = body.map(|Json(b)| b).unwrap_or_default().grace.unwrap_or(true);
@@ -514,4 +533,25 @@ pub async fn remove(
     tracing::info!(hook = %id, "Webhook deleted");
     audit(&pool, &user, &id, &h.name, json!({ "action": "deleted" })).await;
     Ok(Json(json!({ "deleted": true })).into_response())
+}
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, post, patch};
+
+    Routes::new()
+        .route("/webhooks", get(list).post(create))
+        .demo_hidden()
+        .route("/webhooks/{id}", patch(update).delete(remove))
+        .demo_hidden()
+        .route("/webhooks/{id}/secret", post(rotate_secret))
+        .demo_hidden()
+        .route("/webhooks/{id}/test", post(test))
+        .demo_hidden()
+        .route("/webhooks/{id}/deliveries", get(deliveries))
+        .demo_hidden()
+        .route("/webhooks/{id}/deliveries/{event_id}/redeliver", post(redeliver))
+        .demo_hidden()
+        .authed()
 }

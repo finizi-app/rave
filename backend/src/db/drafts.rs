@@ -98,6 +98,26 @@ pub fn mcp_token_of(conn: &Connection, uuid: &str) -> Result<Option<String>, Str
         .map_err(|e| format!("Failed to read draft_staging: {e}"))
 }
 
+/// Rave's drafts at these UIDs of the Drafts folder: (uid, draft id, made by
+/// an AI agent). UIDs without a staging row (drafts from other mail apps)
+/// are left out.
+pub fn drafts_at_uids(conn: &Connection, uids: &[u32]) -> Result<Vec<(u32, String, bool)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT uuid, mcp_token_id IS NOT NULL FROM draft_staging WHERE imap_uid = ?1")
+        .map_err(|e| format!("Failed to prepare drafts_at_uids: {e}"))?;
+    let mut out = Vec::new();
+    for &uid in uids {
+        let rows = stmt
+            .query_map(params![uid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+            .map_err(|e| format!("Failed to read draft_staging: {e}"))?;
+        for row in rows {
+            let (id, agent) = row.map_err(|e| format!("Failed to read draft_staging: {e}"))?;
+            out.push((uid, id, agent));
+        }
+    }
+    Ok(out)
+}
+
 /// Delete a staging record. Cascades to draft_attachments.
 pub fn delete_staging(conn: &Connection, uuid: &str) -> Result<bool, String> {
     let n = conn
@@ -116,8 +136,10 @@ pub fn add_draft_attachment(
     size: i64,
     file_path: &str,
 ) -> Result<(), String> {
-    // Ensure staging row exists so the FK doesn't fail.
-    upsert_staging(conn, draft_uuid, None, None)?;
+    // Ensure staging row exists so the FK doesn't fail; an existing row
+    // keeps its UID (the draft is still there in Drafts).
+    conn.execute("INSERT INTO draft_staging (uuid) VALUES (?1) ON CONFLICT(uuid) DO NOTHING", params![draft_uuid])
+        .map_err(|e| format!("Failed to add draft_staging: {e}"))?;
     conn.execute(
         "INSERT INTO draft_attachments (id, draft_uuid, filename, content_type, size, file_path)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -184,6 +206,19 @@ mod tests {
     }
 
     #[test]
+    fn drafts_are_found_by_uid() {
+        let conn = open_test_db();
+        upsert_staging(&conn, "users", Some(3), None).unwrap();
+        upsert_staging(&conn, "agents", Some(4), None).unwrap();
+        set_mcp_token(&conn, "agents", "tok").unwrap();
+        upsert_staging(&conn, "unsaved", None, None).unwrap();
+        assert_eq!(
+            drafts_at_uids(&conn, &[3, 4, 5]).unwrap(),
+            vec![(3, "users".to_string(), false), (4, "agents".to_string(), true)]
+        );
+    }
+
+    #[test]
     fn test_delete_staging() {
         let conn = open_test_db();
         upsert_staging(&conn, "uuid-1", Some(1), None).unwrap();
@@ -199,6 +234,15 @@ mod tests {
         assert_eq!(get_draft_attachments(&conn, "uuid-1").unwrap().len(), 1);
         delete_staging(&conn, "uuid-1").unwrap();
         assert!(get_draft_attachments(&conn, "uuid-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_attachment_keeps_the_drafts_uid() {
+        let conn = open_test_db();
+        upsert_staging(&conn, "uuid-1", Some(42), Some("<reply@example.com>")).unwrap();
+        add_draft_attachment(&conn, "att-1", "uuid-1", "file.pdf", "application/pdf", 100, "/path").unwrap();
+        let s = get_staging(&conn, "uuid-1").unwrap().unwrap();
+        assert_eq!((s.imap_uid, s.reply_message_id.as_deref()), (Some(42), Some("<reply@example.com>")));
     }
 
     #[test]

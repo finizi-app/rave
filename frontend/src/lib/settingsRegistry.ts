@@ -26,14 +26,18 @@ export type SettingsTabId =
   | "filters"
   | "vacation"
   | "calendars"
+  | "contacts"
   | "chat"
+  | "notes"
   | "signin"
   | "security"
   | "agents"
   | "webhooks"
   | "pgp"
   | "status"
+  | "activity"
   | "users"
+  | "sso"
   | "about";
 
 /**
@@ -43,9 +47,12 @@ export type SettingsTabId =
 /** "browser": not in the Android app (it has settings of its own there). */
 /** "chat": chat is set up on this server (GET /api/chat/state). */
 /** "webhooks": outgoing webhooks are on (not in the demo, nor with WEBHOOKS_ENABLED=false). */
-export type SettingsRequirement = "pgp" | "password_change" | "fetch_accounts" | "identity_smtp" | "admin" | "browser" | "mcp" | "chat" | "webhooks";
+/** "files_webdav": Files over WebDAV (FILES_ENABLED, not in the demo). */
+/** "calendar_dav": Rave's calendars over CalDAV (CALDAV_SERVER_ENABLED, not in the demo). */
+/** "notebook": Notes (NOTES_ENABLED, not in the demo). */
+export type SettingsRequirement = "pgp" | "password_change" | "fetch_accounts" | "identity_smtp" | "admin" | "browser" | "mcp" | "chat" | "webhooks" | "files_webdav" | "calendar_dav" | "notebook";
 
-export type SettingsGroupId = "myAccount" | "general" | "mail" | "calendar" | "chat" | "server" | "admin" | "help";
+export type SettingsGroupId = "myAccount" | "general" | "mail" | "calendar" | "contacts" | "chat" | "notes" | "server" | "admin" | "help";
 
 export interface SettingsTab {
   id: SettingsTabId;
@@ -98,19 +105,33 @@ const GROUPS: { id: SettingsGroupId; tabs: TabDef[] }[] = [
     tabs: [{ id: "calendars" }],
   },
   {
+    // How contacts are compared (duplicates); their address books are under Accounts.
+    id: "contacts",
+    tabs: [{ id: "contacts" }],
+  },
+  {
     // Only where the server has chat (Matrix and its bridges).
     id: "chat",
     tabs: [{ id: "chat", requires: "chat" }],
   },
   {
-    // About the install, not about you.
+    // Notes: importing from Trilium and exporting as Markdown (only where Notes are on).
+    id: "notes",
+    tabs: [{ id: "notes", requires: "notebook" }],
+  },
+  {
+    // About the install, not about you; and the Activity log of what Rave
+    // did on your behalf (each user sees only their own).
     id: "server",
-    tabs: [{ id: "status" }],
+    tabs: [{ id: "status" }, { id: "activity" }],
   },
   {
     // Only for administrators (RAVE_ADMINS) on a server with a user directory.
     id: "admin",
-    tabs: [{ id: "users", requires: "admin" }],
+    tabs: [
+      { id: "users", requires: "admin" },
+      { id: "sso", requires: "admin" },
+    ],
   },
   {
     // About Rave itself: version, docs, where to report, credits. Last, for everyone.
@@ -185,6 +206,7 @@ export const SETTINGS_INDEX: IndexDef[] = [
   // Appearance
   { tab: "appearance", id: "setting-theme", key: "theme" },
   { tab: "appearance", id: "setting-palette", key: "palette" },
+  { tab: "appearance", id: "setting-text-contrast", key: "textContrast" },
   { tab: "appearance", id: "setting-density", key: "density" },
   { tab: "appearance", id: "setting-reading-buttons", key: "readingButtons" },
   { tab: "appearance", id: "setting-animations", key: "animations" },
@@ -195,6 +217,7 @@ export const SETTINGS_INDEX: IndexDef[] = [
   { tab: "reading", id: "setting-conversation-view", key: "conversationView" },
   { tab: "reading", id: "setting-archive-by-year", key: "archiveByYear" },
   { tab: "reading", id: "setting-inbox-by-account", key: "inboxByAccount" },
+  { tab: "reading", id: "setting-account-dots", key: "accountDots" },
   { tab: "reading", id: "setting-darken-light-emails", key: "darkenLightEmails" },
   { tab: "reading", id: "setting-mark-read", key: "markRead" },
   { tab: "reading", id: "setting-after-delete", key: "afterDelete" },
@@ -217,11 +240,13 @@ export const SETTINGS_INDEX: IndexDef[] = [
   { tab: "notifications", id: "setting-notifications", key: "notifications" },
   { tab: "notifications", id: "setting-notifications-this-device", key: "notificationsThisDevice", requires: "browser" },
   { tab: "notifications", id: "setting-notification-sound", key: "notificationSound" },
+  { tab: "notifications", id: "setting-notification-pictures", key: "notificationPictures" },
   { tab: "notifications", id: "setting-notify-folders", key: "notifyFolders" },
   { tab: "notifications", id: "setting-quiet-hours", key: "quietHours" },
   { tab: "notifications", id: "setting-test-notification", key: "testNotification" },
   // Reading (keyboard)
   { tab: "reading", id: "setting-shortcut-set", key: "shortcutSet" },
+  { tab: "reading", id: "setting-shortcut-keys", key: "shortcutKeys" },
   { tab: "reading", id: "setting-shortcuts", key: "shortcuts" },
   // Accounts
   { tab: "accounts", id: "setting-accounts-overview", key: "accountsOverview" },
@@ -230,6 +255,7 @@ export const SETTINGS_INDEX: IndexDef[] = [
   { tab: "accounts", id: "setting-accounts-overview", key: "replyTo" },
   { tab: "accounts", id: "setting-accounts-overview", key: "sendThrough", requires: "identity_smtp" },
   { tab: "accounts", id: "setting-mailbox", key: "mailbox" },
+  { tab: "accounts", id: "setting-auto-empty", key: "autoEmpty" },
   { tab: "accounts", id: "setting-connected-accounts", key: "connectedAccounts" },
   { tab: "accounts", id: "setting-connected-accounts", key: "addAccount" },
   { tab: "accounts", id: "setting-connected-accounts", key: "otherAccounts", requires: "fetch_accounts" },
@@ -243,15 +269,22 @@ export const SETTINGS_INDEX: IndexDef[] = [
   { tab: "tags", id: "setting-tags", key: "tagsSidebar" },
   { tab: "tags", id: "setting-archive-as-tags", key: "archiveAsTags" },
   { tab: "filters", id: "setting-filters", key: "filters" },
+  { tab: "filters", id: "setting-filter-suggestions", key: "filterSuggestions" },
   { tab: "vacation", id: "setting-vacation", key: "vacation" },
   // Calendar
   { tab: "calendars", id: "setting-week-start", key: "weekStart" },
   { tab: "calendars", id: "setting-week-numbers", key: "weekNumbers" },
+  { tab: "calendars", id: "setting-calendar-tasks", key: "calendarTasks" },
+  // Contacts
+  { tab: "contacts", id: "setting-phone-country", key: "phoneCountry" },
   // Chat
+  { tab: "notes", id: "setting-notes-import", key: "notesImport", requires: "notebook" },
+  { tab: "notes", id: "setting-notes-export", key: "notesExport", requires: "notebook" },
   { tab: "chat", id: "setting-chat", key: "chat", requires: "chat" },
   { tab: "chat", id: "setting-chat-networks", key: "chatNetworks", requires: "chat" },
   { tab: "chat", id: "setting-chat-layout", key: "chatLayout", requires: "chat" },
   { tab: "chat", id: "setting-chat-typing", key: "chatTyping", requires: "chat" },
+  { tab: "chat", id: "setting-chat-status-updates", key: "chatStatusUpdates", requires: "chat" },
   { tab: "chat", id: "setting-chat-notifications", key: "chatNotifications", requires: "chat" },
   { tab: "chat", id: "setting-chat-search", key: "chatSearch", requires: "chat" },
   { tab: "chat", id: "setting-chat-keep-deleted", key: "chatKeepDeleted", requires: "chat" },
@@ -265,6 +298,8 @@ export const SETTINGS_INDEX: IndexDef[] = [
   { tab: "security", id: "setting-sessions", key: "sessions" },
   { tab: "security", id: "setting-push-devices", key: "pushDevices" },
   { tab: "security", id: "setting-app-tokens", key: "appTokens" },
+  { tab: "security", id: "setting-files-webdav", key: "filesWebdav", requires: "files_webdav" },
+  { tab: "security", id: "setting-calendar-dav", key: "calendarDav", requires: "calendar_dav" },
   { tab: "agents", id: "setting-mcp", key: "mcp", requires: "mcp" },
   { tab: "webhooks", id: "setting-webhooks", key: "webhooks", requires: "webhooks" },
   { tab: "pgp", id: "setting-pgp-keys", key: "pgpKeys", requires: "pgp" },
@@ -273,10 +308,13 @@ export const SETTINGS_INDEX: IndexDef[] = [
   { tab: "status", id: "setting-rebuild-index", key: "rebuildIndex" },
   { tab: "status", id: "setting-clear-cache", key: "clearCache" },
   { tab: "status", id: "setting-version", key: "version" },
+  { tab: "activity", id: "setting-activity-log", key: "activityLog" },
+  { tab: "activity", id: "setting-activity-retention", key: "activityRetention" },
   // Administration
   { tab: "users", id: "setting-admin-users", key: "adminUsers", requires: "admin" },
   { tab: "users", id: "setting-admin-users", key: "adminAddUser", requires: "admin" },
   { tab: "users", id: "setting-admin-log", key: "adminLog", requires: "admin" },
+  { tab: "sso", id: "setting-sso-admin", key: "ssoProviders", requires: "admin" },
   // About
   { tab: "about", id: "setting-about", key: "about" },
   // Not in the Android app (Google Play payments policy; see AboutSettings).

@@ -8,6 +8,7 @@ import { Plus, ChevronRight, LogOut, X, Check } from "lucide-react";
 import { useState, useEffect, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence } from "framer-motion";
+import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiPost } from "@/lib/api";
 import { useRouter } from "next/navigation";
@@ -16,6 +17,7 @@ import { createScaleFadeVariants } from "@/lib/motion/variants";
 import { AnimatedDiv } from "@/lib/motion/AnimatedDiv";
 import { pushEndpointHeader, unsubscribeThisBrowser } from "@/lib/pushSignOut";
 import { dropCache } from "@/lib/persistCache";
+import { clearLocalCache } from "@/lib/clearLocalCache";
 import { useTranslations } from "@/lib/i18n";
 import { useServerCapability } from "@/hooks/usePgp";
 
@@ -101,14 +103,17 @@ export function AccountSwitcher({ openUp = false }: { openUp?: boolean } = {}) {
     setLoggingOut(accountId);
     try {
       await apiDelete(`/auth/accounts/${accountId}`, undefined, await pushEndpointHeader());
-      await dropCache(accountId);
       removeAccount(accountId);
+      if (accounts.length <= 1) {
+        await clearLocalCache();
+      }
       if (accountId === activeAccountId) {
         queryClient.clear();
       }
     } catch (err) {
       console.error("Failed to logout account:", err);
     } finally {
+      await dropCache(accountId);
       setLoggingOut(null);
     }
   };
@@ -117,15 +122,19 @@ export function AccountSwitcher({ openUp = false }: { openUp?: boolean } = {}) {
     setLoggingOut("all");
     try {
       await apiPost("/auth/logout", {}, await pushEndpointHeader());
-      await unsubscribeThisBrowser();
-      setAccounts([]);
-      queryClient.clear();
-      router.push("/");
     } catch (err) {
       console.error("Failed to logout all accounts:", err);
-    } finally {
-      setLoggingOut(null);
+      toast.error(t("signOutServerUnreachable"));
     }
+    try {
+      await unsubscribeThisBrowser();
+    } catch {
+      // Local caches are cleared as far as the browser allows.
+    }
+    setAccounts([]);
+    queryClient.clear();
+    router.push("/?signed_out=1");
+    setLoggingOut(null);
   };
 
   return (

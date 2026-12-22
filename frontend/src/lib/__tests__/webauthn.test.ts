@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { prfSupport } from "../webauthn";
+import { enrolFailedKey, prfSupport } from "../webauthn";
 
 const original = Object.getOwnPropertyDescriptor(window, "PublicKeyCredential");
 const originalCredentials = Object.getOwnPropertyDescriptor(navigator, "credentials");
@@ -45,5 +45,29 @@ describe("prfSupport (PublicKeyCredential.getClientCapabilities)", () => {
   it("is unknown without WebAuthn", async () => {
     delete (window as unknown as Record<string, unknown>).PublicKeyCredential;
     expect(await prfSupport()).toBe("unknown");
+  });
+});
+
+describe("enrolFailedKey", () => {
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).RaveNative;
+  });
+
+  it("is the browser's cancelled message outside the app", () => {
+    expect(enrolFailedKey()).toBe("passkeyCancelled");
+  });
+
+  it("explains the way around in the Android app when Android refuses", () => {
+    (window as unknown as Record<string, unknown>).RaveNative = { postMessage: () => {} };
+    expect(enrolFailedKey()).toBe("passkeyFailedInApp");
+    expect(enrolFailedKey(new DOMException("unknown", "NotReadableError"))).toBe("passkeyFailedInApp");
+    expect(enrolFailedKey(new DOMException("rp", "SecurityError"))).toBe("passkeyFailedInApp");
+  });
+
+  it("is the plain message in the app when the person cancels or the passkey exists", () => {
+    (window as unknown as Record<string, unknown>).RaveNative = { postMessage: () => {} };
+    for (const name of ["NotAllowedError", "AbortError", "InvalidStateError"]) {
+      expect(enrolFailedKey(new DOMException("x", name))).toBe("passkeyCancelled");
+    }
   });
 });

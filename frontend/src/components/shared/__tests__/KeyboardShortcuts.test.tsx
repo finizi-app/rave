@@ -1,11 +1,14 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { expectFocusTrapped, expectModalDialog, expectNoAxeViolations } from "@/test/dialog";
 
 const { mockUiState } = vi.hoisted(() => ({
   mockUiState: {
     shortcutsOpen: true,
     effectiveAnimationMode: "off" as const,
     shortcutPreset: "gmail" as "gmail" | "outlook" | "thunderbird" | "off",
+    shortcutOverrides: {} as Record<string, Record<string, string[]>>,
+    viewMode: "mail" as "mail" | "tasks" | "notes",
     setShortcutsOpen: vi.fn(),
     setViewMode: vi.fn(),
     setSettingsTab: vi.fn(),
@@ -26,7 +29,18 @@ const keysOf = (action: string) => Array.from(row(action)?.querySelectorAll("kbd
 describe("KeyboardShortcuts dialog", () => {
   beforeEach(() => {
     mockUiState.shortcutPreset = "gmail";
+    mockUiState.viewMode = "mail";
     mockUiState.setShortcutsOpen.mockClear();
+  });
+
+  it("is a modal dialog: named, focus trapped, Escape asks to close", async () => {
+    render(<KeyboardShortcuts />);
+    const dialog = await screen.findByRole("dialog", { name: "Keyboard Shortcuts" });
+    expectModalDialog(dialog, { name: "Keyboard Shortcuts" });
+    expectFocusTrapped(dialog);
+    await expectNoAxeViolations(dialog);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(mockUiState.setShortcutsOpen).toHaveBeenCalledWith(false);
   });
 
   it("shows the Gmail set's keys, grouped", () => {
@@ -40,10 +54,38 @@ describe("KeyboardShortcuts dialog", () => {
     expect(keysOf("goInbox")).toEqual(["G", "I"]);
     expect(within(row("goInbox")!).getByText("then")).toBeTruthy();
     expect(keysOf("send")).toEqual(["Ctrl", "Enter"]);
-    // The settings search is part of the search row now.
-    expect(within(row("search")!).getByText(/in Settings: search settings/)).toBeTruthy();
+    // Ctrl+K and / open the global search; Gmail's set has no key for the view's own search field.
+    expect(keysOf("globalSearch")).toEqual(["Ctrl", "K", "/"]);
+    expect(row("search")).toBeNull();
     // Thunderbird's toggle-read key is not in Gmail's set.
     expect(row("toggleRead")).toBeNull();
+  });
+
+  it("lists the open task's keys in the Tasks view only", () => {
+    mockUiState.viewMode = "tasks";
+    const { unmount } = render(<KeyboardShortcuts />);
+    const section = screen.getByTestId("shortcuts-task-panel");
+    expect(within(section).getByRole("heading", { name: "Open task (tasks view)" })).toBeTruthy();
+    expect(Array.from(section.querySelectorAll("kbd")).map((k) => k.textContent)).toEqual(["e", "c", "a", "l", "m", "d", "Esc"]);
+    expect(within(section).getByText("Edit the notes")).toBeTruthy();
+    unmount();
+    mockUiState.viewMode = "mail";
+    render(<KeyboardShortcuts />);
+    expect(screen.queryByTestId("shortcuts-task-panel")).toBeNull();
+  });
+
+  it("lists the note tab keys in the Notes view only", () => {
+    mockUiState.viewMode = "notes";
+    const { unmount } = render(<KeyboardShortcuts />);
+    expect(screen.getByRole("heading", { name: "Notes" })).toBeTruthy();
+    expect(keysOf("noteTabClose")).toEqual(["Alt", "W"]);
+    expect(keysOf("noteTabNext")).toEqual(["Alt", "→"]);
+    expect(keysOf("noteTabPrev")).toEqual(["Alt", "←"]);
+    expect(keysOf("noteTabReopen")).toEqual(["Alt", "Shift", "T"]);
+    unmount();
+    mockUiState.viewMode = "mail";
+    render(<KeyboardShortcuts />);
+    expect(row("noteTabClose")).toBeNull();
   });
 
   it("follows the set in use", () => {
@@ -54,6 +96,20 @@ describe("KeyboardShortcuts dialog", () => {
     expect(keysOf("markRead")).toEqual(["Q", "Ctrl", "Q"]);
     expect(row("select")).toBeNull();
     expect(screen.queryByRole("heading", { name: "Selection" })).toBeTruthy();
+  });
+
+  it("shows the user's own keys in place of the set's", () => {
+    mockUiState.shortcutOverrides = { gmail: { archive: ["y"], spam: [] } };
+    try {
+      render(<KeyboardShortcuts />);
+      expect(screen.getByTestId("shortcut-set-name").textContent).toBe("Shortcut set: Gmail, with your own keys");
+      expect(keysOf("archive")).toEqual(["Y"]);
+      // An action whose keys were all taken away is not listed.
+      expect(row("spam")).toBeNull();
+      expect(keysOf("reply")).toEqual(["R"]);
+    } finally {
+      mockUiState.shortcutOverrides = {};
+    }
   });
 
   it("says when shortcuts are off and how to turn them on", () => {

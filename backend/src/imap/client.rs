@@ -269,6 +269,18 @@ pub trait ImapClient: Send + Sync {
         message_id: Option<&str>,
     ) -> Result<Option<u32>, ImapError>;
 
+    /// Append a message and return where it went: (UIDVALIDITY, UID) when
+    /// the server says (APPENDUID, UIDPLUS), else None.
+    async fn append_located(
+        &self,
+        creds: &ImapCredentials,
+        folder: &str,
+        message_bytes: &[u8],
+        flags: &[&str],
+    ) -> Result<Option<(u32, u32)>, ImapError> {
+        self.append_message(creds, folder, message_bytes, flags, None).await.map(|_| None)
+    }
+
     /// Append a message with an INTERNALDATE (`date`, a quoted IMAP date-time;
     /// `None`: the server's now). Used for mail fetched from other accounts.
     async fn append_dated(
@@ -317,6 +329,12 @@ pub trait ImapClient: Send + Sync {
         creds: &ImapCredentials,
         folder: &str,
     ) -> Result<Vec<(u32, Vec<String>)>, ImapError>;
+
+    /// The UIDs of all messages in a folder (`UID FETCH 1:* (UID)`), for
+    /// callers that only compare UIDs: no flags to send, parse and allocate.
+    async fn fetch_uids(&self, creds: &ImapCredentials, folder: &str) -> Result<Vec<u32>, ImapError> {
+        Ok(self.fetch_uids_and_flags(creds, folder).await?.into_iter().map(|(uid, _)| uid).collect())
+    }
 
     /// Lightweight STATUS command to get folder metadata without SELECT.
     /// Returns UIDVALIDITY, EXISTS, UIDNEXT, UNSEEN, and HIGHESTMODSEQ.
@@ -403,7 +421,36 @@ pub trait ImapClient: Send + Sync {
     async fn find_uids_by_header(&self, _creds: &ImapCredentials, _folder: &str, _name: &str, _value: &str) -> Result<Vec<u32>, ImapError> {
         Ok(Vec::new())
     }
+
+    /// The messages of `folder` older than `before` (a day, see
+    /// `crate::auto_empty`): counted from when they were put in the folder
+    /// where the server knows that for the folder (SAVEDATE, RFC 8514:
+    /// `SAVEDBEFORE`), else from their INTERNALDATE (`BEFORE`). With
+    /// `remove` they are deleted for good, and only they: `\Deleted` +
+    /// `UID EXPUNGE` of these UIDs (UIDPLUS). A server without UIDPLUS gets
+    /// a plain EXPUNGE only while no other message in the folder is marked
+    /// `\Deleted` (it would go too); otherwise nothing is removed and the
+    /// error is [`EXPIRE_UNSAFE`]. Search and removal share one session, so
+    /// the UIDs cannot have been renumbered in between.
+    async fn expire_before(&self, _creds: &ImapCredentials, _folder: &str, _before: chrono::NaiveDate, _remove: bool) -> Result<Expiry, ImapError> {
+        Err(ImapError::ProtocolError("Not supported".into()))
+    }
 }
+
+/// What [`ImapClient::expire_before`] found (and removed, when asked to).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Expiry {
+    /// The messages older than the day, ascending.
+    pub uids: Vec<u32>,
+    /// Counted from when they were put in the folder (SAVEDATE); false: from
+    /// their INTERNALDATE.
+    pub by_save_date: bool,
+}
+
+/// The server has no UIDPLUS and other messages in the folder are marked
+/// `\Deleted`: a plain EXPUNGE would remove them as well, so nothing was.
+pub const EXPIRE_UNSAFE: &str =
+    "The mail server cannot remove only these messages (no UIDPLUS) while others in the folder are marked deleted: nothing was removed";
 
 /// Whether a header name or value may go into a SEARCH unquoted.
 fn plain_atom(s: &str) -> bool {
@@ -416,14 +463,15 @@ fn quoted_folder(name: &str) -> Option<String> {
         .then(|| format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
-/// APPEND that reads the tagged OK's APPENDUID (async-imap's `append` drops it).
+/// APPEND that reads the tagged OK's APPENDUID (async-imap's `append` drops
+/// it): (UIDVALIDITY, UID) of the new message.
 async fn append_with_uid<T>(
     session: &mut async_imap::Session<T>,
     folder: &str,
     flags: &[&str],
     date: Option<&str>,
     content: &[u8],
-) -> Result<Option<u32>, async_imap::error::Error>
+) -> Result<Option<(u32, u32)>, async_imap::error::Error>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
@@ -461,8 +509,8 @@ where
                 return Err(done(status, information.as_ref().map(|i| i.to_string()).unwrap_or_default()));
             }
             return Ok(match code {
-                Some(ResponseCode::AppendUid(_, set)) => match set.as_slice() {
-                    [UidSetMember::Uid(uid)] => Some(*uid),
+                Some(ResponseCode::AppendUid(validity, set)) => match set.as_slice() {
+                    [UidSetMember::Uid(uid)] => Some((*validity, *uid)),
                     _ => None,
                 },
                 _ => None,
@@ -511,8 +559,11 @@ impl RealImapClient {
         result.map_err(map_imap_error)
     }
 
-    /// `UID MOVE`, or COPY + `\Deleted` + EXPUNGE on a server without MOVE.
-    /// Returns the (source, destination) UID pairs the server reported.
+    /// `UID MOVE`, or on a server without MOVE but with UIDPLUS, `UID COPY`,
+    /// `\Deleted` and `UID EXPUNGE` of just these UIDs. A server with
+    /// neither is refused: a plain EXPUNGE would also remove every other
+    /// message flagged `\Deleted` in the folder. Returns the (source,
+    /// destination) UID pairs the server reported.
     async fn move_uids(
         &self,
         creds: &ImapCredentials,
@@ -520,38 +571,29 @@ impl RealImapClient {
         uid_set: &str,
         to_folder: &str,
     ) -> Result<Vec<(u32, u32)>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(from_folder).await.map_err(map_imap_error)?;
-
-        let pairs = match uid_transfer(&mut session, "UID MOVE", uid_set, to_folder).await {
-            Ok(pairs) => pairs,
-            Err(async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_)) => {
-                let pairs = uid_transfer(&mut session, "UID COPY", uid_set, to_folder)
-                    .await
-                    .map_err(map_imap_error)?;
-                {
-                    let mut store_stream = session
-                        .uid_store(uid_set, "+FLAGS (\\Deleted)")
-                        .await
-                        .map_err(map_imap_error)?;
-                    while let Some(r) = store_stream.next().await {
-                        r.map_err(map_imap_error)?;
-                    }
-                }
-                {
-                    let expunge_stream = session.expunge().await.map_err(map_imap_error)?;
-                    let mut expunge_stream = std::pin::pin!(expunge_stream);
-                    while let Some(r) = expunge_stream.next().await {
-                        r.map_err(map_imap_error)?;
-                    }
-                }
-                pairs
-            }
+        let support = match session.capabilities().await {
+            Ok(caps) => MoveCaps { moves: caps.has_str("MOVE"), uidplus: caps.has_str("UIDPLUS") },
             Err(e) => return Err(map_imap_error(e)),
         };
-
-        self.cache.release(creds, session);
-        Ok(pairs)
+        let result = move_uid_set(&mut session, support, uid_set, to_folder).await;
+        match result {
+            Ok(pairs) => {
+                self.cache.release(creds, session);
+                Ok(pairs)
+            }
+            Err(MoveFailure::Imap(e)) => self.finish(creds, session, Err(e)),
+            Err(MoveFailure::Unsupported) => {
+                self.cache.release(creds, session);
+                Err(ImapError::ProtocolError(MOVE_UNSUPPORTED.to_string()))
+            }
+            Err(MoveFailure::CopiedNotRemoved(e)) => {
+                let detail = e.to_string();
+                let _ = self.finish(creds, session, Err::<(), _>(e));
+                Err(copied_not_removed(to_folder, &detail))
+            }
+        }
     }
 
     pub fn new(transport: Arc<MailTransport>) -> Self {
@@ -568,22 +610,12 @@ impl RealImapClient {
         uid_range: &str,
         fetch_items: &str,
     ) -> Result<Vec<ImapMessageHeader>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         session
             .select(folder)
             .await
-            .map_err(|e| match &e {
-                async_imap::error::Error::No(msg)
-                    if msg.to_lowercase().contains("not found")
-                        || msg.to_lowercase().contains("doesn't exist")
-                        || msg.to_lowercase().contains("does not exist")
-                        || msg.to_lowercase().contains("no such") =>
-                {
-                    ImapError::FolderNotFound(folder.to_string())
-                }
-                _ => map_imap_error(e),
-            })?;
+            .map_err(|e| select_error(e, folder))?;
 
         let headers = {
             // Fetch ENVELOPE, FLAGS, BODYSTRUCTURE (unless basic), RFC822.SIZE, and threading headers.
@@ -745,12 +777,41 @@ fn headers_from_fetches(fetches: &[async_imap::types::Fetch], folder: &str) -> V
             reaction,
             fetched_from: raw_header_bytes.map(crate::fetch::deliver::fetched_from_in),
             delivered_to: raw_header_bytes.map(crate::fetch::source::envelope_recipients_in).unwrap_or_default(),
+            arrived: arrival.map(|d| d.timestamp()),
         });
     }
     headers
 }
 
 // ---- Trait implementation -------------------------------------------------
+
+impl RealImapClient {
+    /// A logged-in session for `creds`: the kept one when it is fresh, else a
+    /// new connection. Give it back with `self.cache.release` after a
+    /// successful operation; drop it on an error (never reuse a broken one).
+    async fn session(&self, creds: &ImapCredentials) -> Result<ImapSession, ImapError> {
+        let target = self.transport.imap_connect_target(&creds.host, creds.port, creds.tls).await.map_err(|e| {
+            tracing::warn!(error = %e, host = creds.host, port = creds.port, "IMAP server refused by policy");
+            ImapError::ConnectionFailed(crate::error::ConnectError::Unreachable)
+        })?;
+        self.cache.acquire(creds, &target, &self.transport.imap_connector).await
+    }
+}
+
+/// A failed SELECT: a folder the server does not have is `FolderNotFound`
+/// (servers word it differently), anything else as usual.
+fn select_error(e: async_imap::error::Error, folder: &str) -> ImapError {
+    match &e {
+        async_imap::error::Error::No(msg) => {
+            let msg = msg.to_lowercase();
+            if ["not found", "doesn't exist", "does not exist", "no such"].iter().any(|w| msg.contains(w)) {
+                return ImapError::FolderNotFound(folder.to_string());
+            }
+            map_imap_error(e)
+        }
+        _ => map_imap_error(e),
+    }
+}
 
 #[async_trait]
 impl ImapClient for RealImapClient {
@@ -763,22 +824,12 @@ impl ImapClient for RealImapClient {
         creds: &ImapCredentials,
         folder: &str,
     ) -> Result<FolderStatus, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         let mailbox = session
             .select(folder)
             .await
-            .map_err(|e| match &e {
-                async_imap::error::Error::No(msg)
-                    if msg.to_lowercase().contains("not found")
-                        || msg.to_lowercase().contains("doesn't exist")
-                        || msg.to_lowercase().contains("does not exist")
-                        || msg.to_lowercase().contains("no such") =>
-                {
-                    ImapError::FolderNotFound(folder.to_string())
-                }
-                _ => map_imap_error(e),
-            })?;
+            .map_err(|e| select_error(e, folder))?;
 
         let uid_validity = mailbox.uid_validity.unwrap_or(0);
         let exists = mailbox.exists;
@@ -793,7 +844,7 @@ impl ImapClient for RealImapClient {
     }
 
     async fn list_folders(&self, creds: &ImapCredentials) -> Result<Vec<ImapFolder>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         let folders = {
             let names_stream = session
@@ -854,22 +905,12 @@ impl ImapClient for RealImapClient {
         folder: &str,
         uid: u32,
     ) -> Result<ImapMessageBody, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         session
             .select(folder)
             .await
-            .map_err(|e| match &e {
-                async_imap::error::Error::No(msg)
-                    if msg.to_lowercase().contains("not found")
-                        || msg.to_lowercase().contains("doesn't exist")
-                        || msg.to_lowercase().contains("does not exist")
-                        || msg.to_lowercase().contains("no such") =>
-                {
-                    ImapError::FolderNotFound(folder.to_string())
-                }
-                _ => map_imap_error(e),
-            })?;
+            .map_err(|e| select_error(e, folder))?;
 
         let uid_str = uid.to_string();
         let body = {
@@ -1044,7 +1085,7 @@ impl ImapClient for RealImapClient {
         uid: u32,
         flags: &[&str],
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
 
         let uid_str = uid.to_string();
@@ -1070,7 +1111,7 @@ impl ImapClient for RealImapClient {
         uid: u32,
         flags: &[&str],
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
 
         let uid_str = uid.to_string();
@@ -1096,7 +1137,7 @@ impl ImapClient for RealImapClient {
         uid: u32,
         flags: &[&str],
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         session.select(folder).await.map_err(map_imap_error)?;
 
@@ -1125,7 +1166,7 @@ impl ImapClient for RealImapClient {
         message_id: &str,
     ) -> Result<Option<u32>, ImapError> {
         let Some(quoted) = super::parse::quoted_message_id(message_id) else { return Ok(None) };
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.examine(folder).await.map_err(map_imap_error)?;
         let uids = session
             .uid_search(format!("HEADER Message-ID {quoted}"))
@@ -1151,7 +1192,7 @@ impl ImapClient for RealImapClient {
             return Ok(Vec::new());
         }
         let query = format!("CHARSET UTF-8 {}", criteria.join(" "));
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         let mut hits = Vec::new();
         // A time budget instead of an outer timeout, so the folders searched in
         // time still give their hits (an outer timeout threw them all away).
@@ -1189,7 +1230,7 @@ impl ImapClient for RealImapClient {
         if !crate::tag_keywords::is_tag_keyword(keyword) {
             return Err(ImapError::ProtocolError(format!("Not a keyword: {keyword}")));
         }
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.examine(folder).await.map_err(map_imap_error)?;
         let uids = session.uid_search(format!("KEYWORD {keyword}")).await.map_err(map_imap_error)?;
         self.cache.release(creds, session);
@@ -1205,7 +1246,7 @@ impl ImapClient for RealImapClient {
         message_id: &str,
     ) -> Result<Vec<u32>, ImapError> {
         let Some(quoted) = super::parse::quoted_message_id(message_id) else { return Ok(Vec::new()) };
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.examine(folder).await.map_err(map_imap_error)?;
         let uids = session
             .uid_search(format!("HEADER Message-ID {quoted}"))
@@ -1234,7 +1275,7 @@ impl ImapClient for RealImapClient {
         folder: &str,
         uid: u32,
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         session.select(folder).await.map_err(map_imap_error)?;
 
@@ -1252,7 +1293,7 @@ impl ImapClient for RealImapClient {
         if uids.is_empty() {
             return Ok(());
         }
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
 
         let uid_set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -1281,7 +1322,7 @@ impl ImapClient for RealImapClient {
         if uids.is_empty() {
             return Ok(());
         }
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
 
         let uid_set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -1311,7 +1352,7 @@ impl ImapClient for RealImapClient {
         if uids.is_empty() || keywords.is_empty() {
             return Ok(true);
         }
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         let mailbox = session.select(folder).await.map_err(map_imap_error)?;
         if add && !keywords_permitted(&mailbox.permanent_flags, keywords) {
             self.cache.release(creds, session);
@@ -1357,7 +1398,7 @@ impl ImapClient for RealImapClient {
         if uids.is_empty() {
             return Ok(());
         }
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
 
         // Runs as ranges (1:500,502): a whole folder's UIDs stay one short command.
@@ -1375,7 +1416,7 @@ impl ImapClient for RealImapClient {
         if last_uid == 0 {
             return Ok(());
         }
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
         let result = delete_uids(&mut session, &format!("1:{last_uid}")).await;
         self.finish(creds, session, result)
@@ -1389,22 +1430,18 @@ impl ImapClient for RealImapClient {
         flags: &[&str],
         message_id: Option<&str>,
     ) -> Result<Option<u32>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
-        let flags_str: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
-        let flags_joined = if flags_str.is_empty() {
-            None
-        } else {
-            Some(format!("({})", flags_str.join(" ")))
-        };
-        session
-            .append(folder, flags_joined.as_deref(), None, message_bytes)
+        let appended = append_with_uid(&mut session, folder, flags, None, message_bytes)
             .await
             .map_err(map_imap_error)?;
 
-        // If the caller provided the Message-ID it embedded in the RFC822, SELECT the folder
-        // and search by that header to retrieve the UID assigned by the server.
-        let uid = if let Some(mid) = message_id {
+        // The UID the server gave it (APPENDUID); else, when the caller
+        // provided the Message-ID it embedded in the RFC822, SELECT the folder
+        // and search by that header (the newest is the one just appended).
+        let uid = if let Some((_, uid)) = appended {
+            Some(uid)
+        } else if let Some(mid) = message_id {
             session.select(folder).await.map_err(map_imap_error)?;
             let uids = session
                 .uid_search(format!("HEADER Message-ID {mid}"))
@@ -1427,7 +1464,7 @@ impl ImapClient for RealImapClient {
         flags: &[&str],
         date: Option<&str>,
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         let flags = (!flags.is_empty()).then(|| format!("({})", flags.join(" ")));
         session
             .append(folder, flags.as_deref(), date, message_bytes)
@@ -1445,24 +1482,78 @@ impl ImapClient for RealImapClient {
         flags: &[&str],
         date: Option<&str>,
     ) -> Result<Option<u32>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         let uid = append_with_uid(&mut session, folder, flags, date, message_bytes).await.map_err(map_imap_error)?;
         self.cache.release(creds, session);
-        Ok(uid)
+        Ok(uid.map(|(_, uid)| uid))
+    }
+
+    async fn append_located(
+        &self,
+        creds: &ImapCredentials,
+        folder: &str,
+        message_bytes: &[u8],
+        flags: &[&str],
+    ) -> Result<Option<(u32, u32)>, ImapError> {
+        let mut session = self.session(creds).await?;
+        let result = append_with_uid(&mut session, folder, flags, None, message_bytes).await;
+        self.finish(creds, session, result)
     }
 
     async fn permanent_flags(&self, creds: &ImapCredentials, folder: &str) -> Result<Vec<String>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         let mb = session.select(folder).await.map_err(map_imap_error)?;
         self.cache.release(creds, session);
         Ok(mb.permanent_flags.iter().map(flag_to_string).collect())
+    }
+
+    async fn expire_before(&self, creds: &ImapCredentials, folder: &str, before: chrono::NaiveDate, remove: bool) -> Result<Expiry, ImapError> {
+        let mut session = self.session(creds).await?;
+        let opened = if remove { session.select(folder).await } else { session.examine(folder).await };
+        let exists = match opened {
+            Ok(mb) => mb.exists,
+            Err(e) => return self.finish(creds, session, Err(e)),
+        };
+        let caps = match session.capabilities().await {
+            Ok(caps) => ExpireCaps { savedate: caps.has_str("SAVEDATE"), uidplus: caps.has_str("UIDPLUS") },
+            Err(e) => return self.finish(creds, session, Err(e)),
+        };
+        let result = if remove {
+            // On its own task: a caller that gives up (the sync cycle's
+            // timeout) does not cut it off between marking and expunging.
+            let task = tokio::spawn(async move {
+                let r = tokio::time::timeout(EXPIRE_REMOVAL_TIMEOUT, expire_selected(&mut session, caps, exists, before, true)).await;
+                (session, r)
+            });
+            match task.await {
+                Ok((s, Ok(r))) => {
+                    session = s;
+                    r
+                }
+                Ok((_, Err(_))) => return Err(ImapError::ProtocolError("Removing old messages timed out".into())),
+                Err(e) => return Err(ImapError::ProtocolError(format!("Removing old messages failed: {e}"))),
+            }
+        } else {
+            expire_selected(&mut session, caps, exists, before, false).await
+        };
+        match result {
+            Ok(found) => {
+                self.cache.release(creds, session);
+                Ok(found)
+            }
+            Err(ExpireFailure::Imap(e)) => self.finish(creds, session, Err(e)),
+            Err(ExpireFailure::Unsafe) => {
+                self.cache.release(creds, session);
+                Err(ImapError::ProtocolError(EXPIRE_UNSAFE.to_string()))
+            }
+        }
     }
 
     async fn find_uids_by_header(&self, creds: &ImapCredentials, folder: &str, name: &str, value: &str) -> Result<Vec<u32>, ImapError> {
         if !plain_atom(name) || !plain_atom(value) {
             return Ok(Vec::new());
         }
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.examine(folder).await.map_err(map_imap_error)?;
         let uids = session.uid_search(format!("HEADER {name} \"{value}\"")).await.map_err(map_imap_error)?;
         self.cache.release(creds, session);
@@ -1476,7 +1567,7 @@ impl ImapClient for RealImapClient {
         creds: &ImapCredentials,
         folder_name: &str,
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.create(folder_name).await.map_err(map_imap_error)?;
         session
             .subscribe(folder_name)
@@ -1492,7 +1583,7 @@ impl ImapClient for RealImapClient {
         from: &str,
         to: &str,
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.rename(from, to).await.map_err(map_imap_error)?;
         self.cache.release(creds, session);
         Ok(())
@@ -1503,7 +1594,7 @@ impl ImapClient for RealImapClient {
         creds: &ImapCredentials,
         folder_name: &str,
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.delete(folder_name).await.map_err(map_imap_error)?;
         self.cache.release(creds, session);
         Ok(())
@@ -1515,7 +1606,7 @@ impl ImapClient for RealImapClient {
         folder_name: &str,
         subscribe: bool,
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         if subscribe {
             session
                 .subscribe(folder_name)
@@ -1536,22 +1627,12 @@ impl ImapClient for RealImapClient {
         creds: &ImapCredentials,
         folder: &str,
     ) -> Result<Vec<(u32, Vec<String>)>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         session
             .select(folder)
             .await
-            .map_err(|e| match &e {
-                async_imap::error::Error::No(msg)
-                    if msg.to_lowercase().contains("not found")
-                        || msg.to_lowercase().contains("doesn't exist")
-                        || msg.to_lowercase().contains("does not exist")
-                        || msg.to_lowercase().contains("no such") =>
-                {
-                    ImapError::FolderNotFound(folder.to_string())
-                }
-                _ => map_imap_error(e),
-            })?;
+            .map_err(|e| select_error(e, folder))?;
 
         let results = {
             let mut fetch_stream = session
@@ -1574,12 +1655,37 @@ impl ImapClient for RealImapClient {
         Ok(results)
     }
 
+    async fn fetch_uids(&self, creds: &ImapCredentials, folder: &str) -> Result<Vec<u32>, ImapError> {
+        let mut session = self.session(creds).await?;
+
+        session
+            .select(folder)
+            .await
+            .map_err(|e| select_error(e, folder))?;
+
+        // A FETCH rather than UID SEARCH ALL: the answer streams one message
+        // at a time instead of one line holding every UID.
+        let uids = {
+            let mut fetch_stream = session.uid_fetch("1:*", "(UID)").await.map_err(map_imap_error)?;
+            let mut uids = Vec::new();
+            while let Some(result) = fetch_stream.next().await {
+                if let Some(uid) = result.map_err(map_imap_error)?.uid {
+                    uids.push(uid);
+                }
+            }
+            uids
+        };
+
+        self.cache.release(creds, session);
+        Ok(uids)
+    }
+
     async fn folder_status_extended(
         &self,
         creds: &ImapCredentials,
         folder: &str,
     ) -> Result<FolderStatusExtended, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         // A pooled session may still have this folder selected (a CONDSTORE
         // SELECT of an earlier cycle). Dovecot then answers STATUS from that
@@ -1611,7 +1717,7 @@ impl ImapClient for RealImapClient {
         folder: &str,
         since_modseq: u64,
     ) -> Result<(Vec<(u32, Vec<String>)>, u64), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         let mailbox = session
             .select_condstore(folder)
@@ -1645,7 +1751,7 @@ impl ImapClient for RealImapClient {
         &self,
         creds: &ImapCredentials,
     ) -> Result<Option<MailboxQuota>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         // Send GETQUOTAROOT INBOX — the server responds with QUOTAROOT + QUOTA lines.
         // If the server doesn't support QUOTA, it returns NO — we treat that as None.
@@ -1703,7 +1809,7 @@ impl ImapClient for RealImapClient {
         creds: &ImapCredentials,
         folder: &str,
     ) -> Result<u64, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
 
         let mailbox = session.select(folder).await.map_err(map_imap_error)?;
         if mailbox.exists == 0 {
@@ -1749,7 +1855,7 @@ impl ImapClient for RealImapClient {
         creds: &ImapCredentials,
         folder: &str,
     ) -> Result<(), ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         let mailbox = session.select(folder).await.map_err(map_imap_error)?;
         if mailbox.exists == 0 {
             self.cache.release(creds, session);
@@ -1774,7 +1880,7 @@ impl ImapClient for RealImapClient {
         folder: &str,
         uid: u32,
     ) -> Result<Vec<u8>, ImapError> {
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
 
         let uid_str = uid.to_string();
@@ -1808,7 +1914,7 @@ impl ImapClient for RealImapClient {
         want: &WantPart<'_>,
     ) -> Result<Vec<ImapAttachment>, ImapError> {
         use super::attachment_parts::{attachment_parts, decode};
-        let mut session = self.cache.acquire(creds, self.transport.imap_connect_host_for(&creds.host), &self.transport.imap_connector).await?;
+        let mut session = self.session(creds).await?;
         session.select(folder).await.map_err(map_imap_error)?;
         let uid_str = uid.to_string();
 
@@ -1991,6 +2097,182 @@ where
         Err(e) if refused(&e) => session.run_command_and_check_ok("EXPUNGE").await,
         other => other,
     }
+}
+
+/// What the server offers for [`expire_selected`] (CAPABILITY).
+#[derive(Debug, Clone, Copy)]
+struct ExpireCaps {
+    savedate: bool,
+    uidplus: bool,
+}
+
+/// Why [`expire_selected`] failed.
+#[derive(Debug)]
+enum ExpireFailure {
+    Imap(async_imap::error::Error),
+    /// No UIDPLUS, and other messages are marked `\Deleted`: nothing removed.
+    Unsafe,
+}
+
+impl From<async_imap::error::Error> for ExpireFailure {
+    fn from(e: async_imap::error::Error) -> Self {
+        ExpireFailure::Imap(e)
+    }
+}
+
+/// UIDs per STORE / EXPUNGE command, so a scattered set stays a short line.
+const EXPIRE_CHUNK: usize = 500;
+
+/// [`ImapClient::expire_before`] in the folder selected (`exists` messages).
+/// Whether the folder keeps save dates is asked of the folder itself
+/// (`SAVEDATESUPPORTED` on its first message): a server with SAVEDATE may
+/// still have folders without them, and what `SAVEDBEFORE` matches there is
+/// not to be relied on.
+async fn expire_selected<T>(
+    session: &mut async_imap::Session<T>,
+    caps: ExpireCaps,
+    exists: u32,
+    before: chrono::NaiveDate,
+    remove: bool,
+) -> Result<Expiry, ExpireFailure>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if exists == 0 {
+        return Ok(Expiry::default());
+    }
+    // The received date (INTERNALDATE) is compared by its day in its own
+    // time zone, up to 14 hours off UTC: one day more keeps a message from
+    // going before its time. The save date is the server's own.
+    let received_day = crate::fetch::remote::imap_day(before - chrono::Duration::days(1));
+    let day = crate::fetch::remote::imap_day(before);
+    // Each search fails closed: a refused one (NO/BAD) is an error, never
+    // "no matches". A refused SAVEDATESUPPORTED fails the run rather than
+    // falling back to the received date, which would delete messages moved
+    // to the Trash today but received long ago.
+    let by_save_date = caps.savedate && !session.uid_search("1 SAVEDATESUPPORTED").await?.is_empty();
+    let query = if by_save_date { format!("SAVEDBEFORE {day}") } else { format!("BEFORE {received_day}") };
+    let mut uids: Vec<u32> = session.uid_search(&query).await?.into_iter().collect();
+    uids.sort_unstable();
+    if !remove || uids.is_empty() {
+        return Ok(Expiry { uids, by_save_date });
+    }
+    if !caps.uidplus {
+        let ours: std::collections::HashSet<u32> = uids.iter().copied().collect();
+        // Without knowing what else is marked, a plain EXPUNGE is not safe.
+        let marked = match session.uid_search("DELETED").await {
+            Ok(m) => m,
+            Err(e) if refused(&e) => return Err(ExpireFailure::Unsafe),
+            Err(e) => return Err(e.into()),
+        };
+        if marked.iter().any(|uid| !ours.contains(uid)) {
+            return Err(ExpireFailure::Unsafe);
+        }
+    }
+    // Marked but not expunged yet: unmarked again when the removal fails,
+    // so a `\Deleted` left behind cannot travel with a message moved out of
+    // the folder (or stay once the setting is off) and go with any client's
+    // EXPUNGE.
+    let mut marked: Vec<String> = Vec::new();
+    let removed = async {
+        for chunk in uids.chunks(EXPIRE_CHUNK) {
+            let set = crate::fetch::remote::uid_set(chunk);
+            session.run_command_and_check_ok(format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)")).await?;
+            marked.push(set.clone());
+            if caps.uidplus {
+                session.run_command_and_check_ok(format!("UID EXPUNGE {set}")).await?;
+                marked.clear();
+            }
+        }
+        if !caps.uidplus {
+            session.run_command_and_check_ok("EXPUNGE").await?;
+            marked.clear();
+        }
+        Ok::<(), async_imap::error::Error>(())
+    }
+    .await;
+    if let Err(e) = removed {
+        for set in &marked {
+            if let Err(e2) = session.run_command_and_check_ok(format!("UID STORE {set} -FLAGS.SILENT (\\Deleted)")).await {
+                tracing::warn!(error = %e2, "Empty Trash and Junk: messages stay marked deleted after a failed removal");
+                break;
+            }
+        }
+        return Err(e.into());
+    }
+    Ok(Expiry { uids, by_save_date })
+}
+
+/// How long a removal may take once it started (it runs on when the
+/// caller gives up, so it is not cut off between STORE and EXPUNGE).
+const EXPIRE_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The server offers neither MOVE nor UIDPLUS.
+pub(crate) const MOVE_UNSUPPORTED: &str =
+    "The mail server offers neither MOVE nor UIDPLUS, so messages cannot be moved without risking others: nothing was moved";
+
+/// Marks the error of a move that copied the messages but could not remove
+/// them from the source: running it again would copy them twice.
+const COPIED_NOT_REMOVED: &str = "copied but not removed from the source folder";
+
+/// The error of a move that copied the messages to `to_folder` but could not
+/// remove them from where they were.
+pub(crate) fn copied_not_removed(to_folder: &str, detail: &str) -> ImapError {
+    ImapError::ProtocolError(format!("Messages {COPIED_NOT_REMOVED} (they are also in {to_folder}): {detail}"))
+}
+
+/// Whether a move failed after the copy (see [`copied_not_removed`]): the
+/// messages must not be copied again.
+pub(crate) fn is_copied_not_removed(e: &ImapError) -> bool {
+    matches!(e, ImapError::ProtocolError(m) if m.contains(COPIED_NOT_REMOVED))
+}
+
+/// Why [`move_uid_set`] failed.
+#[derive(Debug)]
+enum MoveFailure {
+    /// Nothing was moved (MOVE or COPY failed).
+    Imap(async_imap::error::Error),
+    /// No MOVE and no UIDPLUS: nothing was tried.
+    Unsupported,
+    /// COPY worked, but flagging or expunging the originals did not.
+    CopiedNotRemoved(async_imap::error::Error),
+}
+
+/// What the server offers for moving (CAPABILITY).
+#[derive(Debug, Clone, Copy)]
+struct MoveCaps {
+    moves: bool,
+    uidplus: bool,
+}
+
+/// Move the UIDs in the selected folder: `UID MOVE` where the server offers
+/// MOVE, else with UIDPLUS `UID COPY` + `UID STORE \Deleted` + `UID EXPUNGE`
+/// of exactly these UIDs. Never a plain EXPUNGE.
+async fn move_uid_set<T>(
+    session: &mut async_imap::Session<T>,
+    caps: MoveCaps,
+    uid_set: &str,
+    to_folder: &str,
+) -> Result<Vec<(u32, u32)>, MoveFailure>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if caps.moves {
+        return uid_transfer(session, "UID MOVE", uid_set, to_folder).await.map_err(MoveFailure::Imap);
+    }
+    if !caps.uidplus {
+        return Err(MoveFailure::Unsupported);
+    }
+    let pairs = uid_transfer(session, "UID COPY", uid_set, to_folder).await.map_err(MoveFailure::Imap)?;
+    session
+        .run_command_and_check_ok(format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+        .await
+        .map_err(MoveFailure::CopiedNotRemoved)?;
+    session
+        .run_command_and_check_ok(format!("UID EXPUNGE {uid_set}"))
+        .await
+        .map_err(MoveFailure::CopiedNotRemoved)?;
+    Ok(pairs)
 }
 
 /// Run `UID MOVE` or `UID COPY` and collect the UIDs the messages got in the
@@ -2181,7 +2463,7 @@ mod uid_transfer_tests {
 
     /// APPEND with its literal, answered with `done` ({tag} replaced): the
     /// UID from APPENDUID, and what the server got.
-    async fn append_against(done: &'static str) -> (Result<Option<u32>, async_imap::error::Error>, Vec<String>) {
+    async fn append_against(done: &'static str) -> (Result<Option<(u32, u32)>, async_imap::error::Error>, Vec<String>) {
         let (client_end, server_end) = tokio::io::duplex(4096);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = seen.clone();
@@ -2214,7 +2496,7 @@ mod uid_transfer_tests {
     #[tokio::test]
     async fn append_reads_appenduid() {
         let (r, lines) = append_against("{tag} OK [APPENDUID 7 42] Append completed.\r\n").await;
-        assert_eq!(r.unwrap(), Some(42));
+        assert_eq!(r.unwrap(), Some((7, 42)));
         assert!(
             lines.iter().any(|l| l.ends_with("APPEND \"Arkiv \\\"gammalt\\\"\" (\\Seen r&AOQ-kningar) \"01-Feb-2026 10:00:00 +0100\" {11}")),
             "{lines:?}"
@@ -2292,7 +2574,7 @@ mod uid_transfer_tests {
 
 #[cfg(test)]
 mod delete_uids_tests {
-    use super::delete_uids;
+    use super::{delete_uids, ImapError};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     /// Runs `delete_uids` against a scripted server: LOGIN succeeds, a command
@@ -2331,6 +2613,70 @@ mod delete_uids_tests {
         (r, lines)
     }
 
+    /// Runs `move_uid_set` against the same scripted server.
+    async fn move_against(caps: super::MoveCaps, refuse: &'static str) -> (Result<Vec<(u32, u32)>, super::MoveFailure>, Vec<String>) {
+        let (client_end, server_end) = tokio::io::duplex(4096);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server_end);
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, command) = line.split_once(' ').unwrap_or((&line, ""));
+                let reply = if command.starts_with("LOGIN") {
+                    format!("{tag} OK logged in\r\n")
+                } else {
+                    seen2.lock().unwrap().push(command.to_string());
+                    if !refuse.is_empty() && command.starts_with(refuse) {
+                        format!("{tag} NO Not now\r\n")
+                    } else if command.starts_with("UID COPY") {
+                        format!("{tag} OK [COPYUID 7 3 90] Copied\r\n")
+                    } else {
+                        format!("{tag} OK Done\r\n")
+                    }
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client_end);
+        client.read_response().await.unwrap();
+        let mut session = client.login("u", "p").await.map_err(|(e, _)| e).unwrap();
+        let r = super::move_uid_set(&mut session, caps, "3", "Archive").await;
+        let lines = seen.lock().unwrap().clone();
+        (r, lines)
+    }
+
+    #[tokio::test]
+    async fn a_move_without_move_uses_uid_expunge_and_never_a_plain_expunge() {
+        let caps = super::MoveCaps { moves: false, uidplus: true };
+        let (r, lines) = move_against(caps, "").await;
+        assert_eq!(r.unwrap(), vec![(3, 90)]);
+        assert_eq!(lines, ["UID COPY 3 \"Archive\"", "UID STORE 3 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 3"]);
+
+        // MOVE when offered.
+        let (r, lines) = move_against(super::MoveCaps { moves: true, uidplus: true }, "").await;
+        r.unwrap();
+        assert_eq!(lines, ["UID MOVE 3 \"Archive\""]);
+
+        // Neither: nothing is sent.
+        let (r, lines) = move_against(super::MoveCaps { moves: false, uidplus: false }, "").await;
+        assert!(matches!(r, Err(super::MoveFailure::Unsupported)));
+        assert!(lines.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_originals_stay_says_so() {
+        let caps = super::MoveCaps { moves: false, uidplus: true };
+        let (r, lines) = move_against(caps, "UID EXPUNGE").await;
+        assert!(matches!(r, Err(super::MoveFailure::CopiedNotRemoved(_))));
+        assert!(!lines.iter().any(|l| l == "EXPUNGE"), "{lines:?}");
+        let (r, _) = move_against(caps, "UID COPY").await;
+        assert!(matches!(r, Err(super::MoveFailure::Imap(_))), "nothing copied: may be tried again");
+        assert!(super::is_copied_not_removed(&super::copied_not_removed("Archive", "NO")));
+        assert!(!super::is_copied_not_removed(&ImapError::ProtocolError("NO: x".into())));
+    }
+
     #[tokio::test]
     async fn uid_expunge_when_the_server_takes_it() {
         let (r, lines) = delete_against("1:523", "").await;
@@ -2350,5 +2696,136 @@ mod delete_uids_tests {
         let (r, lines) = delete_against("7", "UID STORE").await;
         assert!(matches!(r, Err(async_imap::error::Error::No(_))));
         assert_eq!(lines, ["UID STORE 7 +FLAGS.SILENT (\\Deleted)"]);
+    }
+}
+
+#[cfg(test)]
+mod expire_tests {
+    use super::{expire_selected, ExpireCaps, ExpireFailure};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Runs `expire_selected` against a scripted server: each command is
+    /// answered with the untagged lines of the first `(prefix, lines)` it
+    /// starts with, then OK. Returns the result and the commands (without tags).
+    async fn expire_against(
+        caps: ExpireCaps,
+        exists: u32,
+        remove: bool,
+        script: &'static [(&'static str, &'static str)],
+    ) -> (Result<super::Expiry, ExpireFailure>, Vec<String>) {
+        let (client_end, server_end) = tokio::io::duplex(4096);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server_end);
+            write.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (tag, command) = line.split_once(' ').unwrap_or((&line, ""));
+                let reply = if command.starts_with("LOGIN") {
+                    format!("{tag} OK logged in\r\n")
+                } else {
+                    seen2.lock().unwrap().push(command.to_string());
+                    let untagged = script.iter().find(|(p, _)| command.starts_with(p)).map_or("", |(_, l)| l);
+                    // A script line "NO ..." / "BAD ..." is the tagged answer instead of OK.
+                    if untagged.starts_with("NO ") || untagged.starts_with("BAD ") {
+                        format!("{tag} {untagged}\r\n")
+                    } else {
+                        format!("{untagged}{tag} OK Done\r\n")
+                    }
+                };
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client_end);
+        client.read_response().await.unwrap();
+        let mut session = client.login("u", "p").await.map_err(|(e, _)| e).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 6, 8).unwrap();
+        let r = expire_selected(&mut session, caps, exists, day, remove).await;
+        let lines = seen.lock().unwrap().clone();
+        (r, lines)
+    }
+
+    const BOTH: ExpireCaps = ExpireCaps { savedate: true, uidplus: true };
+
+    #[tokio::test]
+    async fn save_dates_where_the_folder_has_them_and_only_these_uids_expunged() {
+        let (r, lines) = expire_against(BOTH, 3, true, &[("UID SEARCH 1 SAVEDATESUPPORTED", "* SEARCH 4\r\n"), ("UID SEARCH SAVEDBEFORE", "* SEARCH 4 5 9\r\n")]).await;
+        let r = r.unwrap();
+        assert_eq!((r.uids, r.by_save_date), (vec![4, 5, 9], true));
+        assert_eq!(
+            lines,
+            [
+                "UID SEARCH 1 SAVEDATESUPPORTED",
+                "UID SEARCH SAVEDBEFORE 8-Jun-2026",
+                "UID STORE 4:5,9 +FLAGS.SILENT (\\Deleted)",
+                "UID EXPUNGE 4:5,9"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_without_save_dates_counts_from_the_received_date() {
+        let (r, lines) = expire_against(BOTH, 3, false, &[("UID SEARCH 1 SAVEDATESUPPORTED", "* SEARCH\r\n"), ("UID SEARCH BEFORE", "* SEARCH 2\r\n")]).await;
+        let r = r.unwrap();
+        assert_eq!((r.uids, r.by_save_date), (vec![2], false));
+        assert_eq!(lines, ["UID SEARCH 1 SAVEDATESUPPORTED", "UID SEARCH BEFORE 7-Jun-2026"], "a preview removes nothing; one day more by received date");
+    }
+
+    #[tokio::test]
+    async fn without_savedate_the_capability_is_not_asked_and_an_empty_folder_not_searched() {
+        let caps = ExpireCaps { savedate: false, uidplus: true };
+        let (r, lines) = expire_against(caps, 3, true, &[("UID SEARCH BEFORE", "* SEARCH\r\n")]).await;
+        assert_eq!(r.unwrap().uids, Vec::<u32>::new());
+        assert_eq!(lines, ["UID SEARCH BEFORE 7-Jun-2026"]);
+        let (r, lines) = expire_against(BOTH, 0, true, &[]).await;
+        assert!(r.unwrap().uids.is_empty());
+        assert!(lines.is_empty());
+    }
+
+    /// A refused search is never read as "no matches" (async-imap used to
+    /// drop the tagged NO/BAD of a SEARCH).
+    #[tokio::test]
+    async fn refused_searches_fail_closed() {
+        // SAVEDATESUPPORTED refused: no fallback to the received date.
+        let (r, lines) = expire_against(BOTH, 3, true, &[("UID SEARCH 1 SAVEDATESUPPORTED", "NO [SERVERBUG] Internal error"), ("UID SEARCH BEFORE", "* SEARCH 1 2\r\n")]).await;
+        assert!(matches!(r, Err(ExpireFailure::Imap(async_imap::error::Error::No(_)))), "{r:?}");
+        assert_eq!(lines, ["UID SEARCH 1 SAVEDATESUPPORTED"], "nothing searched by received date, nothing removed");
+
+        // The main search refused: a failure, not "0 removed".
+        let (r, lines) = expire_against(BOTH, 3, true, &[("UID SEARCH 1 SAVEDATESUPPORTED", "* SEARCH 1\r\n"), ("UID SEARCH SAVEDBEFORE", "BAD Unknown search key")]).await;
+        assert!(matches!(r, Err(ExpireFailure::Imap(async_imap::error::Error::Bad(_)))), "{r:?}");
+        assert_eq!(lines.len(), 2);
+
+        // Without UIDPLUS, SEARCH DELETED refused: unsafe, no EXPUNGE.
+        let caps = ExpireCaps { savedate: false, uidplus: false };
+        let (r, lines) = expire_against(caps, 5, true, &[("UID SEARCH BEFORE", "* SEARCH 1 2\r\n"), ("UID SEARCH DELETED", "NO [INUSE] Busy")]).await;
+        assert!(matches!(r, Err(ExpireFailure::Unsafe)), "{r:?}");
+        assert_eq!(lines, ["UID SEARCH BEFORE 7-Jun-2026", "UID SEARCH DELETED"]);
+    }
+
+    /// Marked, then the EXPUNGE failed: the marks are taken off again.
+    #[tokio::test]
+    async fn a_failed_expunge_unmarks_what_it_marked() {
+        let (r, lines) = expire_against(BOTH, 3, true, &[("UID SEARCH 1 SAVEDATESUPPORTED", "* SEARCH 4\r\n"), ("UID SEARCH SAVEDBEFORE", "* SEARCH 4 5\r\n"), ("UID EXPUNGE", "NO [SERVERBUG] Oops")]).await;
+        assert!(matches!(r, Err(ExpireFailure::Imap(_))), "{r:?}");
+        assert_eq!(lines[2..], ["UID STORE 4:5 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 4:5", "UID STORE 4:5 -FLAGS.SILENT (\\Deleted)"]);
+        // Without UIDPLUS: every chunk marked is unmarked when the EXPUNGE fails.
+        let caps = ExpireCaps { savedate: false, uidplus: false };
+        let (r, lines) = expire_against(caps, 5, true, &[("UID SEARCH BEFORE", "* SEARCH 1 2\r\n"), ("UID SEARCH DELETED", "* SEARCH\r\n"), ("EXPUNGE", "NO Busy")]).await;
+        assert!(r.is_err());
+        assert_eq!(lines[2..], ["UID STORE 1:2 +FLAGS.SILENT (\\Deleted)", "EXPUNGE", "UID STORE 1:2 -FLAGS.SILENT (\\Deleted)"]);
+    }
+
+    #[tokio::test]
+    async fn without_uidplus_a_plain_expunge_only_when_nothing_else_is_marked() {
+        let caps = ExpireCaps { savedate: false, uidplus: false };
+        let (r, lines) = expire_against(caps, 5, true, &[("UID SEARCH BEFORE", "* SEARCH 1 2\r\n"), ("UID SEARCH DELETED", "* SEARCH 2 7\r\n")]).await;
+        assert!(matches!(r, Err(ExpireFailure::Unsafe)));
+        assert_eq!(lines, ["UID SEARCH BEFORE 7-Jun-2026", "UID SEARCH DELETED"], "nothing stored or expunged");
+
+        let (r, lines) = expire_against(caps, 5, true, &[("UID SEARCH BEFORE", "* SEARCH 1 2\r\n"), ("UID SEARCH DELETED", "* SEARCH 2\r\n")]).await;
+        assert_eq!(r.unwrap().uids, vec![1, 2]);
+        assert_eq!(lines, ["UID SEARCH BEFORE 7-Jun-2026", "UID SEARCH DELETED", "UID STORE 1:2 +FLAGS.SILENT (\\Deleted)", "EXPUNGE"]);
     }
 }

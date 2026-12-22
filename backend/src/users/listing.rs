@@ -21,8 +21,15 @@ const FRESH: Duration = Duration::from_secs(30);
 /// How soon a login not in the list may ask the helper again.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// One login as the directory lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedAccount {
+    login: String,
+    disabled: bool,
+}
+
 /// The listed logins by their lower-case form, as listed.
-type Listed = Arc<HashMap<String, String>>;
+type Listed = Arc<HashMap<String, ListedAccount>>;
 type Cache = HashMap<String, (Instant, Listed)>;
 
 /// Per helper command (tests run several side by side).
@@ -31,7 +38,7 @@ static LISTS: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 static LISTING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 enum Cached {
-    Found(String),
+    Found(ListedAccount),
     NotListed,
     Stale,
 }
@@ -46,21 +53,20 @@ fn cached(command: &str, wanted: &str) -> Cached {
     }
 }
 
-/// The login as the directory lists it, `None` when it is not listed, or
-/// `login` unchanged without a directory. `Err`: the helper failed (sign-in
-/// is refused, not let through).
-pub async fn listed_login(config: &AppConfig, login: &str) -> Result<Option<String>, String> {
-    let Some(command) = config.user_directory_command.clone() else { return Ok(Some(login.to_string())) };
+async fn lookup(config: &AppConfig, login: &str) -> Result<Option<ListedAccount>, String> {
+    let Some(command) = config.user_directory_command.clone() else {
+        return Ok(Some(ListedAccount { login: login.to_string(), disabled: false }));
+    };
     let wanted = login.trim().to_lowercase();
     match cached(&command, &wanted) {
-        Cached::Found(l) => return Ok(Some(l)),
+        Cached::Found(a) => return Ok(Some(a)),
         Cached::NotListed => return Ok(None),
         Cached::Stale => {}
     }
     let _running = LISTING.lock().await;
     // Listed while this one waited?
     match cached(&command, &wanted) {
-        Cached::Found(l) => return Ok(Some(l)),
+        Cached::Found(a) => return Ok(Some(a)),
         Cached::NotListed => return Ok(None),
         Cached::Stale => {}
     }
@@ -69,16 +75,33 @@ pub async fn listed_login(config: &AppConfig, login: &str) -> Result<Option<Stri
         .map_err(|e| format!("The user directory could not be listed: {e:?}"))?;
     let value: serde_json::Value =
         serde_json::from_str(&out).map_err(|e| format!("The user directory's list is unreadable: {e}"))?;
-    let users: HashMap<String, String> = value["users"]
+    let users: HashMap<String, ListedAccount> = value["users"]
         .as_array()
         .ok_or("The user directory's list has no users")?
         .iter()
-        .filter_map(|u| u["username"].as_str())
-        .map(|u| (u.trim().to_lowercase(), u.trim().to_string()))
+        .filter_map(|u| {
+            let login = u["username"].as_str()?.trim().to_string();
+            let disabled = u["disabled"].as_bool().unwrap_or(false);
+            Some((login.to_lowercase(), ListedAccount { login, disabled }))
+        })
         .collect();
     let found = users.get(&wanted).cloned();
     LISTS.lock().unwrap_or_else(|e| e.into_inner()).insert(command, (Instant::now(), Arc::new(users)));
     Ok(found)
+}
+
+/// The login as the directory lists it, `None` when it is not listed, or
+/// `login` unchanged without a directory. `Err`: the helper failed (sign-in
+/// is refused, not let through).
+pub async fn listed_login(config: &AppConfig, login: &str) -> Result<Option<String>, String> {
+    Ok(lookup(config, login).await?.map(|a| a.login))
+}
+
+/// As [`listed_login`], but also `None` for an account the directory marks
+/// disabled. Used where no IMAP password check follows (SSO sign-in and the
+/// mailbox-token introspection).
+pub async fn listed_active_login(config: &AppConfig, login: &str) -> Result<Option<String>, String> {
+    Ok(lookup(config, login).await?.filter(|a| !a.disabled).map(|a| a.login))
 }
 
 #[cfg(test)]

@@ -136,3 +136,20 @@ describe("helpers", () => {
     expect(networkLogins(undefined, "whatsapp")).toEqual([]);
   });
 });
+
+describe("chat list: finding a chat by name", () => {
+  it("finds names in look-alike letters as the letters they look like", () => {
+    const rooms = [room({ id: "!t", name: "ʇoɯɐs [-]", network: "slack" }), room({ id: "!o", name: "Other" })];
+    expect(applyChatFilter(rooms, null, "tomas").map((r) => r.id)).toEqual(["!t"]);
+  });
+
+  it("finds the user's own chat on a network by the login's name too, whatever their name there", () => {
+    const logins = new Map([["slack:t0team-u0alex", "acme - alex@example.com"]]);
+    const own = room({ id: "!own", name: "ꖾꗍꖦ (you)", network: "slack", own_chat: true, logins: ["slack:t0team-u0alex"] });
+    const other = room({ id: "!sam", name: "Sam Reed", network: "slack", logins: ["slack:t0team-u0alex"] });
+    expect(applyChatFilter([own, other], null, "alex", logins).map((r) => r.id)).toEqual(["!own"]);
+    expect(applyChatFilter([own, other], null, "acme", logins).map((r) => r.id)).toEqual(["!own"]);
+    // Not the user's own chat: only its own title counts.
+    expect(applyChatFilter([own, other], null, "sam", logins).map((r) => r.id)).toEqual(["!sam"]);
+  });
+});

@@ -1,0 +1,596 @@
+#[template] The one source of the CasaOS and umbrelOS apps' compose files,
+#[template] deploy/casaos/docker-compose.yml and
+#[template] deploy/umbrel/rave/docker-compose.yml: change this file and run
+#[template] scripts/app-stores.sh (CI runs it with --check). Plain lines go to
+#[template] both; a line starting "#[casaos] " or "#[umbrel] " only to that
+#[template] app (without the prefix); "#[template]" lines to neither.
+#[template] scripts/release.sh edits the image lines here and regenerates.
+#[casaos] # Rave for CasaOS and ZimaOS: the webmail, Dovecot as its mailbox store, and
+#[casaos] # the rave-office converter for previews of Office files, as one app. See
+#[casaos] # docs/casaos.md.
+#[umbrel] # Rave for umbrelOS: the webmail, Dovecot as its mailbox store, and the
+#[umbrel] # rave-office converter for previews of Office files, as one app. See
+#[umbrel] # docs/umbrel.md.
+#
+#[casaos] # The same file is the source for the ZimaOS/CasaOS App Store
+#[casaos] # (Apps/Rave/docker-compose.yml there) and works as a custom install
+#[casaos] # (CasaOS: + -> Install a customized app -> Import; ZimaOS: + -> Install
+#[casaos] # Custom App -> YAML).
+#[umbrel] # umbrelOS gives each service a container name (rave_web_1 and so on),
+#[umbrel] # puts every service on its shared network (umbrel_main_network) and
+#[umbrel] # sends the app's port (umbrel-app.yml) to APP_HOST:APP_PORT through its
+#[umbrel] # own gateway, which asks for the Umbrel login first (except the paths in
+#[umbrel] # PROXY_AUTH_WHITELIST).
+#
+#[casaos] # Rules for the scripts and configs below (configs: content:), all found
+#[casaos] # the hard way on CasaOS 0.4.15 and ZimaOS 1.8.1:
+#[casaos] #   - NO DOLLAR SIGNS: CasaOS and ZimaOS interpolate this file (twice on
+#[casaos] #     ZimaOS), so even an escaped shell variable arrives empty. The
+#[casaos] #     scripts read the environment with printenv instead. ($AppID and
+#[casaos] #     $TZ outside them are meant to be filled in by CasaOS.)
+#[casaos] #   - NO ANGLE BRACKETS anywhere: ZimaOS takes them for placeholders and
+#[casaos] #     refuses to install.
+#[casaos] #   - SHORT LINES (under about 70 characters) in the configs: ZimaOS
+#[casaos] #     rewrites a script with long lines and can then no longer save the
+#[casaos] #     app's settings ("generated override does not reproduce submitted
+#[casaos] #     Compose"), so the image tag could not be changed.
+#[casaos] #   - Service names start with "rave": CasaOS opens the settings on the
+#[casaos] #     first one in alphabetical order.
+#[casaos]
+#[casaos] name: rave
+#[umbrel] # The scripts and configs below are the CasaOS app's (deploy/casaos), kept
+#[umbrel] # free of dollar signs so the two stay easy to compare.
+
+services:
+#[casaos]   rave:
+#[casaos]     image: ghcr.io/henrikekblad/rave:0.24.0
+#[casaos]     container_name: rave
+#[casaos]     restart: unless-stopped
+#[umbrel]   app_proxy:
+#[umbrel]     environment:
+#[umbrel]       APP_HOST: rave_web_1
+#[umbrel]       APP_PORT: 3001
+#[umbrel]       # The Umbrel login stays in front of all of Rave: nobody else on the
+#[umbrel]       # network sees a fresh install's first-run page, and only people
+#[umbrel]       # with an Umbrel login reach Rave's sign-in. That matters more here
+#[umbrel]       # than elsewhere, as umbrelOS does not pass on the client's address
+#[umbrel]       # (see TRUSTED_PROXIES below), so Rave's sign-in limits count every
+#[umbrel]       # client as one. Only the web app manifest and its icons are open:
+#[umbrel]       # the browser reads them without cookies, and installing Rave as an
+#[umbrel]       # app needs them. The Android app and AI agents need the Umbrel
+#[umbrel]       # login off (the app's settings: Require Umbrel login); see
+#[umbrel]       # docs/umbrel.md.
+#[umbrel]       PROXY_AUTH_WHITELIST: "/manifest.webmanifest,/icon*,/apple-touch-icon.png,/notification-icon.svg"
+#[umbrel]
+#[umbrel]   web:
+#[umbrel]     image: ghcr.io/henrikekblad/rave:0.24.0@sha256:a58e873450d00d2cfe12b5db41ee41b147cf2c0165f391dfb09779bff55bc1cb
+#[umbrel]     restart: on-failure
+    depends_on:
+#[casaos]       rave-dovecot:
+#[umbrel]       dovecot:
+        condition: service_healthy
+#[casaos]       rave-office-convert:
+#[umbrel]       convert:
+        condition: service_started
+#[casaos]     # Locks down the data folder (configs: rave-start.sh), then starts Rave.
+#[casaos]     # The first administrator is made in the browser: Rave shows "Create the
+#[casaos]     # first administrator" while there are no users, with a setup code that
+#[casaos]     # it prints in this container's log.
+#[umbrel]     # Locks down the data folder and, while there are no users, makes the
+#[umbrel]     # administrator admin with the password umbrelOS shows in the app's
+#[umbrel]     # info (configs: rave-start.sh), then starts Rave.
+    entrypoint: ["/bin/sh", "/stack/rave-start.sh"]
+    configs:
+      - source: rave-start.sh
+        target: /stack/rave-start.sh
+    environment:
+      # --- Administrators -------------------------------------------------
+#[casaos]       # Empty: the login made on the first-run page is the administrator.
+#[umbrel]       # Empty: admin, the login made on the first start, is the
+#[umbrel]       # administrator (or, on an install from before, the one made on the
+#[umbrel]       # first-run page). Set, it alone decides: include admin to keep it.
+      RAVE_ADMINS: ""
+#[casaos]       # --- Web on the LAN and behind HTTPS ---------------------------------
+#[umbrel]       # The first administrator's password: the one umbrelOS derives for
+#[umbrel]       # the app and shows in its info (umbrel-app.yml:
+#[umbrel]       # deterministicPassword). Used only while there are no users; Rave
+#[umbrel]       # itself never sees it (rave-start.sh unsets it).
+#[umbrel]       UMBREL_APP_PASSWORD: ${APP_PASSWORD}
+#[umbrel]       # --- Web, behind umbrelOS ---------------------------------------------
+      ENVIRONMENT: production
+#[casaos]       # auto: Secure cookies over https, not over http on the LAN.
+#[umbrel]       # auto: Secure cookies over https (umbrelOS serves the app's port
+#[umbrel]       # over both), plain ones over http on the LAN.
+      COOKIE_SECURE: auto
+#[casaos]       # Administrators need two-step verification (an authenticator app)
+#[casaos]       # before Settings -> Administration opens.
+      RAVE_ADMIN_REQUIRE_2FA: "true"
+#[casaos]       TZ: $TZ
+#[casaos]       # --- Mail store (the rave-dovecot service) -------------------------------
+#[casaos]       IMAP_HOST: rave-dovecot
+#[umbrel]       # umbrelOS's gateway (in umbreld, on the host) reaches Rave from the
+#[umbrel]       # network's gateway address, 10.21.0.1. It replaces X-Forwarded-For
+#[umbrel]       # with its own loopback address (127.0.0.1), never the browser's,
+#[umbrel]       # so trusting it would gain nothing: Rave cannot tell clients apart
+#[umbrel]       # behind umbrelOS either way, and its sign-in limits count them all
+#[umbrel]       # as one. X-Forwarded-Proto is right, and is all COOKIE_SECURE=auto
+#[umbrel]       # needs (headers only add Secure, so it needs no trust).
+#[umbrel]       TRUSTED_PROXIES: ""
+#[umbrel]       # --- Mail store (the dovecot service) ----------------------------------
+#[umbrel]       IMAP_HOST: rave_dovecot_1
+      IMAP_PORT: "143"
+      TLS_ENABLED: "false"
+      ALLOW_CUSTOM_MAIL_SERVERS: "false"
+#[casaos]       SIEVE_HOST: rave-dovecot
+#[umbrel]       SIEVE_HOST: rave_dovecot_1
+      SIEVE_PORT: "4190"
+      SIEVE_SCRIPT: active
+#[casaos]       LMTP_HOST: rave-dovecot
+#[umbrel]       LMTP_HOST: rave_dovecot_1
+      LMTP_PORT: "24"
+      LMTP_RECIPIENT: "{login}"
+      LOGIN_CASE: lower
+      LOGIN_REQUIRE_ADDRESS: "false"
+      PASSWORD_CHANGE_COMMAND: /app/rav-email-server user-directory passwd-file /etc/dovecot/auth/passwd
+      USER_DIRECTORY_COMMAND: /app/rav-email-server user-directory passwd-file /etc/dovecot/auth/passwd
+#[casaos]       DOVEADM_API_URL: http://rave-dovecot:8080/doveadm/v1
+#[umbrel]       DOVEADM_API_URL: http://rave_dovecot_1:8080/doveadm/v1
+      DOVEADM_API_KEY_FILE: /etc/dovecot/auth/doveadm-api.key
+      # --- Search -----------------------------------------------------------
+      SERVER_SEARCH: "off"
+      # --- Files ------------------------------------------------------------
+      # Your own files next to mail and chat (kept under /data). "false" hides it.
+      FILES_ENABLED: "true"
+#[casaos]       # --- Office previews (the rave-office-convert service) ----------------
+#[umbrel]       # --- Office previews (the convert service) ----------------------------
+      # Word, PowerPoint, Excel, OpenDocument text and RTF files turn into
+      # PDF for the preview. Old Excel files (xls) and OpenDocument
+      # presentations (odp) are offered for download.
+#[casaos]       OFFICE_CLI_URL: http://rave-office-convert:3000
+#[umbrel]       OFFICE_CLI_URL: http://rave_convert_1:3000
+      # --- Connected accounts ----------------------------------------------
+      FETCH_ACCOUNTS_ENABLED: "true"
+      IDENTITY_SMTP_ENABLED: "true"
+      FETCH_MAX_ACCOUNTS: "10"
+      BACKGROUND_WATCH: "true"
+      # --- Sessions -----------------------------------------------------------
+      SESSION_PERSIST: "true"
+      SESSION_TIMEOUT_HOURS: "720"
+#[casaos]       # Empty: the port is open to the LAN, and a listed address could
+#[casaos]       # claim any client address (and dodge the sign-in limits). Behind a
+#[casaos]       # reverse proxy, set the proxy's own address.
+#[casaos]       TRUSTED_PROXIES: ""
+      # Chat: users may connect their own Matrix account (Settings →
+      # Chat). "off": no one can.
+      MATRIX_EXTERNAL: "on"
+      DATA_DIR: /data
+      RUST_LOG: info,tantivy=warn,async_imap=warn
+    volumes:
+#[casaos]       - type: bind
+#[casaos]         source: /DATA/AppData/$AppID/data
+#[casaos]         target: /data
+#[casaos]       - type: bind
+#[casaos]         source: /DATA/AppData/$AppID/auth
+#[casaos]         target: /etc/dovecot/auth
+#[casaos]       - type: bind
+#[casaos]         source: /DATA/AppData/$AppID/mail
+#[casaos]         target: /srv/vmail
+#[casaos]         read_only: true
+#[casaos]     ports:
+#[casaos]       - target: 3001
+#[casaos]         published: "3011"
+#[casaos]         protocol: tcp
+#[umbrel]       - ${APP_DATA_DIR}/data/rave:/data
+#[umbrel]       - ${APP_DATA_DIR}/data/auth:/etc/dovecot/auth
+#[umbrel]       - ${APP_DATA_DIR}/data/mail:/srv/vmail:ro
+    networks:
+#[casaos]       - rave-internal
+#[casaos]       - rave-office-cli
+#[casaos]       - rave-edge
+#[casaos]     x-casaos:
+#[casaos]       ports:
+#[casaos]         - container: "3001"
+#[casaos]           description:
+#[casaos]             en_US: Web UI (http)
+#[casaos]       volumes:
+#[casaos]         - container: /data
+#[casaos]           description:
+#[casaos]             en_US: Rave's settings, caches, search index and the keys that encrypt connected accounts
+#[casaos]         - container: /etc/dovecot/auth
+#[casaos]           description:
+#[casaos]             en_US: The user list (shared with Dovecot)
+#[casaos]         - container: /srv/vmail
+#[casaos]           description:
+#[casaos]             en_US: The mailboxes, read-only (for user export)
+#[casaos]       envs:
+#[casaos]         - container: RAVE_ADMINS
+#[casaos]           description:
+#[casaos]             en_US: Optional. Administrator logins, comma-separated. Empty, the login made on the first-run page is the administrator.
+#[casaos]         - container: TRUSTED_PROXIES
+#[casaos]           description:
+#[casaos]             en_US: Empty unless an HTTPS reverse proxy is in front; then only that proxy's address (e.g. 192.168.1.5).
+#[casaos]         - container: COOKIE_SECURE
+#[casaos]           description:
+#[casaos]             en_US: auto marks the sign-in cookies Secure over https and not over plain http on the LAN; true always.
+#[casaos]         - container: RAVE_ADMIN_REQUIRE_2FA
+#[casaos]           description:
+#[casaos]             en_US: true makes administrators set up an authenticator app before they can manage users.
+#[casaos]         - container: FILES_ENABLED
+#[casaos]           description:
+#[casaos]             en_US: true shows Files, each user's own files and folders next to their mail (5 GB each unless FILES_QUOTA_MB is set); false hides it.
+#[umbrel]       - default
+#[umbrel]       - internal
+#[umbrel]       - office-cli
+
+#[casaos]   rave-dovecot:
+#[casaos]     # The -root variant starts as root and runs mail as UID 1000.
+#[casaos]     image: dovecot/dovecot:2.4.5-root
+#[casaos]     container_name: rave-dovecot
+#[casaos]     restart: unless-stopped
+#[umbrel]   dovecot:
+#[umbrel]     # The -root variant starts as root and runs mail as UID 1000, the
+#[umbrel]     # owner umbrelOS gives the app's data folders.
+#[umbrel]     image: dovecot/dovecot:2.4.5-root@sha256:29d872466817e9f1bc5b4bb9a9702d16c4c56a42c934cfa32393b86ac4dbc2c2
+#[umbrel]     restart: on-failure
+    command: ["sh", "/stack/dovecot-start.sh"]
+    configs:
+      - source: dovecot.conf
+        target: /etc/dovecot/dovecot.conf
+      - source: dovecot-start.sh
+        target: /stack/dovecot-start.sh
+      - source: rave-flags.sieve
+        target: /stack/rave-flags.sieve
+    volumes:
+#[casaos]       - type: bind
+#[casaos]         source: /DATA/AppData/$AppID/auth
+#[casaos]         target: /etc/dovecot/auth
+#[casaos]       - type: bind
+#[casaos]         source: /DATA/AppData/$AppID/mail
+#[casaos]         target: /srv/vmail
+#[casaos]     # The doveadm HTTP port, not IMAP: a bare connection to IMAP logs
+#[casaos]     # "Login aborted" every 10 s, and CasaOS shows all three services in
+#[casaos]     # one log, where that buried the setup code. Dovecot opens all its
+#[casaos]     # ports together.
+#[umbrel]       - ${APP_DATA_DIR}/data/auth:/etc/dovecot/auth
+#[umbrel]       - ${APP_DATA_DIR}/data/mail:/srv/vmail
+    healthcheck:
+#[casaos]       test: ["CMD", "nc", "-z", "127.0.0.1", "8080"]
+#[umbrel]       test: ["CMD", "nc", "-z", "127.0.0.1", "143"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+#[umbrel]     # Only on the app's own network: Dovecot takes plain-text logins, and
+#[umbrel]     # the doveadm API answers on port 8080.
+    networks:
+#[casaos]       - rave-internal
+#[casaos]     x-casaos:
+#[casaos]       volumes:
+#[casaos]         - container: /srv/vmail
+#[casaos]           description:
+#[casaos]             en_US: The mailboxes (Maildir), owned by UID 1000
+#[casaos]         - container: /etc/dovecot/auth
+#[casaos]           description:
+#[casaos]             en_US: The user list and the doveadm API key
+#[umbrel]       - internal
+
+#[casaos]   rave-office-convert:
+#[umbrel]   convert:
+    # Turns the Office files Rave previews into PDF with ArtCraft's
+    # command-line tools (deploy/stack/compose.convert.yml): only the
+    # converter, not the document editors. The rave-office image of the
+#[casaos]     # same release as rave above.
+#[casaos]     image: ghcr.io/henrikekblad/rave-office:0.24.0
+#[casaos]     container_name: rave-office-convert
+#[casaos]     restart: unless-stopped
+#[umbrel]     # same release as web above.
+#[umbrel]     # TODO at release: pin by digest like web (tag@sha256:...), the
+#[umbrel]     # manifest list's digest of ghcr.io/henrikekblad/rave-office.
+#[umbrel]     image: ghcr.io/henrikekblad/rave-office:0.24.0@sha256:8b245afc6ccca59dd839fc8948c5a9d0dcafc6e98b046287edc57a335cdd7971
+#[umbrel]     restart: on-failure
+    command: ["convert"]
+    environment:
+      # Above OFFICE_PREVIEW_MAX_MB (25; Rave sends nothing larger).
+      CONVERT_MAX_MB: "30"
+      CONVERT_TIMEOUT_SECS: "60"
+      CONVERT_CONCURRENCY: "2"
+    # It reads untrusted files: memory, CPU and processes capped, nothing
+    # in the image changed, the files being converted in memory only.
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "rave-office-convert", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+#[casaos]     # No ports and no internet; only Rave joins its network.
+#[umbrel]     # No port and no internet; only Rave joins its network.
+    networks:
+#[casaos]       - rave-office-cli
+#[umbrel]       - office-cli
+
+networks:
+#[casaos]   # Rave and Dovecot; no way out, no published ports.
+#[casaos]   rave-internal:
+#[casaos]     name: rave-internal
+#[umbrel]   # Rave and Dovecot: no other app reaches Dovecot, and it reaches nothing
+#[umbrel]   # outside. Rave is on umbrelOS's network (default) too.
+#[umbrel]   internal:
+    internal: true
+#[casaos]   # Rave and the converter only (not Dovecot); no way out either.
+#[casaos]   rave-office-cli:
+#[casaos]     name: rave-office-cli
+#[umbrel]   # Rave and the converter only (not Dovecot); no way out to the internet.
+#[umbrel]   office-cli:
+    internal: true
+#[casaos]   # Rave's way out (fetching other accounts, sending, OAuth) and the web port.
+#[casaos]   rave-edge:
+#[casaos]     name: rave-edge
+
+configs:
+  rave-start.sh:
+    content: |
+#[casaos]       # Rave for CasaOS. No dollar signs (see the top of
+#[casaos]       # docker-compose.yml), and short lines: ZimaOS rewrites long ones
+#[casaos]       # and then cannot save the app's settings.
+#[casaos]       #
+#[casaos]       # CasaOS creates the app's folders world-writable; this one holds
+#[casaos]       # the keys that decrypt connected accounts.
+#[umbrel]       # Rave for umbrelOS. umbrelOS creates the data folder for UID
+#[umbrel]       # 1000; this one holds the keys that decrypt connected accounts.
+      chmod 0700 /data
+#[umbrel]       # The first administrator: while the user list is empty, the login
+#[umbrel]       # admin with the password umbrelOS shows in the app's info. An
+#[umbrel]       # existing user is never touched, so a password changed in Rave
+#[umbrel]       # stays (and the one umbrelOS shows is only the first one).
+#[umbrel]       cd /etc/dovecot/auth
+#[umbrel]       # The helper's own list says whether there are users; anything but
+#[umbrel]       # an empty list (an error too) leaves the file alone.
+#[umbrel]       if printf '{"op":"list"}' |
+#[umbrel]           /app/rav-email-server user-directory passwd-file passwd |
+#[umbrel]           grep -q '"users": *\[ *\]' &&
+#[umbrel]         printenv UMBREL_APP_PASSWORD | grep -q .
+#[umbrel]       then
+#[umbrel]         echo "rave-umbrel: no users yet; creating the administrator admin"
+#[umbrel]         {
+#[umbrel]           printf '{"op":"add","username":"admin","password":"'
+#[umbrel]           printenv UMBREL_APP_PASSWORD | tr -d '\r\n' |
+#[umbrel]             sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+#[umbrel]           printf '"}'
+#[umbrel]         } | /app/rav-email-server user-directory passwd-file passwd &&
+#[umbrel]           echo admin > /data/umbrel-admin ||
+#[umbrel]           echo "rave-umbrel: the administrator could not be created" \
+#[umbrel]             "(see above); Rave shows its first-run page instead"
+#[umbrel]       fi
+#[umbrel]       unset UMBREL_APP_PASSWORD
+#[umbrel]       # admin is the administrator while RAVE_ADMINS is empty (the app's
+#[umbrel]       # settings). An install from before this script keeps the one made
+#[umbrel]       # on the first-run page (DATA_DIR/first-admin.json).
+#[umbrel]       if ! printenv RAVE_ADMINS | grep -q '[^ ,]' &&
+#[umbrel]         [ -s /data/umbrel-admin ]
+#[umbrel]       then
+#[umbrel]         RAVE_ADMINS=`cat /data/umbrel-admin`
+#[umbrel]         export RAVE_ADMINS
+#[umbrel]       fi
+      cd /app
+      exec /app/rav-email-server
+
+  dovecot-start.sh:
+    content: |
+#[casaos]       # Dovecot for Rave on CasaOS: deploy/stack/dovecot/start.sh with
+#[casaos]       # the stack's defaults (no dollar signs, short lines).
+#[umbrel]       # Dovecot for Rave on umbrelOS: deploy/stack/dovecot/start.sh with
+#[umbrel]       # the stack's defaults (the CasaOS app's script).
+      set -eu
+      # Readable by the mail user, who runs the flags script on delivery.
+      mkdir -p /etc/dovecot/sieve
+      chmod 0755 /etc/dovecot/sieve
+      umask 077
+      mkdir -p /etc/dovecot/auth
+      cd /etc/dovecot/auth
+#[casaos]       # CasaOS creates the app's folders world-writable: the user list
+#[casaos]       # is for root only (Rave and Dovecot's auth process).
+#[umbrel]       # The user list is for root only (Rave and Dovecot's auth process).
+      chmod 0700 .
+      : >> passwd
+      # The doveadm API key Rave uses: made once, kept here.
+      if [ ! -s doveadm-api.key ]; then
+        od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > key.new
+        mv key.new doveadm-api.key
+      fi
+      chmod 0600 doveadm-api.key
+      {
+        printf 'doveadm_api_key = '
+        cat doveadm-api.key
+        echo
+      } > /etc/dovecot/doveadm-api.conf
+      umask 022
+      # A new mail folder belongs to root: hand its top directory to
+      # the mail user. An existing one keeps its owner.
+      find /srv/vmail -maxdepth 0 -user 0 \
+        -exec chown 1000:1000 {} + -exec chmod 0750 {} +
+      # Keeps fetched mail's read, starred and answered state.
+      cd /etc/dovecot/sieve
+      cp /stack/rave-flags.sieve rave-flags.sieve
+      /dovecot/bin/sievec rave-flags.sieve
+      exec /dovecot/sbin/dovecot -F
+
+  rave-flags.sieve:
+    content: |
+      # Rave puts X-Rave-Flags on the fetched mail it delivers.
+      require "imap4flags";
+      if header :contains "X-Rave-Flags" "seen" {
+        addflag "\\Seen";
+      }
+      if header :contains "X-Rave-Flags" "flagged" {
+        addflag "\\Flagged";
+      }
+      if header :contains "X-Rave-Flags" "answered" {
+        addflag "\\Answered";
+      }
+
+  dovecot.conf:
+    content: |
+#[casaos]       # Dovecot for Rave on CasaOS: deploy/stack/dovecot/dovecot.conf
+#[umbrel]       # Dovecot for Rave on umbrelOS: deploy/stack/dovecot/dovecot.conf
+      # with the stack's default storage settings written in.
+      dovecot_config_version = 2.4.3
+      dovecot_storage_version = 2.4.3
+      protocols = imap lmtp sieve
+      log_path = /dev/stdout
+
+      # Users: Rave's user list (Settings -> Administration -> Users).
+      passdb passwd-file {
+        passwd_file_path = /etc/dovecot/auth/passwd
+      }
+      userdb passwd-file {
+        passwd_file_path = /etc/dovecot/auth/passwd
+      }
+      service auth {
+        user = root
+      }
+      auth_username_format = %{user | lower}
+      # Only Rave reaches Dovecot, on the app's internal network.
+      auth_allow_cleartext = yes
+      auth_cache_size = 0
+
+      # Mail: Maildir per user, owned by UID 1000.
+      mail_uid = 1000
+      mail_gid = 1000
+      first_valid_uid = 1
+      first_valid_gid = 1
+      mail_driver = maildir
+      mail_home = /srv/vmail/%{user | domain}/%{user | username}
+      mail_path = %{home}/Maildir
+      mailbox_list_layout = maildir++
+      namespace inbox {
+        inbox = yes
+        separator = /
+        mailbox Sent {
+          special_use = \Sent
+          auto = subscribe
+        }
+        mailbox Drafts {
+          special_use = \Drafts
+          auto = subscribe
+        }
+        mailbox Junk {
+          special_use = \Junk
+          auto = subscribe
+        }
+        mailbox Trash {
+          special_use = \Trash
+          auto = subscribe
+        }
+        mailbox Archive {
+          special_use = \Archive
+          auto = subscribe
+        }
+      }
+
+      service imap-login {
+        inet_listener imap {
+          port = 143
+        }
+      }
+      ssl = no
+
+      # Fetched mail is delivered over LMTP, through the user's filters.
+      service lmtp {
+        inet_listener lmtp {
+          port = 24
+        }
+      }
+      protocol lmtp {
+        mail_plugins {
+          sieve = yes
+        }
+      }
+      lda_mailbox_autocreate = yes
+      lda_mailbox_autosubscribe = yes
+
+      # Filters: edited in Rave over ManageSieve.
+      service managesieve-login {
+        inet_listener sieve {
+          port = 4190
+        }
+      }
+      sieve_script personal {
+        driver = file
+        path = ~/sieve
+        active_path = ~/.dovecot.sieve
+      }
+      sieve_script rave_flags {
+        type = before
+        driver = file
+        path = /etc/dovecot/sieve/rave-flags.sieve
+      }
+      sieve_extensions {
+        vacation = no
+        enotify = no
+      }
+      sieve_max_redirects = 0
+
+      # doveadm HTTP API: user export and deletion from Rave.
+      service doveadm {
+        inet_listener http {
+          port = 8080
+        }
+      }
+      !include /etc/dovecot/doveadm-api.conf
+#[casaos]
+#[casaos] x-casaos:
+#[casaos]   id: se.sensnology.rave
+#[casaos]   main: rave
+#[casaos]   index: /
+#[casaos]   port_map: "3011"
+#[casaos]   scheme: http
+#[casaos]   architectures:
+#[casaos]     - amd64
+#[casaos]     - arm64
+#[casaos]   author: Henrik Ekblad
+#[casaos]   developer: Henrik Ekblad
+#[casaos]   category: Productivity
+#[casaos]   icon: https://cdn.jsdelivr.net/gh/henrikekblad/rave@main/frontend/public/icon.svg
+#[casaos]   thumbnail: https://cdn.jsdelivr.net/gh/henrikekblad/rave@main/deploy/casaos/thumbnail.png
+#[casaos]   screenshot_link:
+#[casaos]     - https://cdn.jsdelivr.net/gh/henrikekblad/rave@main/deploy/casaos/screenshot-1.png
+#[casaos]     - https://cdn.jsdelivr.net/gh/henrikekblad/rave@main/deploy/casaos/screenshot-2.png
+#[casaos]     - https://cdn.jsdelivr.net/gh/henrikekblad/rave@main/deploy/casaos/screenshot-3.png
+#[casaos]   title:
+#[casaos]     en_US: Rave
+#[casaos]   tagline:
+#[casaos]     en_US: All your mail in one self-hosted mailbox
+#[casaos]   description:
+#[casaos]     en_US: |
+#[casaos]       Rave is a fast webmail that collects the mail of your Gmail, Outlook.com, work and other accounts into a mailbox of your own. It runs your filters on everything, sends each reply through the account it belongs to, and searches all of it, including the text inside PDF, Office and OpenDocument attachments and scans (Rave reads them itself, with OCR).
+#[casaos]
+#[casaos]       Threads, quick filters, tags, snooze, scheduled send, templates, a calendar with CalDAV and Google sync, keyboard shortcuts, and an installable app for phones and desktops. Several people can each have their own mailbox.
+#[casaos]
+#[casaos]       Word, PowerPoint, Excel, OpenDocument text and RTF attachments and files open as previews.
+#[casaos]
+#[casaos]       This app includes Dovecot (the mailbox store) and the rave-office converter for those previews, which has no network access. There is no mail server facing the internet: Rave fetches from your existing accounts and sends through their SMTP servers.
+#[casaos]   tips:
+#[casaos]     before_install:
+#[casaos]       en_US: |
+#[casaos]         After the install, open Rave: it asks you to create the first administrator. It wants a setup code, which Rave prints in its log when it starts: open the app's log (CasaOS: the app card's menu, Settings, the terminal icon at the top right, Logs tab; ZimaOS: the app card's menu, Logs, rave tab) and copy the code from the lines "Rave first-run setup". The code changes when Rave restarts.
+#[casaos]
+#[casaos]         Then sign in and add your mail accounts under Settings -> My account -> Accounts. More people: Settings -> Administration -> Users (the administrator needs an authenticator app first).
+#[casaos]
+#[casaos]         Rave runs over plain http on the LAN. For use outside your home, put it behind an HTTPS reverse proxy: the sign-in cookies then become Secure by themselves (COOKIE_SECURE=auto). Needs about 1.5 GB of free memory.
+#[casaos]   website: https://rave.sensnology.se
+#[casaos]   repo: https://github.com/henrikekblad/rave
+#[casaos]   docs: https://rave.sensnology.se/docs/casaos
+#[casaos]   support: https://github.com/henrikekblad/rave/issues
+#[casaos]   version: "0.24.0"
+#[casaos]   update_at: "2026-12-21"
+#[casaos]   release_notes:
+#[casaos]     en_US: First version in the App Store.

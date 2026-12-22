@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn relay_url_from_config() {
-        let mut c: crate::config::AppConfig = figment::Figment::new().extract().unwrap();
+        let mut c = crate::config::AppConfig::test_defaults();
         assert_eq!(relay_url(&c), None);
         c.native_push_relay = Some("  ".into());
         assert_eq!(relay_url(&c), None);

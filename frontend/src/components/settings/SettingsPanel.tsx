@@ -12,11 +12,11 @@ import {
   DEFAULT_SETTINGS_TAB,
   settingsTab,
   type SettingsEntry,
-  type SettingsRequirement,
   type SettingsTabId,
 } from "@/lib/settingsRegistry";
 import { useTranslations } from "@/lib/i18n";
 import { useSettingsTarget } from "@/lib/settingsTarget";
+import { useSettingsRequirements } from "@/hooks/useSettingsRequirements";
 import { SettingsNav } from "./SettingsNav";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { ReadingSettings } from "./ReadingSettings";
@@ -29,20 +29,22 @@ import { TagsSettings } from "./TagsSettings";
 import { FiltersSettings } from "./FiltersSettings";
 import { VacationSettings } from "./VacationSettings";
 import { CalendarSettings } from "./CalendarSettings";
+import { ContactsSettings } from "./ContactsSettings";
 import { SignInSettings } from "./SignInSettings";
 import { AccountsSettings } from "./accounts/AccountsSettings";
 import { SecuritySettings } from "./SecuritySettings";
 import { PgpSettings } from "./PgpSettings";
 import { StatusSettings } from "./StatusSettings";
+import { ActivitySettings } from "./activity/ActivitySettings";
 import { UsersSettings } from "./admin/UsersSettings";
+import { SsoAdminSettings } from "./SsoSettingsCard";
 import { AboutSettings } from "./AboutSettings";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { isNativeApp } from "@/lib/nativeBridge";
 import { DemoTabNotice } from "@/components/shared/DemoLocked";
 import { AgentsSettings } from "./AgentsSettings";
 import { WebhooksSettings } from "./WebhooksSettings";
 import { ChatSettings } from "./ChatSettings";
-import { useChatAvailable } from "@/hooks/useChat";
+import { NotesSettings } from "./NotesSettings";
 import { useSignOut } from "@/hooks/useSignOut";
 import { AccountSwitcher } from "@/components/accounts/AccountSwitcher";
 
@@ -59,14 +61,18 @@ const TAB_CONTENT: Record<SettingsTabId, () => ReactNode> = {
   filters: () => <FiltersSettings />,
   vacation: () => <VacationSettings />,
   calendars: () => <CalendarSettings />,
+  contacts: () => <ContactsSettings />,
   chat: () => <ChatSettings />,
+  notes: () => <NotesSettings />,
   signin: () => <SignInSettings />,
   security: () => <SecuritySettings />,
   agents: () => <AgentsSettings />,
   webhooks: () => <WebhooksSettings />,
   pgp: () => <PgpSettings />,
   status: () => <StatusSettings />,
+  activity: () => <ActivitySettings />,
   users: () => <UsersSettings />,
+  sso: () => <SsoAdminSettings />,
   about: () => <AboutSettings />,
 };
 
@@ -88,35 +94,9 @@ export function SettingsPanel() {
   const effectiveAnimationMode = useUiStore((s) => s.effectiveAnimationMode);
   const storedTab = useUiStore((s) => s.settingsTab);
   const setSettingsTab = useUiStore((s) => s.setSettingsTab);
-  const pgp = useServerCapability("pgp");
-  const passwordChange = useServerCapability("password_change", false);
-  const fetchAccounts = useServerCapability("fetch_accounts", false);
-  const identitySmtp = useServerCapability("identity_smtp", false);
-  const adminCapable = useServerCapability("admin", false);
   const demo = useServerCapability("demo", false);
-  const mcp = useServerCapability("mcp", false);
-  const webhooks = useServerCapability("webhooks", false);
-  const chat = useChatAvailable();
   const td = useTranslations("demo");
-  const isAdmin = useAuthStore((s) => s.accounts.find((a) => a.id === s.activeAccountId)?.isAdmin ?? false);
-  const has = (r: SettingsRequirement) =>
-    r === "pgp"
-      ? pgp
-      : r === "fetch_accounts"
-        ? fetchAccounts
-        : r === "identity_smtp"
-          ? identitySmtp
-          : r === "admin"
-            ? adminCapable && isAdmin
-            : r === "browser"
-              ? !isNativeApp()
-              : r === "mcp"
-                ? mcp
-                : r === "chat"
-                  ? chat
-                  : r === "webhooks"
-                    ? webhooks
-                    : passwordChange;
+  const has = useSettingsRequirements();
 
   const tabs = availableGroups(has).flatMap((g) => g.tabs);
   // "" (or a tab this server does not offer): the phone shows the list of tabs,

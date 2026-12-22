@@ -38,6 +38,75 @@ impl Resolve for PrivateFilterResolver {
     }
 }
 
+
+/// Why a mail server host failed the shared checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerCheckError {
+    InvalidHost,
+    PortNotAllowed(u16),
+    PrivateHost,
+    Timeout,
+    Unreachable,
+}
+
+impl std::fmt::Display for ServerCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerCheckError::InvalidHost => write!(f, "invalid server host"),
+            ServerCheckError::PortNotAllowed(port) => write!(f, "port {port} is not allowed"),
+            ServerCheckError::PrivateHost => write!(f, "the server is on a private network"),
+            ServerCheckError::Timeout => write!(f, "the server lookup timed out"),
+            ServerCheckError::Unreachable => write!(f, "the server could not be reached"),
+        }
+    }
+}
+
+impl std::error::Error for ServerCheckError {}
+
+/// Validate a mail server host and port before it is used and resolve it once
+/// to the addresses that may be connected to. Refuses any private, loopback
+/// or link-local answer unless `allow_private` is set; `None` when private
+/// hosts are allowed (the caller then connects by hostname normally).
+///
+/// Returns the whole address list so a dual-stack host with an unreachable
+/// first address can still be reached, and so no second DNS lookup can answer
+/// differently (DNS rebinding).
+pub async fn check_server_addresses(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+    allowed_ports: &[u16],
+) -> Result<Option<Vec<std::net::SocketAddr>>, ServerCheckError> {
+    if !allowed_ports.contains(&port) {
+        return Err(ServerCheckError::PortNotAllowed(port));
+    }
+    let host = host.trim();
+    if host.is_empty()
+        || host.len() > 253
+        || host.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#' | ':' | '[' | ']'))
+    {
+        return Err(ServerCheckError::InvalidHost);
+    }
+    if allow_private {
+        return Ok(None);
+    }
+    let addrs = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| ServerCheckError::Timeout)?
+    .map_err(|_| ServerCheckError::Unreachable)?;
+    let addrs: Vec<std::net::SocketAddr> = addrs.collect();
+    if addrs.is_empty() {
+        return Err(ServerCheckError::Unreachable);
+    }
+    if addrs.iter().any(|a| is_non_public_ip(a.ip())) {
+        return Err(ServerCheckError::PrivateHost);
+    }
+    Ok(Some(addrs))
+}
+
 /// A reqwest client builder for requests to hosts named in untrusted input:
 /// names resolve through [`PrivateFilterResolver`], and `HTTP(S)_PROXY` /
 /// `ALL_PROXY` from the environment are ignored so a proxy cannot resolve them
@@ -136,6 +205,25 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{guarded_client, is_metadata_ip, is_non_public_ip};
+
+    #[tokio::test]
+    async fn server_addresses_are_checked_and_all_returned() {
+        use super::{check_server_addresses, ServerCheckError};
+        assert_eq!(
+            check_server_addresses("127.0.0.1", 587, false, &[587]).await.unwrap_err(),
+            ServerCheckError::PrivateHost
+        );
+        assert!(check_server_addresses("127.0.0.1", 587, true, &[587]).await.unwrap().is_none());
+        assert_eq!(
+            check_server_addresses("localhost", 25, true, &[587]).await.unwrap_err(),
+            ServerCheckError::PortNotAllowed(25)
+        );
+        assert_eq!(
+            check_server_addresses("bad host", 587, true, &[587]).await.unwrap_err(),
+            ServerCheckError::InvalidHost
+        );
+        assert!(check_server_addresses("8.8.8.8", 587, false, &[587]).await.unwrap().unwrap().iter().any(|a| a.ip().to_string() == "8.8.8.8"));
+    }
 
     #[test]
     fn cloud_metadata_addresses_are_refused() {

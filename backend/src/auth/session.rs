@@ -29,17 +29,24 @@ pub enum AuthMethod {
     PasswordPasskey,
     /// A passwordless (PRF) passkey.
     Passkey,
+    /// Sign in with an OIDC provider; the mailbox credential is the linked
+    /// identity. Administrator two-step is decided per provider by the
+    /// administrator's explicit "trusted for administrator two-step" option;
+    /// an untrusted SSO administrator still steps up with a local factor.
+    Oidc,
 }
 
 impl AuthMethod {
-    /// Whether the session went through two-step verification. A passwordless
-    /// passkey counts only while passkey-only sign-in is on (otherwise the
-    /// password alone opens the same account).
+    /// Whether the session itself went through two-step verification. A
+    /// passwordless passkey counts only while passkey-only sign-in is on
+    /// (otherwise the password alone opens the same account). OIDC sessions
+    /// are checked against the provider's trusted setting separately.
     pub fn is_two_step(self, passkey_only: bool) -> bool {
         match self {
             AuthMethod::Password => false,
             AuthMethod::PasswordTotp | AuthMethod::PasswordPasskey => true,
             AuthMethod::Passkey => passkey_only,
+            AuthMethod::Oidc => false,
         }
     }
 }
@@ -53,7 +60,7 @@ pub struct ServerEndpoint {
     pub tls: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AccountSession {
     pub account_id: AccountId,
     pub email: String,
@@ -67,12 +74,15 @@ pub struct AccountSession {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_tls: bool,
+    /// When the session was created (Unix milliseconds), kept in the
+    /// persisted copy too so it survives restarts and file copies.
+    pub created_at: i64,
     pub last_accessed: Instant,
     pub timeout_override: Option<Duration>,
     /// AES-256-GCM key derived from the session token via HMAC-SHA256.
     /// Used to encrypt/decrypt IMAP folder names in API responses and requests.
     pub folder_key: [u8; 32],
-    /// How the session was signed in (or last stepped up by a re-authentication).
+    /// How the session was signed in.
     pub auth_method: AuthMethod,
     /// The b4b-api session this webmail session was opened from by SSO
     /// (routes/sso.rs): when that b4b session is signed out or revoked, this
@@ -81,9 +91,51 @@ pub struct AccountSession {
     /// kept on disk: from there it could no longer be revoked by that
     /// session.
     pub sid: Option<String>,
+    /// A local password + second-factor step-up performed on an OIDC
+    /// session. The session stays `Oidc` so its sealed mailbox marker,
+    /// link/provider checks and SSO restrictions remain in force.
+    pub local_step_up: Option<AuthMethod>,
+}
+
+/// The start of the account id of a session an AI agent's tool calls run as
+/// (MCP, `crate::mcp`). A `:` never occurs in a signed-in session's id
+/// (URL-safe base64).
+pub const AGENT_ACCOUNT_PREFIX: &str = "mcp:";
+
+impl std::fmt::Debug for AccountSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSession")
+            .field("account_id", &self.account_id)
+            .field("email", &self.email)
+            .field("password", &"<redacted>")
+            .field("user_hash", &self.user_hash)
+            .field("imap_host", &self.imap_host)
+            .field("imap_port", &self.imap_port)
+            .field("imap_tls", &self.imap_tls)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_tls", &self.smtp_tls)
+            .field("auth_method", &self.auth_method)
+            .field("folder_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl AccountSession {
+    /// Whether the session itself has gone through two-step verification:
+    /// as its sign-in method, or — for an SSO session — through a local
+    /// factor step-up recorded separately from `auth_method`.
+    pub fn went_through_two_step(&self, passkey_only: bool) -> bool {
+        self.auth_method.is_two_step(passkey_only)
+            || self.local_step_up.is_some_and(|method| method.is_two_step(passkey_only))
+    }
+
+    /// Whether an AI agent acts through this session (an MCP tool call), not
+    /// the user: such actions are not taken as the user's habits (#89).
+    pub fn is_agent(&self) -> bool {
+        self.account_id.starts_with(AGENT_ACCOUNT_PREFIX)
+    }
+
     /// The IMAP server this session signed in to.
     pub fn imap_endpoint(&self) -> ServerEndpoint {
         ServerEndpoint { host: self.imap_host.clone(), port: self.imap_port, tls: self.imap_tls }
@@ -203,6 +255,8 @@ impl SessionStore {
                     smtp_tls: s.smtp_tls,
                     auth_method: s.auth_method,
                     sid: s.sid.clone(),
+                    local_step_up: s.local_step_up,
+                    created_at: s.created_at,
                 },
             );
             self.persist_touched.insert(token.to_string(), Instant::now());
@@ -271,11 +325,13 @@ impl SessionStore {
             smtp_host: saved.smtp_host,
             smtp_port: saved.smtp_port,
             smtp_tls: saved.smtp_tls,
+            created_at: saved.created_at,
             last_accessed: Instant::now(),
             timeout_override: None,
             folder_key: derive_folder_key(token),
             auth_method: saved.auth_method,
             sid: saved.sid,
+            local_step_up: saved.local_step_up,
         };
         self.sessions.insert(token.to_string(), session);
         self.account_to_session.insert(account_id.to_string(), token.to_string());
@@ -334,11 +390,13 @@ impl SessionStore {
             smtp_host,
             smtp_port,
             smtp_tls,
+            created_at: chrono::Utc::now().timestamp_millis(),
             last_accessed: Instant::now(),
             timeout_override: None,
             folder_key: derive_folder_key(&token),
             auth_method: AuthMethod::Password,
             sid: None,
+            local_step_up: None,
         };
 
         self.persist_save(&token, browser_id, &session);
@@ -355,8 +413,8 @@ impl SessionStore {
         (token, account_id)
     }
 
-    /// Record how the session of `account_id` was signed in (or stepped up
-    /// by a re-authentication), in memory and on disk.
+    /// Record how the session of `account_id` was signed in, in memory and
+    /// on disk.
     pub fn set_auth_method(&self, account_id: &str, method: AuthMethod) {
         let Some(session_id) = self.account_to_session.get(account_id).map(|s| s.value().clone()) else { return };
         let Some(mut session) = self.sessions.get_mut(&session_id) else { return };
@@ -411,11 +469,107 @@ impl SessionStore {
             .collect()
     }
 
+    /// Record the local second-factor method that stepped up an OIDC
+    /// session, keeping `auth_method` as `Oidc`.
+    pub fn set_local_step_up(&self, account_id: &str, method: AuthMethod) {
+        let Some(session_id) = self.account_to_session.get(account_id).map(|s| s.value().clone()) else { return };
+        let Some(mut session) = self.sessions.get_mut(&session_id) else { return };
+        session.local_step_up = Some(method);
+        let snapshot = session.clone();
+        drop(session);
+        if let Some(browser_id) = self.account_to_browser.get(account_id).map(|b| b.value().clone()) {
+            self.persist_save(&session_id, &browser_id, &snapshot);
+        }
+    }
+
     /// How the session of `account_id` was signed in.
     #[cfg(test)]
     pub fn auth_method_of(&self, account_id: &str) -> Option<AuthMethod> {
         let session_id = self.account_to_session.get(account_id).map(|s| s.value().clone())?;
         self.sessions.get(&session_id).map(|s| s.auth_method)
+    }
+
+    /// The local step-up method of `account_id`, when one was recorded.
+    #[cfg(test)]
+    pub fn local_step_up_of(&self, account_id: &str) -> Option<AuthMethod> {
+        let session_id = self.account_to_session.get(account_id).map(|s| s.value().clone())?;
+        self.sessions.get(&session_id).and_then(|s| s.local_step_up)
+    }
+
+    /// Whether an existing signed-in session belongs to `account_id` and
+    /// `user_hash` (used to confirm an OIDC re-authentication still has its
+    /// mailbox session before stamping the admin TTL).
+    pub fn has_session_for(&self, account_id: &str, user_hash: &str) -> bool {
+        let Some(session_id) = self.account_to_session.get(account_id).map(|s| s.value().clone()) else {
+            return false;
+        };
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|s| s.account_id == account_id && s.user_hash == user_hash)
+    }
+
+    /// Sign out the OIDC sessions of a user that use `provider_id` (after
+    /// unlinking that provider). Sessions linked through another provider stay.
+    pub fn revoke_oidc_sessions_for_provider(&self, user_hash: &str, provider_id: &str) -> usize {
+        self.revoke_oidc_sessions_matching(user_hash, provider_id)
+    }
+
+    /// Sign out every session of every user created through `provider_id`
+    /// (after an administrator deletes it, disables it or changes its issuer).
+    pub fn revoke_all_oidc_sessions_for_provider(&self, provider_id: &str) -> usize {
+        self.revoke_oidc_sessions_matching("", provider_id)
+    }
+
+    /// Sign out every session that did not sign in through SSO (used when
+    /// SSO-only sign-in is enabled). Returns how many were signed out and the
+    /// user hashes whose sessions were removed.
+    pub fn revoke_non_oidc_sessions(&self) -> (usize, Vec<String>) {
+        let accounts: Vec<(String, String)> = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().auth_method != AuthMethod::Oidc)
+            .map(|e| (e.value().account_id.clone(), e.value().user_hash.clone()))
+            .collect();
+        let mut removed = 0;
+        let mut user_hashes = Vec::new();
+        for (account_id, user_hash) in accounts {
+            if self.remove_account(&account_id) {
+                removed += 1;
+                if !user_hashes.contains(&user_hash) {
+                    user_hashes.push(user_hash);
+                }
+            }
+        }
+        (removed, user_hashes)
+    }
+
+    /// Whether the given OIDC session-marker reference still belongs to a
+    /// live SSO session of this store (used to end mailbox tokens at sign-out).
+    pub fn has_active_oidc_session_ref(&self, session_ref: &str) -> bool {
+        if session_ref.is_empty() {
+            return false;
+        }
+        self.sessions.iter().any(|entry| {
+            let s = entry.value();
+            s.auth_method == AuthMethod::Oidc
+                && crate::auth::oidc::session_marker_ref(&s.password) == session_ref
+        })
+    }
+
+    fn revoke_oidc_sessions_matching(&self, user_hash: &str, provider_id: &str) -> usize {
+        let accounts: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|e| {
+                let s = e.value();
+                (user_hash.is_empty() || s.user_hash == user_hash)
+                    && s.auth_method == AuthMethod::Oidc
+                    && crate::auth::oidc::parse_mail_secret(&s.password)
+                        .is_some_and(|identity| identity.provider == provider_id)
+            })
+            .map(|e| e.value().account_id.clone())
+            .collect();
+        accounts.iter().filter(|id| self.remove_account(id)).count()
     }
 
     pub fn get_browser_accounts(&self, browser_id: &str) -> Vec<AccountSession> {
@@ -608,6 +762,16 @@ impl SessionStore {
         self.get(token)
     }
 
+    /// The live session of an account, when it is still signed in and not
+    /// expired. Used by the OIDC callback, reached by a cross-site redirect
+    /// where the SameSite=Strict session cookies are not sent: the sealed
+    /// state names the account started by a signed-in session and the
+    /// __Host- flow cookie binds the browser to that flow.
+    pub fn get_session_for_account(&self, account_id: &str) -> Option<AccountSession> {
+        let session_id = self.account_to_session.get(account_id)?.value().clone();
+        self.get(&session_id)
+    }
+
     pub fn remove_account(&self, account_id: &str) -> bool {
         if let Some((removed_account_id, session_id)) = self.account_to_session.remove(account_id) {
             // Remove from sessions; restore account_to_session on panic.
@@ -670,11 +834,13 @@ impl SessionStore {
             smtp_host: String::new(),
             smtp_port: 587,
             smtp_tls: true,
+            created_at: chrono::Utc::now().timestamp_millis(),
             last_accessed: Instant::now(),
             timeout_override,
             folder_key: derive_folder_key(&token),
             auth_method: AuthMethod::Password,
             sid: None,
+            local_step_up: None,
         };
         self.sessions.insert(token.clone(), state);
         token
@@ -859,11 +1025,13 @@ mod tests {
             smtp_host: "smtp.test.com".to_string(),
             smtp_port: 587,
             smtp_tls: true,
+            created_at: chrono::Utc::now().timestamp_millis(),
             last_accessed: Instant::now(),
             timeout_override: None,
             folder_key: [0u8; 32],
             auth_method: AuthMethod::Password,
             sid: None,
+            local_step_up: None,
         }
     }
 

@@ -31,6 +31,19 @@ pub fn sql(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
+/// [`crate::db::write_tx`] with the tasks' error type.
+pub fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>, String> {
+    crate::db::write_tx(conn).map_err(sql)
+}
+
+/// The user as the assignee of a task in a list that is not shared (V122).
+pub const ME: &str = "me";
+
+/// A task's `assignees` column (a JSON array of strings).
+pub fn read_assignees(s: &str) -> Vec<String> {
+    serde_json::from_str(s).unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // Views
 // ---------------------------------------------------------------------------
@@ -59,6 +72,11 @@ pub struct ListView {
     pub detached: bool,
     /// What the list can hold (Google Tasks: a title, notes, a due date and subtasks only).
     pub features: Features,
+    /// What it opens as: list | board.
+    pub view: String,
+    /// A shared board (kind `matrix`): the room and the user's role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<super::shared::SharedView>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -89,12 +107,36 @@ pub struct TaskView {
     pub updated_at: Option<String>,
     pub can_write: bool,
     pub position: i64,
+    /// Who it is assigned to: Matrix IDs on a shared board, else "me" or
+    /// no one.
+    pub assignees: Vec<String>,
+    /// Assigned to the user (on a shared board: their Matrix ID there).
+    pub assigned_to_me: bool,
+    /// The card's number on its list's board (#12).
+    pub number: Option<i64>,
+    /// Label ids (the list's board defines them; `super::marks`).
+    pub labels: Vec<String>,
+    /// The milestone's id.
+    pub milestone: Option<String>,
+    /// Links to other cards of the list, both sides (`super::links`).
+    pub links: Vec<super::links::LinkView>,
+    /// Blocked by a card that is not done.
+    pub blocked: bool,
+    /// Comments on it (deleted ones not counted; `super::comments::attach`).
+    pub comment_count: i64,
+    /// When the newest of them was written (RFC 3339, UTC).
+    pub last_comment_at: Option<String>,
+    /// A shared card someone else changed since the user last looked
+    /// (`super::seen`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<super::seen::CardChange>,
 }
 
 const LIST_SQL: &str = "SELECT l.id, l.name, l.color, l.kind, l.source_id,
         CASE l.kind WHEN 'caldav' THEN (SELECT s.name FROM cal_sources s WHERE s.id = l.source_id)
-                    WHEN 'google' THEN (SELECT g.email FROM google_accounts g WHERE g.id = l.source_id) END,
-        l.can_write, (SELECT COUNT(*) FROM tasks t WHERE t.list_id = l.id AND t.completed = 0), l.detached
+                    WHEN 'google' THEN (SELECT g.email FROM google_accounts g WHERE g.id = l.source_id)
+                    WHEN 'matrix' THEN (SELECT r.user_id FROM board_rooms r WHERE r.list_id = l.id) END,
+        l.can_write, (SELECT COUNT(*) FROM tasks t WHERE t.list_id = l.id AND t.completed = 0), l.detached, l.view_mode
      FROM task_lists l";
 
 fn row_to_list(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListView> {
@@ -110,6 +152,8 @@ fn row_to_list(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListView> {
         open: r.get(7)?,
         detached: r.get::<_, i64>(8)? != 0,
         features: Features { priority: !google, due_time: !google, reminders: !google },
+        view: r.get(9)?,
+        shared: None,
         kind,
     })
 }
@@ -123,14 +167,23 @@ pub fn lists(conn: &Connection) -> Result<Vec<ListView>, String> {
             "{LIST_SQL} WHERE l.kind = 'local'
                 OR (l.enabled = 1 AND l.kind = 'caldav' AND EXISTS (SELECT 1 FROM cal_sources s WHERE s.id = l.source_id AND s.tasks = 1))
                 OR (l.enabled = 1 AND l.kind = 'google' AND EXISTS (SELECT 1 FROM google_accounts g WHERE g.id = l.source_id AND g.tasks = 1))
+                OR l.kind = 'matrix'
              ORDER BY l.kind = 'local' DESC, l.kind, l.source_id, l.position, l.name COLLATE NOCASE, l.id"
         ))
         .map_err(sql)?;
-    st.query_map([], row_to_list).map_err(sql)?.collect::<Result<_, _>>().map_err(sql)
+    let mut lists: Vec<ListView> = st.query_map([], row_to_list).map_err(sql)?.collect::<Result<_, _>>().map_err(sql)?;
+    for l in lists.iter_mut().filter(|l| l.kind == "matrix") {
+        l.shared = super::shared::shared_view(conn, l.id)?;
+    }
+    Ok(lists)
 }
 
 pub fn list(conn: &Connection, id: i64) -> Result<Option<ListView>, String> {
-    conn.query_row(&format!("{LIST_SQL} WHERE l.id = ?1"), [id], row_to_list).optional().map_err(sql)
+    let mut l = conn.query_row(&format!("{LIST_SQL} WHERE l.id = ?1"), [id], row_to_list).optional().map_err(sql)?;
+    if let Some(l) = l.as_mut().filter(|l| l.kind == "matrix") {
+        l.shared = super::shared::shared_view(conn, l.id)?;
+    }
+    Ok(l)
 }
 
 /// The default list of Rave's own, made when the user has none.
@@ -161,14 +214,18 @@ pub fn create_local_list(conn: &Connection, name: &str, color: &str) -> Result<O
     Ok(Some(conn.last_insert_rowid()))
 }
 
-/// Rename (Rave's own lists) or recolour a list. Returns whether it exists.
-pub fn update_list(conn: &Connection, id: i64, name: Option<&str>, color: Option<&str>) -> Result<bool, String> {
+/// Rename (Rave's own lists) or recolour a list, or switch what it opens as
+/// (`view`: list | board, checked by the caller). Returns whether it exists.
+pub fn update_list(conn: &Connection, id: i64, name: Option<&str>, color: Option<&str>, view: Option<&str>) -> Result<bool, String> {
     let Some(kind) = list_kind(conn, id)? else { return Ok(false) };
     if let Some(n) = name.filter(|_| kind == "local") {
         conn.execute("UPDATE task_lists SET name = ?2 WHERE id = ?1", params![id, n]).map_err(sql)?;
     }
     if let Some(c) = color {
         conn.execute("UPDATE task_lists SET color = ?2 WHERE id = ?1", params![id, c]).map_err(sql)?;
+    }
+    if let Some(v) = view {
+        conn.execute("UPDATE task_lists SET view_mode = ?2 WHERE id = ?1", params![id, v]).map_err(sql)?;
     }
     Ok(true)
 }
@@ -185,7 +242,8 @@ pub fn delete_local_list(conn: &Connection, id: i64) -> Result<bool, String> {
 
 const TASK_SQL: &str = "SELECT t.id, t.list_id, t.uid, t.title, t.notes, t.due, t.due_all_day, t.due_zone, t.priority, t.completed,
         t.completed_at, t.parent_uid, t.reminder_minutes, t.mail_folder, t.mail_uid, t.mail_message_id, t.created_at, t.updated_at,
-        l.can_write, t.position
+        l.can_write, t.position, t.assignees, (SELECT r.user_id FROM board_rooms r WHERE r.list_id = t.list_id),
+        t.number, t.labels, t.milestone
      FROM tasks t JOIN task_lists l ON l.id = t.list_id";
 
 struct RawRow {
@@ -196,6 +254,14 @@ struct RawRow {
 fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
     let (folder, uid, message_id): (Option<String>, Option<u32>, Option<String>) = (r.get(13)?, r.get(14)?, r.get(15)?);
     let mail = (folder.is_some() || uid.is_some() || message_id.is_some()).then_some(MailView { folder, uid, message_id });
+    let assignees = read_assignees(&r.get::<_, String>(20)?);
+    let me: Option<String> = r.get(21)?;
+    // On a shared board the user is their Matrix ID there; "me" counts
+    // only in a list that is not shared.
+    let assigned_to_me = match me.as_deref() {
+        Some(m) => !m.is_empty() && assignees.iter().any(|a| a == m),
+        None => assignees.iter().any(|a| a == ME),
+    };
     Ok(RawRow {
         parent_uid: r.get(11)?,
         view: TaskView {
@@ -217,8 +283,26 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
             updated_at: r.get(17)?,
             can_write: r.get::<_, i64>(18)? != 0,
             position: 0,
+            assignees,
+            assigned_to_me,
+            number: r.get(22)?,
+            labels: read_assignees(&r.get::<_, String>(23)?),
+            milestone: r.get(24)?,
+            links: Vec::new(),
+            blocked: false,
+            comment_count: 0,
+            last_comment_at: None,
+            change: None,
         },
     })
+}
+
+/// Assign a task in a list that is not shared to the user, or to no one
+/// (kept in Rave only). Returns whether the task exists.
+pub fn set_mine(conn: &Connection, id: &str, mine: bool) -> Result<bool, String> {
+    super::hooks::touch(conn, id, None)?;
+    let v = if mine { serde_json::json!([ME]).to_string() } else { "[]".to_string() };
+    Ok(conn.execute("UPDATE tasks SET assignees = ?2 WHERE id = ?1", params![id, v]).map_err(sql)? > 0)
 }
 
 /// What tasks to list.
@@ -230,14 +314,10 @@ pub struct Filter {
     /// Due on or after / before or on these days (`YYYY-MM-DD`).
     pub due_from: Option<String>,
     pub due_to: Option<String>,
-    /// Words in the title or notes (case-insensitive, Unicode); every word must match.
+    /// Words in the title or notes (case-insensitive, Unicode); every word
+    /// must match. Also `label:`, `milestone:` and `#12` ([`super::marks::Query`]).
     pub q: Option<String>,
     pub limit: Option<i64>,
-}
-
-/// The search's words, lowercased; none for a blank search.
-fn search_words(q: Option<&str>) -> Vec<String> {
-    q.map(|q| q.split_whitespace().map(str::to_lowercase).collect()).unwrap_or_default()
 }
 
 /// Tasks of the shown lists (or one list), due ones first by due date.
@@ -266,15 +346,27 @@ pub fn tasks(conn: &Connection, f: &Filter) -> Result<Vec<TaskView>, String> {
         sql_text.push_str(&format!(" AND t.due IS NOT NULL AND substr(t.due, 1, 10) <= ?{}", args.len()));
     }
     sql_text.push_str(" ORDER BY t.completed, t.due IS NULL, t.due, t.position, t.created_at, t.id");
-    let words = search_words(f.q.as_deref());
+    let query = super::marks::Query::parse(f.q.as_deref().unwrap_or(""));
+    let words = &query.words;
     let limit = f.limit.map(|n| n.clamp(1, 100_000) as usize);
     // SQLite's LIKE and lower() fold ASCII only, so the search filters here (å matches Å).
-    if let (Some(n), true) = (limit, words.is_empty()) {
+    if let (Some(n), true) = (limit, words.is_empty() && !query.has_marks()) {
         sql_text.push_str(&format!(" LIMIT {n}"));
     }
     let mut st = conn.prepare(&sql_text).map_err(sql)?;
     let mut rows: Vec<RawRow> = st.query_map(rusqlite::params_from_iter(args.iter()), row_to_task).map_err(sql)?.collect::<Result<_, _>>().map_err(sql)?;
-    if !words.is_empty() {
+    if query.has_marks() {
+        // Labels and milestones by name, as each list's board names them.
+        let mut marks: HashMap<i64, super::marks::Marks> = HashMap::new();
+        for id in rows.iter().map(|r| r.view.list_id).collect::<std::collections::HashSet<_>>() {
+            marks.insert(id, super::marks::of_list(conn, id)?);
+        }
+        rows.retain(|r| {
+            let v = &r.view;
+            marks.get(&v.list_id).is_some_and(|m| query.matches(m, &v.labels, v.milestone.as_deref(), v.number))
+        });
+    }
+    if !words.is_empty() || query.has_marks() {
         rows.retain(|r| {
             let text = format!("{}\n{}", r.view.title, r.view.notes).to_lowercase();
             words.iter().all(|w| text.contains(w.as_str()))
@@ -284,7 +376,7 @@ pub fn tasks(conn: &Connection, f: &Filter) -> Result<Vec<TaskView>, String> {
         }
     }
     let parents = parent_ids(conn, &rows)?;
-    Ok(rows
+    let mut out: Vec<TaskView> = rows
         .into_iter()
         .enumerate()
         .map(|(i, r)| {
@@ -293,7 +385,11 @@ pub fn tasks(conn: &Connection, f: &Filter) -> Result<Vec<TaskView>, String> {
             v.position = i as i64;
             v
         })
-        .collect())
+        .collect();
+    super::links::attach(conn, &mut out)?;
+    super::comments::attach(conn, &mut out)?;
+    super::seen::attach(conn, &mut out)?;
+    Ok(out)
 }
 
 /// Rave ids of the parents the rows name (by UID in the same list).
@@ -321,6 +417,9 @@ pub fn task(conn: &Connection, id: &str) -> Result<Option<TaskView>, String> {
     let parents = parent_ids(conn, std::slice::from_ref(&row))?;
     let mut v = row.view;
     v.parent_id = row.parent_uid.and_then(|p| parents.get(&(v.list_id, p)).cloned());
+    super::links::attach(conn, std::slice::from_mut(&mut v))?;
+    super::comments::attach(conn, std::slice::from_mut(&mut v))?;
+    super::seen::attach(conn, std::slice::from_mut(&mut v))?;
     Ok(Some(v))
 }
 
@@ -405,21 +504,28 @@ pub struct RemoteRef {
 }
 
 /// Store a task (insert or replace by id) with what was read from it.
-/// `position`: Google's sort key (empty elsewhere).
+/// `position`: Google's sort key (empty elsewhere). The board column is the
+/// object's X-RAVE-COLUMN, except in Google lists, where Rave keeps it on its
+/// own (Google's copy has none); the card's order and archived flag are
+/// Rave's and stay.
 pub fn put_task(conn: &Connection, id: &str, list_id: i64, at: &RemoteRef, raw: &str, t: &Todo, position: &str) -> Result<(), String> {
+    super::hooks::touch(conn, id, Some(list_id))?;
     let due = t.due.as_ref();
     let mail = t.mail.as_ref();
     conn.execute(
         "INSERT INTO tasks (id, list_id, uid, href, url_path, etag, raw, title, notes, due, due_all_day, due_zone, priority, completed,
-             completed_at, status, parent_uid, mail_message_id, mail_folder, mail_uid, reminder_minutes, reminder_at, position, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+             completed_at, status, parent_uid, mail_message_id, mail_folder, mail_uid, reminder_minutes, reminder_at, position, created_at, updated_at,
+             column_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
          ON CONFLICT (id) DO UPDATE SET list_id = excluded.list_id, uid = excluded.uid, href = excluded.href, url_path = excluded.url_path,
              etag = excluded.etag, raw = excluded.raw, title = excluded.title, notes = excluded.notes, due = excluded.due,
              due_all_day = excluded.due_all_day, due_zone = excluded.due_zone, priority = excluded.priority, completed = excluded.completed,
              completed_at = excluded.completed_at, status = excluded.status, parent_uid = excluded.parent_uid,
              mail_message_id = excluded.mail_message_id, mail_folder = excluded.mail_folder, mail_uid = excluded.mail_uid,
              reminder_minutes = excluded.reminder_minutes, reminder_at = excluded.reminder_at, position = excluded.position,
-             created_at = excluded.created_at, updated_at = excluded.updated_at",
+             created_at = excluded.created_at, updated_at = excluded.updated_at,
+             column_id = CASE WHEN excluded.column_id IS NULL AND (SELECT kind FROM task_lists WHERE id = excluded.list_id) = 'google'
+                              THEN tasks.column_id ELSE excluded.column_id END",
         params![
             id,
             list_id,
@@ -446,10 +552,12 @@ pub fn put_task(conn: &Connection, id: &str, list_id: i64, at: &RemoteRef, raw: 
             position,
             t.created_at,
             t.updated_at,
+            t.column,
         ],
     )
     .map_err(sql)?;
-    Ok(())
+    super::marks::after_put(conn, id, list_id, &t.categories)?;
+    super::links::after_put(conn, id, list_id, t)
 }
 
 /// The Rave id and stored mail link of a synced task (by its href).
@@ -485,11 +593,13 @@ pub fn put_remote(conn: &Connection, list_id: i64, at: &RemoteRef, raw: &str, t:
 }
 
 pub fn remove_by_href(conn: &Connection, list_id: i64, href: &str) -> Result<(), String> {
+    super::hooks::touch_href(conn, list_id, href)?;
     conn.execute("DELETE FROM tasks WHERE list_id = ?1 AND href = ?2", params![list_id, href]).map_err(sql)?;
     Ok(())
 }
 
 pub fn remove_task(conn: &Connection, id: &str) -> Result<bool, String> {
+    super::hooks::touch(conn, id, None)?;
     Ok(conn.execute("DELETE FROM tasks WHERE id = ?1", [id]).map_err(sql)? > 0)
 }
 
@@ -673,8 +783,20 @@ fn detach_list_with(conn: &Connection, list_id: i64, account: &str, capped: bool
         if there + n > MAX_TASKS_PER_LIST {
             return Ok(Detach::Full);
         }
+        // A task the list has already stays as it is there, with the
+        // comments of the one not kept (Rave's own, gone with it else).
+        conn.execute(
+            "UPDATE task_comments SET task_id = (SELECT kept.id FROM tasks kept JOIN tasks gone ON gone.uid = kept.uid WHERE kept.list_id = ?2 AND gone.id = task_comments.task_id)
+             WHERE task_id IN (SELECT id FROM tasks WHERE list_id = ?1 AND uid IN (SELECT uid FROM tasks WHERE list_id = ?2))",
+            params![list_id, into],
+        )
+        .map_err(sql)?;
         conn.execute("DELETE FROM tasks WHERE list_id = ?1 AND uid IN (SELECT uid FROM tasks WHERE list_id = ?2)", params![list_id, into]).map_err(sql)?;
+        // Numbers the list has given already: those tasks get new ones.
+        conn.execute("UPDATE tasks SET number = NULL WHERE list_id = ?1 AND number IN (SELECT number FROM tasks WHERE list_id = ?2 AND number IS NOT NULL)", params![list_id, into])
+            .map_err(sql)?;
         conn.execute("UPDATE tasks SET list_id = ?2, href = NULL, url_path = NULL, etag = NULL WHERE list_id = ?1", params![list_id, into]).map_err(sql)?;
+        super::marks::fill_numbers(conn, into)?;
         return Ok(Detach::Into(into));
     }
     let lists: i64 = conn.query_row("SELECT COUNT(*) FROM task_lists WHERE kind = 'local'", [], |r| r.get(0)).map_err(sql)?;
@@ -698,7 +820,7 @@ fn detach_list_with(conn: &Connection, list_id: i64, account: &str, capped: bool
 /// `keep` leaves the tasks with the switched-off list (on again, they show
 /// again). Returns whether the list exists.
 pub fn switch_off_list(conn: &Connection, kind: &str, source: i64, list_id: i64, keep: bool, account: &str) -> Result<bool, String> {
-    let tx = conn.unchecked_transaction().map_err(sql)?;
+    let tx = write_tx(conn)?;
     let found = tx
         .execute("UPDATE task_lists SET enabled = 0, sync_token = NULL, ctag = NULL WHERE id = ?1 AND kind = ?2 AND source_id = ?3", params![list_id, kind, source])
         .map_err(sql)?
@@ -743,7 +865,7 @@ pub fn list_gone(conn: &Connection, list_id: i64, account: &str) -> Result<(), S
 
 /// [`list_gone`]; returns whether the list stayed on the account, switched off.
 pub fn list_gone_kept(conn: &Connection, list_id: i64, account: &str) -> Result<bool, String> {
-    let tx = conn.unchecked_transaction().map_err(sql)?;
+    let tx = write_tx(conn)?;
     let full = detach_list(&tx, list_id, account)? == Detach::Full;
     if full {
         keep_off(&tx, list_id)?;

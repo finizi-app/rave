@@ -2,9 +2,11 @@
 
 import { useState, type ComponentType } from "react";
 import {
+  History,
   Activity,
   Bell,
   BookOpen,
+  BookUser,
   Bot,
   CalendarDays,
   ChevronRight,
@@ -13,6 +15,7 @@ import {
   Filter,
   Info,
   KeyRound,
+  LogIn,
   Palette,
   PenLine,
   Plane,
@@ -24,6 +27,7 @@ import {
   Users,
   X,
   MessageCircle,
+  NotebookPen,
   Webhook,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -50,14 +54,18 @@ export const TAB_ICONS: Record<SettingsTabId, ComponentType<{ className?: string
   filters: Filter,
   vacation: Plane,
   calendars: CalendarDays,
+  contacts: BookUser,
   chat: MessageCircle,
+  notes: NotebookPen,
   signin: CircleUser,
   security: Shield,
   agents: Bot,
   webhooks: Webhook,
   pgp: KeyRound,
   status: Activity,
+  activity: History,
   users: Users,
+  sso: LogIn,
   about: Info,
 };
 

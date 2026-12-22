@@ -19,6 +19,8 @@ vi.mock("@/lib/webauthn", async (importOriginal) => ({
 }));
 
 import { SecuritySettings } from "../SecuritySettings";
+import { useAuthStore } from "@/stores/useAuthStore";
+import { closesOnEscape, expectFocusTrapped, expectModalDialog, expectNoAxeViolations } from "@/test/dialog";
 
 let keys = [
   { id: "k1", name: "Bitwarden", created_at: 1_765_000_000, last_used_at: 1_765_100_000 },
@@ -54,6 +56,7 @@ afterEach(() => {
   apiGet.mockReset();
   apiPost.mockReset();
   apiDelete.mockReset();
+  useAuthStore.setState({ accounts: [], activeAccountId: null });
   delete (window as unknown as Record<string, unknown>).PublicKeyCredential;
 });
 
@@ -162,5 +165,44 @@ describe("Settings → Security: passwordless passkeys and PRF", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Add passkey" }));
     fireEvent.click(await screen.findByRole("button", { name: "Try anyway" }));
     expect(screen.getByLabelText("Passkey name")).toBeTruthy();
+  });
+});
+
+describe("Settings → Security: turning the authenticator app off", () => {
+  it("asks in an alert dialog that starts on Cancel and gives focus back on Escape", async () => {
+    browser();
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === "/mfa/status") return { totp_enabled: true, passkey_count: 0, passkey_only: false, second_factor_count: 0 };
+      if (path === "/mfa/passkeys") return { passkeys: [] };
+      if (path === "/mfa/second-factor/keys") return { keys: [] };
+      throw new Error(`unexpected ${path}`);
+    });
+    render(<SecuritySettings />, { wrapper });
+    const opener = await screen.findByRole("button", { name: "Disable" });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole("alertdialog", { name: "Disable authenticator app" });
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("Cancel"));
+    expectModalDialog(dialog, { name: "Disable authenticator app", role: "alertdialog" });
+    expectFocusTrapped(dialog);
+    await expectNoAxeViolations(dialog);
+    await closesOnEscape(dialog, opener);
+  });
+});
+
+
+describe("Settings → Security: SSO sessions", () => {
+  it("hides local password and MFA setup controls and explains they are managed by the provider", async () => {
+    browser();
+    useAuthStore.setState({
+      accounts: [{ id: "a1", email: "alice@example.com", imapHost: "imap.example.com", smtpHost: "smtp.example.com", ssoProvider: "example" }],
+      activeAccountId: "a1",
+    });
+    render(<SecuritySettings />, { wrapper });
+    expect(await screen.findByText(/managed by your identity provider for this SSO session/)).toBeTruthy();
+    expect(screen.queryByText("Authenticator app")).toBeNull();
+    expect(screen.queryByText("Passkeys for two-step verification")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add passkey" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Set up authenticator/ })).toBeNull();
   });
 });

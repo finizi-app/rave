@@ -27,7 +27,7 @@ describe("settings registry", () => {
     }
     const tabs = settingsGroups().flatMap((g) => g.tabs.map((t) => t.id));
     expect(new Set(tabs).size).toBe(tabs.length);
-    expect(settingsGroups().map((g) => g.label)).toEqual(["My account", "General", "Mail", "Calendar", "Chat", "Server", "Administration", "Help"]);
+    expect(settingsGroups().map((g) => g.label)).toEqual(["My account", "General", "Mail", "Calendar", "Contacts", "Chat", "Notes", "Server", "Administration", "Help"]);
   });
 
   it("finds settings by label, description and synonyms", () => {
@@ -86,9 +86,10 @@ describe("settings registry", () => {
     const notAdmin = (r: SettingsRequirement) => r !== "admin";
     expect(availableGroups(notAdmin).map((g) => g.id)).not.toContain("admin");
     expect(searchSettings("add user", notAdmin)).toEqual([]);
-    expect(availableGroups(all).find((g) => g.id === "admin")?.tabs.map((t) => t.id)).toEqual(["users"]);
+    expect(availableGroups(all).find((g) => g.id === "admin")?.tabs.map((t) => t.id)).toEqual(["users", "sso"]);
     expect(top("add user")).toBe("Users › Add user");
     expect(top("audit")).toBe("Users › Administrators' log");
+    expect(top("sso")).toBe("Single sign-on › SSO providers");
   });
 
   it("maps old tab names to the new tabs", () => {
@@ -110,7 +111,7 @@ describe("settings registry", () => {
 
     it("labels groups, tabs and settings in Swedish", () => {
       setTestLocale("sv");
-      expect(settingsGroups().map((g) => g.label)).toEqual(["Mitt konto", "Allmänt", "E-post", "Kalender", "Chatt", "Server", "Administration", "Hjälp"]);
+      expect(settingsGroups().map((g) => g.label)).toEqual(["Mitt konto", "Allmänt", "E-post", "Kalender", "Kontakter", "Chatt", "Anteckningar", "Server", "Administration", "Hjälp"]);
       expect(settingsTab("accounts")?.label).toBe("Konton");
       expect(settingsTab("signin")?.label).toBe("Inloggning");
       expect(settingsTab("vacation")?.label).toBe("Frånvaro");

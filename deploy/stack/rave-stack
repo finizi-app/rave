@@ -22,6 +22,8 @@
 #                                         the latest), pull and restart; keeps your changes
 #                                         (--dry-run shows what it would do; --no-git
 #                                         downloads the files even in a git checkout)
+#   ./rave-stack chat [on|off]            turn the stack's chat (homeserver and bridges)
+#                                         on or off in .env and apply it; volumes stay
 #
 # Administrators (RAVE_ADMINS in .env) manage users in the web, under
 # Settings → Administration → Users. Only this script (or editing .env)
@@ -45,7 +47,7 @@ die() {
 }
 
 usage() {
-  sed -n '5,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '5,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -319,9 +321,31 @@ cmd_export() {
     dc unpause rave >/dev/null
     die "copying Rave's data failed"
   fi
+  # Files kept in FILES_DIR (docs/files.md), when set: files.tar, copied while
+  # Rave is still paused (rows and files agree). A FILES_DIR that cannot be
+  # read stops the export rather than leave the files out.
+  local parts=(export-info.txt mail.tar rave-data.tar) where
+  if ! where=$(rave_run sh -c "$FILES_WHERE" "$rdir" | tr -d '\r'); then
+    dc unpause rave >/dev/null
+    die "could not look at FILES_DIR"
+  fi
+  case $where in
+    unset | none) ;;
+    here)
+      if ! rave_run sh -c 'tar -C "${FILES_DIR%/}/${0##*/}" -cf - .' "$rdir" >"$tmp/files.tar"; then
+        dc unpause rave >/dev/null
+        die "copying the user's files from FILES_DIR failed; nothing was written"
+      fi
+      parts+=(files.tar)
+      ;;
+    *)
+      dc unpause rave >/dev/null
+      die "FILES_DIR cannot be reached in the rave container (is the share mounted?): the user's files cannot be exported"
+      ;;
+  esac
   dc unpause rave >/dev/null
   printf 'login=%s\nmail_home=%s\nrave_dir=%s\nexported=%s\n' "$login" "$home" "$rdir" "$(date -Is)" >"$tmp/export-info.txt"
-  tar -C "$tmp" -czf "$out" export-info.txt mail.tar rave-data.tar
+  tar -C "$tmp" -czf "$out" "${parts[@]}"
   echo "Wrote $out ($(du -h "$out" | cut -f1))."
 }
 
@@ -362,11 +386,30 @@ cmd_deluser() {
   echo "Removed $login."
 }
 
+# Where a user's files are (run in the rave container, $0 = the user's Rave
+# directory): unset (no FILES_DIR), here (FILES_DIR/<user>), none (FILES_DIR
+# is there and this DATA_DIR's, nothing for the user), missing (FILES_DIR
+# not there, or not the one this DATA_DIR keeps its files in: its marker).
+# shellcheck disable=SC2016
+FILES_WHERE='f=${FILES_DIR%/}; d=$f/${0##*/}
+if [ -z "$FILES_DIR" ]; then echo unset
+elif [ -d "$d" ] && [ ! -L "$d" ]; then echo here
+elif [ ! -d "$f" ]; then echo missing
+elif [ -f "${DATA_DIR:-/data}/files-dir.id" ] && [ ! -f "$f/.rave-files" ]; then echo missing
+else echo none; fi'
+
 # remove_user <login> <home> <rave dirs, one per line> forget|purged: the login,
 # the home and the Rave data, then Rave's record (server-db forget or purged,
 # which logs it).
 remove_user() {
   local login=$1 home=$2 rdirs=$3 record=$4 rdir
+  # Their files in FILES_DIR go too: not while it cannot be reached (they
+  # would stay on the share with no record).
+  while IFS= read -r rdir; do
+    [[ -n $rdir ]] || continue
+    [[ $(rave_run sh -c "$FILES_WHERE" "$rdir" | tr -d '\r') != missing ]] ||
+      die "FILES_DIR cannot be reached in the rave container (is the share mounted?): $login was not removed"
+  done <<<"$rdirs"
   edit_passwd '$1 != u { print }' "$login"
   user_exists "$login" && die "$login is still in the user list"
   if [[ -n $home ]] && removable_home "$home"; then
@@ -377,7 +420,8 @@ remove_user() {
   dc stop rave >/dev/null
   while IFS= read -r rdir; do
     [[ -n $rdir ]] || continue
-    rave_run sh -c 'case "$0" in /data/????????????????????????????????????????????????????????????????) rm -rf -- "$0" ;; *) echo "refusing to remove $0" >&2; exit 1 ;; esac' "$rdir"
+    # With FILES_DIR, the user's files there too (FILES_DIR/<the same name>).
+    rave_run sh -c 'case "$0" in /data/????????????????????????????????????????????????????????????????) rm -rf -- "$0"; if [ -n "$FILES_DIR" ]; then rm -rf -- "${FILES_DIR%/}/${0##*/}"; fi ;; *) echo "refusing to remove $0" >&2; exit 1 ;; esac' "$rdir"
   done <<<"$rdirs"
   # And Rave's record of them (created by, disabled, ...); the administrators'
   # log keeps its entries and notes the removal.
@@ -457,7 +501,7 @@ cmd_purge() {
   done <<<"$due"
 }
 
-# The chat profile's volumes (README, "Chat (beta)"): the homeserver config
+# The chat profile's volumes (README, "Chat"): the homeserver config
 # and every token, what Rave reads of them, the homeserver's database, and
 # each bridge's data (its config and the network sign-ins).
 CHAT_VOLUMES=(chat-config chat-secrets matrix-data)
@@ -521,6 +565,13 @@ cmd_backup() {
   dovecot_exec dovecot tar -C /etc/dovecot/auth -cf - . | gzip >"$out/dovecot-auth.tar.gz"
   dovecot_exec dovecot tar -C /srv/vmail -cf - . | gzip >"$out/mail.tar.gz"
   rave_run tar -C /data -cf - . | gzip >"$out/rave-data.tar.gz"
+  # Files kept in FILES_DIR (a mount of its own; docs/files.md).
+  local files_dir
+  files_dir=$(rave_run sh -c 'printf %s "${FILES_DIR:-}"' | tr -d '\r')
+  if [[ -n $files_dir ]]; then
+    echo "Copying Files from $files_dir"
+    rave_run tar -C "$files_dir" -cf - . | gzip >"$out/files.tar.gz"
+  fi
   if ((${#chat_vols[@]})); then
     echo "Copying chat: ${chat_vols[*]}"
     for v in "${chat_vols[@]}"; do
@@ -551,7 +602,7 @@ RAVE_STACK_RAW=${RAVE_STACK_RAW:-https://raw.githubusercontent.com/$REPO}
 # this list is always the new release's.
 STACK_FILES=(
   docker-compose.yml compose.build.yml compose.imaps.yml compose.ocr.yml compose.office.yml
-  .env.example Caddyfile README.md rave-stack
+  compose.tika.yml compose.convert.yml compose.editors.yml .env.example Caddyfile Caddyfile.editors README.md rave-stack
   dovecot/dovecot.conf dovecot/start.sh
   tika/Dockerfile tika/install-ocr-langs.sh tika/tika-config.xml tika/tika-config-ocr.xml
   chat/init.sh chat/bridge-start.sh
@@ -575,6 +626,11 @@ UNSURE=()
 # whether docker could say (0: unknown, e.g. no access to docker).
 RUNNING=""
 RUNNING_KNOWN=0
+# plan_services: the --profile flags for up -d, the chat containers to remove.
+PROFILES=()
+REMOVE=()
+# Set by drop_tika_orphan when the old tika container goes (not restarted).
+TIKA_LEAVES=0
 
 say() { echo "rave-stack: $*"; }
 warn() { echo "rave-stack: warning: $*" >&2; }
@@ -765,6 +821,10 @@ update_git() {
   # The release's dovecot.conf (ensure_rave_flags compares with it).
   mkdir -p "$WORK/new/dovecot"
   g show "$tag:deploy/stack/dovecot/dovecot.conf" >"$WORK/new/dovecot/dovecot.conf" 2>/dev/null || true
+  # And its compose files (the dry run's tika_after_update reads them).
+  while IFS= read -r f; do
+    g show "$tag:$f" >"$WORK/new/${f#deploy/stack/}" 2>/dev/null || true
+  done < <(g ls-tree --name-only "$tag" -- deploy/stack/ | grep -E '^deploy/stack/(docker-compose|compose\.[^/]+)\.yml$' || true)
   if g merge-base --is-ancestor "$tag" HEAD; then
     # Moved by hand (git pull): the files are there, but the running services
     # may not have them yet; note_unapplied looks at that.
@@ -775,7 +835,11 @@ update_git() {
   g merge-base --is-ancestor HEAD "$tag" ||
     die "the checkout has commits that $tag does not have (${branch:-detached HEAD}). Merge it yourself (git merge $tag) and run ./rave-stack update again, or use --no-git"
   # Files of the stack that differ between here and the tag.
-  while IFS= read -r f; do CHANGED+=("${f#deploy/stack/}"); done < <(g diff --name-only HEAD "$tag" -- deploy/stack)
+  while IFS= read -r f; do CHANGED+=("${f#deploy/stack/}"); done < <(g diff --no-renames --name-only HEAD "$tag" -- deploy/stack)
+  # Which of them the release adds or takes away (said so, as update_files does).
+  local added removed
+  added=$'\n'$(g diff --no-renames --name-only --diff-filter=A HEAD "$tag" -- deploy/stack)$'\n'
+  removed=$'\n'$(g diff --no-renames --name-only --diff-filter=D HEAD "$tag" -- deploy/stack)$'\n'
   # Local changes: carried along, unless the tag changes the same file. A file
   # that already is as the tag has it (a rave-stack fetched with curl) is no
   # conflict: git gets it back from the tag. Nor is a rave-stack as main has
@@ -798,7 +862,13 @@ update_git() {
   for f in "${CHANGED[@]+"${CHANGED[@]}"}"; do
     [[ " ${conflict[*]+"${conflict[*]}"} " == *" deploy/stack/$f "* ]] && continue
     changed+=("$f")
-    say "$f: $(w updated)"
+    if [[ $added == *$'\n'"deploy/stack/$f"$'\n'* ]]; then
+      say "$f: new in $tag, $(w added)"
+    elif [[ $removed == *$'\n'"deploy/stack/$f"$'\n'* ]]; then
+      say "$f: not in $tag, $(w removed)"
+    else
+      say "$f: $(w updated)"
+    fi
   done
   CHANGED=("${changed[@]+"${changed[@]}"}")
   for f in "${conflict[@]+"${conflict[@]}"}"; do
@@ -852,8 +922,40 @@ w() {
 compose_file_from_env() {
   local v=""
   [[ -f $STACK_DIR/.env ]] &&
-    v=$(sed -n 's/^[[:space:]]*COMPOSE_FILE[[:space:]]*=[[:space:]]*//p' "$STACK_DIR/.env" | tail -n 1 | tr -d "\"'\r")
+    v=$(sed -n 's/^[[:space:]]*COMPOSE_FILE[[:space:]]*=[[:space:]]*//p' "$STACK_DIR/.env" | tail -n 1)
+  env_value "$v"
+  v=$ENV_VALUE
   if [[ -n $v ]]; then export COMPOSE_FILE=$v; else unset COMPOSE_FILE; fi
+}
+
+# env_value <raw value of a .env line>: split it as compose reads it into
+# ENV_QUOTE (' or " around it, or none), ENV_VALUE (inside the quotes) and
+# ENV_COMMENT (what follows: a ` # comment` after the value, with the space
+# before it). The 0.17 README's line was
+#   COMPOSE_FILE=docker-compose.yml:compose.ocr.yml   # with other overrides: join them with ':'
+env_value() {
+  local v=${1%$'\r'}
+  ENV_QUOTE="" ENV_VALUE="" ENV_COMMENT=""
+  if [[ $v =~ ^([\"\'])(.*)$ ]]; then
+    ENV_QUOTE=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    # Up to the closing quote; the rest (a comment, spaces) is kept as it is.
+    ENV_VALUE=${v%%"$ENV_QUOTE"*}
+    if [[ $ENV_VALUE != "$v" ]]; then
+      ENV_COMMENT=${v:${#ENV_VALUE}+1}
+    else
+      ENV_COMMENT=""
+    fi
+    return 0
+  fi
+  # Unquoted: a comment starts at the first # after a space.
+  ENV_VALUE=${v%%[[:space:]]#*}
+  ENV_COMMENT=${v:${#ENV_VALUE}}
+  # Trailing spaces belong to the comment (or go).
+  local trimmed=${ENV_VALUE%"${ENV_VALUE##*[![:space:]]}"}
+  ENV_COMMENT=${ENV_VALUE:${#trimmed}}$ENV_COMMENT
+  ENV_VALUE=$trimmed
+  [[ -n $ENV_COMMENT && $ENV_COMMENT != *#* ]] && ENV_COMMENT=""
+  return 0
 }
 
 # The chat bridges' services (only the ones that run get restarted).
@@ -952,6 +1054,7 @@ planned_restarts() {
   while read -r s; do
     [[ -n $s ]] || continue
     ((RUNNING_KNOWN)) && ! is_running "$s" && continue
+    [[ $s == tika ]] && ((TIKA_LEAVES)) && continue
     echo "$s"
   done < <(restarts)
 }
@@ -1073,24 +1176,90 @@ pull_images() {
   fi
 }
 
+# --- Which services the stack runs ------------------------------------------------
+# COMPOSE_PROFILES in .env (as compose reads it: the shell's value first,
+# ${CHAT_BRIDGES} filled in) says which profiles run. up -d is given them
+# as --profile flags, and --profile replaces COMPOSE_PROFILES, so each one
+# is named. Chat's containers whose profile is no longer on are stopped and
+# removed: up -d (even with --remove-orphans) leaves them running, as a
+# service of a profile that is off is not an orphan. Their volumes stay.
+
+# The chat profile's services and the bridges' (any state).
+CHAT_SERVICES_RE='^(chat-init|matrix-admin|matrix|mautrix-[a-z0-9]+)$'
+
+# in_list <word> <lines>: whether one of the lines is the word.
+in_list() {
+  grep -qx -- "$1" <<<"$2"
+}
+
+# Whether the settings file sets MATRIX_MODE=internal (Rave uses the
+# stack's homeserver).
+matrix_mode_internal() {
+  local f v
+  f=$(env_file)
+  [[ -f $f ]] || return 1
+  v=$(sed -n 's/^[[:space:]]*MATRIX_MODE[[:space:]]*=[[:space:]]*//p' "$f" | tail -n 1)
+  env_value "$v"
+  [[ $ENV_VALUE == internal ]]
+}
+
+# Into PROFILES the --profile flags for up -d, into REMOVE the chat
+# containers to stop and remove (their profile is off), from .env and
+# RUNNING (find_running). Read-only, so the dry run asks too.
+plan_services() {
+  local enabled wanted existing s f chat=0
+  PROFILES=() REMOVE=()
+  if ! enabled=$(dc config --services 2>/dev/null </dev/null); then
+    warn "docker compose config failed, so .env's profiles are unknown; the profiles that run are kept"
+    enabled=$RUNNING
+  fi
+  # Caddy: .env, or started by hand with --profile caddy (README, "HTTPS").
+  if in_list caddy "$enabled" || is_running caddy; then PROFILES=(--profile caddy); fi
+  if in_list matrix "$enabled"; then
+    chat=1
+  elif is_running matrix && matrix_mode_internal; then
+    # Started with --profile chat by hand, and Rave uses it: kept as it runs.
+    chat=2
+    warn "chat runs and MATRIX_MODE=internal is set, but COMPOSE_PROFILES in .env does not turn it on; it is kept as it runs. Put chat (and its bridges) in COMPOSE_PROFILES in .env, or turn it off: ./rave-stack chat off"
+  fi
+  ((chat)) && PROFILES+=(--profile chat)
+  # The other bridges have a profile of their own name.
+  for f in "${CHAT_BRIDGE_NAMES[@]}"; do
+    [[ $f == whatsapp || $f == signal ]] && continue
+    if in_list "mautrix-$f" "$enabled" || { ((chat == 2)) && is_running "mautrix-$f"; }; then
+      PROFILES+=(--profile "$f")
+    fi
+  done
+  # What up -d with these profiles runs; chat containers outside that go.
+  wanted=$(dc "${PROFILES[@]+"${PROFILES[@]}"}" config --services 2>/dev/null </dev/null) || return 0
+  existing=$(dc ps -a --services 2>/dev/null </dev/null) || existing=$RUNNING
+  while read -r s; do
+    [[ -n $s && $s =~ $CHAT_SERVICES_RE ]] || continue
+    in_list "$s" "$wanted" || REMOVE+=("$s")
+  done <<<"$existing"
+}
+
+# Stop and remove REMOVE (plan_services). Volumes stay.
+remove_unwanted() {
+  ((${#REMOVE[@]})) || return 0
+  say "stopping and removing ${REMOVE[*]}: chat or their bridge's profile is not in COMPOSE_PROFILES in .env (their volumes stay)"
+  dc rm --stop --force "${REMOVE[@]}" </dev/null >/dev/null || warn "docker compose rm --stop --force ${REMOVE[*]} failed"
+}
+
 # Pull, start and restart what reads a changed file.
 apply_stack() {
   local running f
-  local -a restart=() profile=()
+  local -a restart=()
   compose_file_from_env
   [[ -f $STACK_DIR/.env ]] || warn "no .env in $STACK_DIR (cp .env.example .env, then set RAVE_DOMAIN)"
-  is_running caddy && profile=(--profile caddy)
-  is_running matrix && profile+=(--profile chat)
-  # The other chat bridges have a profile of their own name (--profile
-  # replaces COMPOSE_PROFILES from .env, so name each one that runs).
-  for f in telegram gmessages facebook instagram slack linkedin bluesky twitter; do
-    is_running "mautrix-$f" && profile+=(--profile "$f")
-  done
+  plan_services
   mapfile -t restart < <(planned_restarts)
   say "docker compose pull"
-  pull_images "${profile[@]+"${profile[@]}"}"
+  pull_images "${PROFILES[@]+"${PROFILES[@]}"}"
   say "docker compose up -d"
-  docker compose --project-directory "$STACK_DIR" "${profile[@]+"${profile[@]}"}" up -d --build </dev/null
+  docker compose --project-directory "$STACK_DIR" "${PROFILES[@]+"${PROFILES[@]}"}" up -d --build </dev/null
+  # After Rave runs without them: it does not see its homeserver go away.
+  remove_unwanted
   if ((${#restart[@]})); then
     running=$(dc ps --services --status running </dev/null || true)
     for f in "${restart[@]}"; do
@@ -1111,6 +1280,319 @@ release_rave_stack() {
     git -C "$2" show "$1:deploy/stack/rave-stack" >"$3" 2>/dev/null
   else
     fetch "$1" rave-stack "$3"
+  fi
+}
+
+# compose.ocr.yml (OCR in Tika) is empty since 0.18, where Rave reads scans
+# itself, and goes away in 0.19: take it out of .env's COMPOSE_FILE.
+drop_compose_ocr() {
+  local env=$STACK_DIR/.env tmp line new key item out edited=0
+  local -a items
+  [[ -f $env ]] || return 0
+  tika_langs_note "$env"
+  grep -qE '^[[:space:]]*COMPOSE_FILE[[:space:]]*=.*compose\.ocr\.yml' "$env" || return 0
+  tmp=$(mktemp "$env.XXXXXX")
+  while IFS= read -r line || [[ -n $line ]]; do
+    new=$line
+    if [[ $line =~ ^([[:space:]]*COMPOSE_FILE[[:space:]]*=[[:space:]]*)(.*)$ ]]; then
+      key=${BASH_REMATCH[1]}
+      # The value only: a comment after it (`   # with other overrides: ...`)
+      # is not split on ':' and stays as it was.
+      env_value "${BASH_REMATCH[2]}"
+      out=""
+      IFS=: read -ra items <<<"$ENV_VALUE"
+      for item in "${items[@]}"; do
+        [[ $(basename -- "$item") == compose.ocr.yml || -z $item ]] && continue
+        out+=${out:+:}$item
+      done
+      new=$key$ENV_QUOTE${out:-docker-compose.yml}$ENV_QUOTE$ENV_COMMENT
+      [[ $new == "${line%$'\r'}" ]] || edited=1
+    fi
+    printf '%s\n' "$new"
+  done <"$env" >"$tmp"
+  if ((!edited)); then
+    rm -f "$tmp"
+    return 0
+  fi
+  if ((DRY_RUN)); then
+    rm -f "$tmp"
+    say ".env: compose.ocr.yml would be taken out of COMPOSE_FILE (Rave reads scans itself since 0.18)"
+    ocr_image_note
+    return 0
+  fi
+  # Keep the file's owner and mode: write over it rather than replace it.
+  cat "$tmp" >"$env"
+  rm -f "$tmp"
+  say ".env: compose.ocr.yml taken out of COMPOSE_FILE (Rave reads scanned PDFs and images itself since 0.18; Tika's OCR image is no longer used)"
+  ocr_image_note
+  compose_file_from_env
+}
+
+# The image compose.ocr.yml built (about 1 GB) stays behind: say how to
+# remove it. Changes nothing.
+ocr_image_note() {
+  docker image inspect rave-tika-ocr:local </dev/null >/dev/null 2>&1 || return 0
+  say "the image compose.ocr.yml built, rave-tika-ocr:local (about 1 GB), is no longer used; free the space with: docker image rm rave-tika-ocr:local"
+}
+
+# The compose project's name, as docker-compose.yml names it.
+project_name() {
+  local v=""
+  [[ -f $STACK_DIR/.env ]] &&
+    v=$(sed -n 's/^[[:space:]]*COMPOSE_PROJECT_NAME[[:space:]]*=[[:space:]]*//p' "$STACK_DIR/.env" | tail -n 1)
+  env_value "$v"
+  echo "${ENV_VALUE:-rave}"
+}
+
+# Tika left the default stack in 0.18, where Rave reads PDF, Office and
+# OpenDocument attachments itself; compose.tika.yml brings it back. A tika
+# container an older docker-compose.yml started is no longer in the compose
+# files: say so, how to keep Tika, and remove that container (only that
+# one: not `up --remove-orphans`, which would take others along).
+drop_tika_orphan() {
+  local services ids
+  # Compose cannot read the files (.env incomplete): change nothing.
+  services=$(dc config --services </dev/null 2>/dev/null) || return 0
+  # Still in the compose files (compose.tika.yml): kept on purpose. The dry
+  # run has changed neither the files nor .env, so compose still sees the
+  # old ones: it looks at what the update would leave instead.
+  if ((DRY_RUN)); then
+    tika_after_update && return 0
+  else
+    grep -qx tika <<<"$services" && return 0
+  fi
+  ids=$(docker ps -a -q --filter "label=com.docker.compose.project=$(project_name)" \
+    --filter label=com.docker.compose.service=tika </dev/null 2>/dev/null) || return 0
+  [[ -n $ids ]] || return 0
+  # Not restarted for its files: it goes.
+  TIKA_LEAVES=1
+  say "Tika is no longer part of the stack: Rave reads every attachment type itself (Tika is not used since 0.22)."
+  if ((DRY_RUN)); then
+    say "the old tika container would be removed"
+    return 0
+  fi
+  # shellcheck disable=SC2086 # one id per word
+  docker rm -f $ids </dev/null >/dev/null || warn "could not remove the old tika container ($ids): docker rm -f $ids"
+  say "the old tika container was removed"
+}
+
+# Rave 0.22 no longer uses Tika (it ignores TIKA_URL), but the update leaves
+# a Tika added with compose.tika.yml running and .env as it is: say that it
+# can go, and how. Changes nothing.
+tika_unused_note() {
+  local item
+  local -a items
+  IFS=: read -ra items <<<"${COMPOSE_FILE:-docker-compose.yml}"
+  for item in "${items[@]}"; do
+    [[ $(basename -- "$item") == compose.tika.yml ]] || continue
+    echo
+    say "Tika is no longer used by Rave 0.22 (it reads every attachment type itself); you can remove it to free memory (up to 1.5 GB):"
+    say "  1. take compose.tika.yml out of COMPOSE_FILE in .env (and any TIKA_* lines)"
+    say "  2. docker compose up -d --remove-orphans   (or: docker rm -f the tika container)"
+    return 0
+  done
+}
+
+# Whether a compose file of COMPOSE_FILE (compose.ocr.yml left out, as
+# drop_compose_ocr does) defines tika as the update leaves them: the
+# release's version of a stack file it replaces (in $WORK/new), else the
+# file here. For the dry run.
+tika_after_update() {
+  local item rel src
+  local -a items
+  IFS=: read -ra items <<<"${COMPOSE_FILE:-docker-compose.yml}"
+  for item in "${items[@]}"; do
+    [[ -z $item || $(basename -- "$item") == compose.ocr.yml ]] && continue
+    rel=${item#./}
+    if [[ $rel == /* ]]; then
+      src=$rel
+    elif [[ -f $WORK/new/$rel && " ${KEPT[*]+"${KEPT[*]}"} " != *" $rel "* ]]; then
+      src=$WORK/new/$rel
+    else
+      src=$STACK_DIR/$rel
+    fi
+    grep -qE '^  tika:' "$src" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+# Rave's 12 interface languages: the language data in the image.
+BUNDLED_OCR_LANGS=" eng swe dan deu spa fin fra ita nor nld por rus "
+
+# tika_langs_note <.env>: TIKA_OCR_LANGS (OCR in Tika, before 0.18) set and
+# OCR_LANGS not: the built-in OCR reads English and the users' interface
+# languages, not that list. Say so, with what to set, and for languages the
+# image has no data for, how to add them. Changes nothing.
+tika_langs_note() {
+  local v lang langs="" missing=""
+  grep -qE '^[[:space:]]*OCR_LANGS[[:space:]]*=[[:space:]]*[^[:space:]#]' "$1" && return 0
+  # The built-in OCR turned off: Tika's (if any) is as before.
+  grep -qiE '^[[:space:]]*OCR_ENABLED[[:space:]]*=[[:space:]]*["'\'']?(false|0|no|off)' "$1" && return 0
+  v=$(sed -n 's/^[[:space:]]*TIKA_OCR_LANGS[[:space:]]*=[[:space:]]*//p' "$1" | tail -n 1)
+  env_value "$v"
+  [[ -n $ENV_VALUE ]] || return 0
+  for lang in ${ENV_VALUE//[+,]/ }; do
+    [[ $lang == osd ]] && continue
+    langs+=${langs:++}$lang
+    [[ $BUNDLED_OCR_LANGS == *" $lang "* ]] || missing+=${missing:+ }$lang
+  done
+  [[ -n $langs ]] || return 0
+  warn "TIKA_OCR_LANGS=$ENV_VALUE in .env is no longer used: Rave reads English and its users' interface languages. To keep reading these, add OCR_LANGS=$langs to .env (or delete the TIKA_OCR_LANGS line to stop this note)."
+  if [[ -n $missing ]]; then
+    warn "the image has no language data for: $missing. Put Rave's languages (scripts/fetch-tessdata.sh DIR) and $(printf '%s.traineddata ' $missing)from tessdata_fast in a directory, mount it into rave and set OCR_TESSDATA to it: docs/search.md, \"Other languages\"."
+  fi
+}
+
+# --- Chat on and off --------------------------------------------------------------
+# Chat is two lines in .env (README, "Chat"): the chat profile in
+# COMPOSE_PROFILES (with ${CHAT_BRIDGES} for more bridges) starts the
+# homeserver and bridges, MATRIX_MODE=internal makes Rave use them.
+
+# chat_profiles_edit <on|off> <CHAT_BRIDGES set: 0|1> <value>: COMPOSE_PROFILES'
+# value with chat and the bridges' profiles added or taken out, into CHAT_VALUE.
+chat_profiles_edit() {
+  local state=$1 bridges_set=$2 item out="" has_chat=0 has_bridges=0
+  local -a items
+  IFS=, read -ra items <<<"$3"
+  for item in "${items[@]}"; do
+    item=${item//[[:space:]]/}
+    [[ -n $item ]] || continue
+    case $item in
+      chat | '${CHAT_BRIDGES}' | '$CHAT_BRIDGES')
+        [[ $state == on ]] || continue
+        if [[ $item == chat ]]; then
+          has_chat=1
+        else
+          # Without a CHAT_BRIDGES line it would be empty.
+          ((bridges_set)) || continue
+          has_bridges=1
+        fi
+        ;;
+      *) [[ $state == off && " ${CHAT_BRIDGE_NAMES[*]} " == *" $item "* ]] && continue ;;
+    esac
+    out+=${out:+,}$item
+  done
+  if [[ $state == on ]]; then
+    ((has_chat)) || out+=${out:+,}chat
+    ((has_bridges || !bridges_set)) || out+=${out:+,}'${CHAT_BRIDGES}'
+  fi
+  CHAT_VALUE=$out
+}
+
+# set_chat_env <on|off>: edit .env for chat on or off and show the lines
+# changed. Off: chat and the bridges leave COMPOSE_PROFILES (the line is
+# commented out when nothing is left) and MATRIX_MODE=internal is commented
+# out. On: the other way round; a line commented out before (as in
+# .env.example) is used again, else one is added. The file keeps its owner
+# and mode (written over, not replaced).
+set_chat_env() {
+  local state=$1 env=$STACK_DIR/.env tmp i n key bridges_set=0 active_profiles=-1 active_mode=-1 old_profiles=-1 old_mode=-1
+  local -a lines
+  [[ -f $env ]] || die "no .env in $STACK_DIR (cp .env.example .env)"
+  [[ $(env_file) -ef $env ]] || die "chat on|off edits .env, but Rave reads $(env_file) (RAVE_ENV_FILE)"
+  mapfile -t lines <"$env"
+  n=${#lines[@]}
+  for ((i = 0; i < n; i++)); do
+    lines[i]=${lines[i]%$'\r'}
+    if [[ ${lines[i]} =~ ^[[:space:]]*CHAT_BRIDGES[[:space:]]*=[[:space:]]*[^[:space:]#] ]]; then
+      bridges_set=1
+    elif [[ ${lines[i]} =~ ^[[:space:]]*COMPOSE_PROFILES[[:space:]]*= ]]; then
+      active_profiles=$i
+    elif [[ ${lines[i]} =~ ^[[:space:]]*MATRIX_MODE[[:space:]]*= ]]; then
+      active_mode=$i
+    elif [[ ${lines[i]} =~ ^#COMPOSE_PROFILES=.*chat ]]; then
+      old_profiles=$i
+    elif [[ ${lines[i]} =~ ^#MATRIX_MODE=internal ]]; then
+      old_mode=$i
+    fi
+  done
+  if [[ $state == on ]]; then
+    if ((active_profiles >= 0)); then
+      :
+    elif ((old_profiles >= 0)); then
+      lines[old_profiles]=${lines[old_profiles]#\#}
+    else
+      lines[n++]=COMPOSE_PROFILES=
+    fi
+    if ((active_mode >= 0)); then
+      :
+    elif ((old_mode >= 0)); then
+      lines[old_mode]=${lines[old_mode]#\#}
+    else
+      lines[n++]=MATRIX_MODE=internal
+    fi
+  fi
+  for ((i = 0; i < n; i++)); do
+    if [[ ${lines[i]} =~ ^([[:space:]]*COMPOSE_PROFILES[[:space:]]*=[[:space:]]*)(.*)$ ]]; then
+      # env_value matches too: keep this match first.
+      key=${BASH_REMATCH[1]}
+      env_value "${BASH_REMATCH[2]}"
+      chat_profiles_edit "$state" "$bridges_set" "$ENV_VALUE"
+      if [[ -z $CHAT_VALUE ]]; then
+        lines[i]="#${lines[i]}"
+      else
+        lines[i]=$key$ENV_QUOTE$CHAT_VALUE$ENV_QUOTE$ENV_COMMENT
+      fi
+    elif [[ ${lines[i]} =~ ^[[:space:]]*MATRIX_MODE[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      env_value "${BASH_REMATCH[1]}"
+      if [[ $state == on ]]; then
+        [[ $ENV_VALUE == internal ]] || lines[i]=MATRIX_MODE=internal
+      elif [[ $ENV_VALUE == internal ]]; then
+        lines[i]="#${lines[i]}"
+      fi
+    fi
+  done
+  tmp=$(mktemp "$env.XXXXXX")
+  ((n == 0)) || printf '%s\n' "${lines[@]}" >"$tmp"
+  if cmp -s "$tmp" "$env"; then
+    rm -f "$tmp"
+    say ".env has chat $state already"
+    return 0
+  fi
+  say ".env: chat $state"
+  diff "$env" "$tmp" | sed -n 's/^</  -/p; s/^>/  +/p' || true
+  cat "$tmp" >"$env"
+  rm -f "$tmp"
+}
+
+# The chat state: what .env says and what runs.
+chat_status() {
+  local enabled running
+  compose_file_from_env
+  enabled=$(dc config --services 2>/dev/null </dev/null || true)
+  running=$(running_chat_services | paste -sd' ' -)
+  if in_list matrix "$enabled"; then echo "Chat profile: on in COMPOSE_PROFILES"; else echo "Chat profile: off"; fi
+  if matrix_mode_internal; then echo "Rave: MATRIX_MODE=internal (uses the stack's homeserver)"; else echo "Rave: no internal chat (MATRIX_MODE is not internal)"; fi
+  echo "Running: ${running:-nothing of chat}"
+  local vols
+  vols=$(existing_chat_volumes | paste -sd' ' -)
+  [[ -n $vols ]] && echo "Chat volumes: $vols"
+  return 0
+}
+
+cmd_chat() {
+  local state=${1:-}
+  case $state in
+    "" | status)
+      chat_status
+      return
+      ;;
+    on | off) ;;
+    *) die "chat on|off" ;;
+  esac
+  set_chat_env "$state"
+  compose_file_from_env
+  find_running
+  plan_services
+  say "docker compose up -d"
+  docker compose --project-directory "$STACK_DIR" "${PROFILES[@]+"${PROFILES[@]}"}" up -d </dev/null
+  remove_unwanted
+  echo
+  if [[ $state == off ]]; then
+    say "chat is off: the homeserver and bridges are stopped and removed, Rave runs without them."
+    say "their volumes stay (accounts, chats, network logins): ./rave-stack chat on brings them back. A network may sign out a linked device that stays offline for long."
+  else
+    say "chat is on: users turn it on for themselves under Settings → Chat."
   fi
 }
 
@@ -1147,16 +1629,24 @@ cmd_update() {
     if [[ -f $STACK_DIR/.env.example ]]; then cp "$STACK_DIR/.env.example" "$WORK/env.example.old"; fi
     update_files "$tag"
   fi
+  drop_compose_ocr
   ensure_rave_flags "$WORK/new/dovecot/dovecot.conf"
   note_unapplied
   find_running
+  drop_tika_orphan
   if ((DRY_RUN)); then
     local then="docker compose pull, up -d" r
+    plan_services
+    if ((${#REMOVE[@]})); then
+      say "would stop and remove ${REMOVE[*]} (chat or their bridge's profile is not in COMPOSE_PROFILES in .env; their volumes stay)"
+      then="docker compose pull, up -d, rm --stop ${REMOVE[*]}"
+    fi
     while read -r r; do
       [[ -n $r ]] || continue
       then+=", restart $r"
       say "would restart $r ($(restart_reason "$r"))$( ((RUNNING_KNOWN)) || echo "; if it is running: docker could not say")"
     done < <(planned_restarts)
+    tika_unused_note
     echo
     say "dry run: nothing changed. Without --dry-run, then: $then"
     return 0
@@ -1168,6 +1658,7 @@ cmd_update() {
   echo
   ((flags_ok)) || die "the stack is at $tag, but dovecot/dovecot.conf lacks the rave_flags block (above)"
   say "done: the stack is at $tag. Read the changelog: https://github.com/$REPO/blob/main/CHANGELOG.md"
+  tika_unused_note
 }
 
 cmd=${1:-}
@@ -1183,6 +1674,7 @@ case $cmd in
   export) cmd_export "$@" ;;
   backup) cmd_backup "$@" ;;
   update) cmd_update "$@" ;;
+  chat) cmd_chat "$@" ;;
   "" | help) usage ;;
   *)
     echo "rave-stack: unknown command $cmd" >&2

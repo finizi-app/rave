@@ -1,26 +1,28 @@
-# Rave on TrueNAS SCALE
+# Rave on TrueNAS SCALE / Community Edition
 
 Rave is in the TrueNAS apps catalog ([community train](https://apps.truenas.com/catalog/rave_community/)).
 The app runs the [all-in-one image](../deploy/aio/README.md), with Rave and its mailbox store
-(Dovecot) inside and all data in one dataset, and Apache Tika beside it for attachment search. It
-answers over plain http on your LAN, on port **30657**.
+(Dovecot), Office previews and, if you turn it on, chat inside, and all data in one dataset.
+It answers over plain http on your LAN, on port
+**30657**.
 
-You need TrueNAS SCALE with apps set up on a pool, and about 2 GB of free memory (500 MB without
-Tika).
+You need TrueNAS SCALE or Community Edition (24.10 or later; tested on 25.10 and 27.0) with apps
+set up on a pool, and about 500 MB of free memory. Rave's built-in OCR can take up to 1 GB more for a moment while it reads a scanned PDF or a photo (`OCR_MEMORY_MB`, one file at a time).
 
 ## Installing from the catalog
 
 1. *Apps* → *Discover Apps*, search for **Rave**, *Install*.
 2. The form has sensible defaults; you can install it as it is. What you may want to look at:
-   - **Enable Attachment Search (Apache Tika)**: on by default. Turning it on later reads the mail
-     you already have ([how it works](attachment-search.md#how-it-works)).
+   - **Enable Attachment Search (Apache Tika)**, if the form still has it: turn it off. Rave
+     0.22 and later no longer use Tika and read attachment text themselves
+     ([attachment search](search.md)); the Tika container would only take up to 1.5 GB.
    - **WebUI Port**: 30657. Rave listens on the same port inside the container, so it cannot be
      24, 143, 993, 4190 or 8080 (the built-in mail server uses those inside).
    - **IMAPS Port**: off. Publish it to read the mailboxes with other mail apps ([below](#other-mail-apps-imaps)).
    - **Data Storage**: an ixVolume by default. Choose *Host Path* and a dataset of your own (for
      example `/mnt/<pool>/apps/rave`) if you want to snapshot or replicate it yourself.
    - **User ID / Group ID**: 568, TrueNAS's `apps` user, owns the mail files.
-3. *Install*. The first start pulls two images (about 1 GB with Tika).
+3. *Install*. The first start pulls the image (about 400 MB).
 
 There is no user and no default password to fill in. You make the first administrator in the
 browser.
@@ -36,7 +38,9 @@ browser.
    password, and press *Create administrator*. Then sign in. The code changes on every start and
    works only while Rave has no users; the page is gone for good once the administrator exists.
 3. Add your mail accounts: Settings → My account → Accounts → *Add account*. A Gmail
-   [app password](https://myaccount.google.com/apppasswords) works straight away.
+   [app password](https://myaccount.google.com/apppasswords) works once the
+   Google account has [2-Step Verification](https://myaccount.google.com/signinoptions/twosv) on (the
+   normal Google password does not work).
 4. More people: Settings → Administration → Users. An administrator needs two-step verification
    (an authenticator app, under Settings → My account → Security) before that page opens. On a home
    network you can turn off **Administrators Require Two-Step Verification** under *Edit* instead.
@@ -48,23 +52,62 @@ stays.
 
 | Field | |
 |---|---|
-| Enable Attachment Search | Runs Tika next to Rave |
+| Enable Attachment Search | If the form still has it: off. It runs Apache Tika next to Rave, which 0.22 and later no longer use |
 | Administrators | Empty: the login made on the first-run page is the administrator |
 | Administrators Require Two-Step Verification | On: administrators set up two-step verification before Administration opens |
 | Trusted Proxies | Empty, unless an HTTPS reverse proxy is in front ([below](#https-and-use-from-outside)) |
 | External IMAP Server | Empty: Rave keeps the mailboxes itself. See [Your own mail server](#your-own-mail-server) |
 | Additional Environment Variables | Any other of Rave's [settings](configuration.md), e.g. `WEBAUTHN_RP_ID`, or `GOOGLE_CLIENT_ID` for *Sign in with Google* ([other accounts](other-accounts.md)). The image's own ones are in [deploy/aio/README.md](../deploy/aio/README.md#settings) |
 
-**Chat (beta):** `MATRIX_EXTERNAL=on` (under Additional Environment Variables; the YAML below sets
+**Chat:** `MATRIX_EXTERNAL=on` (under Additional Environment Variables; the YAML below sets
 it) means users can connect their own Matrix account (matrix.org or another homeserver) under
-Settings → Chat. The internal homeserver and the bridges (WhatsApp, Signal, ...) need the Docker
-stack ([docs/chat.md](chat.md)).
+Settings → Chat. `RAVE_CHAT=on` runs the internal homeserver and the bridges (WhatsApp, Signal,
+...) inside the container, with `CHAT_BRIDGES` naming the networks (default `whatsapp,signal`;
+Telegram needs `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`): about 110 MB more memory with two
+bridges ([docs/chat.md](chat.md#in-the-all-in-one-image-unraid-truenas-synology-docker-run)). The
+YAML below has the fields; in the catalog app add them under Additional Environment Variables.
+
+**Office previews** are built into the image: Word, Excel, PowerPoint, OpenDocument text and
+spreadsheet, and RTF attachments open in the preview as a PDF, converted inside the container by
+a process of its own. `RAVE_OFFICE_PREVIEWS=off` (under Additional Environment Variables) turns
+that off. Old Excel files (xls) and OpenDocument presentations (odp) download
+([Optional: older formats](#optional-older-formats)).
+
+**Every chat bridge:** the image `ghcr.io/henrikekblad/rave-aio:full` adds Messenger, Instagram,
+Slack, LinkedIn, Bluesky and X (a 470 MB download instead of 400 MB). The catalog app does not offer `:full` yet; with the YAML below, change the image
+line.
+
+<a id="optional-older-formats"></a>
+
+**Optional: older formats.** Gotenberg beside the app (`OFFICE_CONVERTER_URL`) is the only way
+to preview xls and odp files
+([deploy/aio/README.md](../deploy/aio/README.md#optional-older-formats),
+[configuration](configuration.md)).
 
 ## Updating
 
 The catalog app follows Rave's releases: when a new version reaches the catalog, *Apps* shows
 *Update available* on the app, and *Update* pulls it and recreates the containers. Database
 migrations run at start. Read the [changelog](../CHANGELOG.md) first.
+
+Rave 0.22 no longer uses Apache Tika, but the update does not remove a Tika container. If
+*Enable Attachment Search* is on, turn it off (*Edit*,
+*Save*) to drop the Tika container. An app installed from the YAML of
+0.18 or older ([below](#without-the-catalog-install-via-yaml)): delete its `tika` service, the `depends_on` on it and
+`TIKA_URL`.
+
+## Files
+
+Files, your own files and folders next to the mail with versions, a trash, thumbnails, search
+inside the files and every mail attachment in one place ([Files](files.md)), is on
+in the all-in-one image (since 0.19). To hide it: *Apps* → *rave* → *Edit*, and under *Additional Environment Variables*
+add `FILES_ENABLED` with the value `false`, then *Save*; the files kept stay in the dataset.
+Each user's files are kept under `rave/<user>/files/`, so they are in the backup of that
+folder and nowhere else. Each user may store 5 GB (`FILES_QUOTA_MB`, or a quota per user under
+Administration → Users), and one upload may be up to `FILES_MAX_UPLOAD_MB` (2 GB); a reverse
+proxy in front must accept bodies that large ([reverse proxy](reverse-proxy.md)). The document
+editors are not available here: they need a host name of their own, which only the
+[Docker stack](../deploy/stack/README.md#document-editors-beta) sets up.
 
 ## HTTPS and use from outside
 
@@ -76,8 +119,9 @@ open Rave to the internet:
 1. Put an HTTPS reverse proxy in front of the WebUI port (Nginx Proxy Manager or Caddy from the
    apps catalog, or one elsewhere on your network; [examples](reverse-proxy.md)).
 2. Add the proxy's own address under **Trusted Proxies**: the address it reaches Rave from (for a
-   proxy app on the same TrueNAS, the Docker gateway it comes through, e.g. `172.16.0.1`; Rave's
-   log shows the client address of each sign-in), or the address of another machine. Empty by
+   proxy app on the same TrueNAS, the Docker gateway it comes through, e.g. `172.16.0.1` or
+   `172.16.1.1`: it differs per app, and Rave's log shows the client address of each sign-in),
+   or the address of another machine. Empty by
    default: the port is open to your whole LAN, and every address listed could claim to be any
    client.
 3. For passkeys, add `WEBAUTHN_RP_ID` = `mail.example.com` and `WEBAUTHN_RP_ORIGIN` =
@@ -138,11 +182,13 @@ security fixes) instead of the catalog's pace. It answers on port **3011**.
 2. Download [rave.yaml](https://raw.githubusercontent.com/henrikekblad/rave/main/deploy/truenas/rave.yaml)
    and change the one path in it, `/mnt/tank/apps/rave`, to your dataset's.
 3. *Apps* → *Discover Apps* → the three dots at the top right → **Install via YAML**. *Name*:
-   `rave`; paste the file into *Custom Config*; *Save*.
+   `rave` (another name, e.g. `rave-yaml`, if the catalog app is installed too; the container is
+   then `ix-<name>-rave-1`); paste the file into *Custom Config*; *Save*.
+4. A custom app has no *Web UI* button: open `http://<your TrueNAS address>:3011`.
 
 The settings are then environment variables in the YAML (*Edit*), with the same names as in
-[deploy/aio/README.md](../deploy/aio/README.md#settings): `TIKA_URL` (`""` without the `tika`
-service), `RAVE_ADMINS`, `TRUSTED_PROXIES`, `RAVE_BUILTIN_IMAP` and `IMAP_HOST`,
-`RAVE_ADMIN_REQUIRE_2FA`, `MAIL_UID`/`MAIL_GID`, `WEBAUTHN_RP_ID`/`WEBAUTHN_RP_ORIGIN`. For IMAPS,
+[deploy/aio/README.md](../deploy/aio/README.md#settings): `RAVE_ADMINS`, `TRUSTED_PROXIES`, `RAVE_BUILTIN_IMAP` and `IMAP_HOST`,
+`RAVE_ADMIN_REQUIRE_2FA`, `MAIL_UID`/`MAIL_GID`, `WEBAUTHN_RP_ID`/`WEBAUTHN_RP_ORIGIN`,
+`FILES_ENABLED`/`FILES_QUOTA_MB` ([Files](#files)), `RAVE_OFFICE_PREVIEWS`. For IMAPS,
 remove the `#` in front of `- "993:993"` under `ports`. To stay on one release, put a version in
-the image tag (`rave-aio:0.11`). Tested on TrueNAS 25.10.
+the image tag (`rave-aio:0.18`). Tested on TrueNAS 25.10 and 27.0.

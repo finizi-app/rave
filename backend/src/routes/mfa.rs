@@ -9,7 +9,7 @@ use base64::Engine;
 use serde::Deserialize;
 
 use crate::auth::imap_auth::{self, AuthResult};
-use crate::auth::session::{ServerEndpoint, SessionState};
+use crate::auth::session::{AuthMethod, ServerEndpoint, SessionState};
 use crate::auth::user_data;
 use crate::config::AppConfig;
 use crate::db;
@@ -18,6 +18,19 @@ use crate::mfa::passkey::{self, PasskeyService};
 use crate::mfa::second_factor::{self, Purpose, SecondFactorError};
 use crate::mfa::totp;
 use crate::users::login_case::{self, Scope};
+
+/// Local password/TOTP/passkey controls cannot safely wrap an SSO session's
+/// sealed mailbox marker as if it were a password. Point the user at their
+/// identity provider or at a password sign-in instead.
+fn refuse_oidc_session(session: &SessionState) -> Option<Response> {
+    (session.auth_method == AuthMethod::Oidc).then(|| {
+        super::auth::json_error(
+            StatusCode::FORBIDDEN,
+            crate::error::codes::SSO_SESSION,
+            "Local sign-in factors are not available while signed in with single sign-on. Sign in with your password to manage them.",
+        )
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Status
@@ -67,6 +80,9 @@ pub async fn status(
 
 /// `POST /api/mfa/totp/setup`
 pub async fn totp_setup(Extension(session): Extension<SessionState>) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     let secret = match totp::generate_secret() {
         Ok(s) => s,
         Err(e) => {
@@ -104,6 +120,9 @@ pub async fn totp_confirm(
     Extension(mfa_crypto): Extension<Arc<MfaCrypto>>,
     Json(body): Json<TotpConfirmRequest>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     if body.secret.trim().is_empty() || body.code.trim().is_empty() {
         return bad_request("Secret and code are required");
     }
@@ -188,6 +207,9 @@ pub async fn totp_delete(
     Extension(session): Extension<SessionState>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     let result = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
         if !db::mfa::is_totp_enrolled(conn)? {
             return Ok(false);
@@ -229,6 +251,9 @@ pub async fn passkey_register_begin(
     Extension(pk_svc): Extension<Arc<PasskeyService>>,
     Json(body): Json<PasskeyRegisterBeginRequest>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     if pk_svc.webauthn.is_none() {
         return service_unavailable("Passkeys are not configured on this server");
     }
@@ -280,6 +305,9 @@ pub async fn passkey_register_complete(
     Extension(pk_svc): Extension<Arc<PasskeyService>>,
     Json(body): Json<PasskeyRegisterCompleteRequest>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     if pk_svc.webauthn.is_none() {
         return service_unavailable("Passkeys are not configured on this server");
     }
@@ -419,6 +447,14 @@ pub async fn passkey_login_begin(
     super::ClientIp(client_ip): super::ClientIp,
     Json(mut body): Json<PasskeyLoginBeginRequest>,
 ) -> Response {
+    match super::oidc::policy::active(&config, &server_db).await {
+        Ok(true) => return super::oidc::policy::sso_required_response(),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "passkey/login/begin: could not read the SSO-only policy");
+            return service_unavailable("Signing in is not possible right now; try again later");
+        }
+    }
     if pk_svc.webauthn.is_none() {
         return service_unavailable("Passkeys are not configured on this server");
     }
@@ -521,10 +557,20 @@ pub async fn passkey_login_complete(
     services: super::AppServices,
     super::sessions::Client { info: client, .. }: super::sessions::Client,
     super::SecureCookies(secure): super::SecureCookies,
+    headers: axum::http::HeaderMap,
     Json(body): Json<PasskeyLoginCompleteRequest>,
 ) -> Response {
     let ctx = crate::users::shutdown::UserServices::from_app(&services);
+    let admin = services.admin.clone();
     let super::AppServices { store, config, db_pool_manager, transport, passkey_service: pk_svc, server_db, .. } = services;
+    match super::oidc::policy::active(&config, &server_db).await {
+        Ok(true) => return super::oidc::policy::sso_required_response(),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "passkey/login/complete: could not read the SSO-only policy");
+            return service_unavailable("Signing in is not possible right now; try again later");
+        }
+    }
     if pk_svc.webauthn.is_none() {
         return service_unavailable("Passkeys are not configured on this server");
     }
@@ -608,9 +654,10 @@ pub async fn passkey_login_complete(
     }
 
     // Validate IMAP credentials with the decrypted password.
+    let target = crate::imap::connection::ConnectTarget::Host(transport.imap_connect_host.clone());
     let imap_result = imap_auth::validate_imap_credentials(
         &row.imap_host,
-        transport.imap_connect_host_for(&row.imap_host),
+        &target,
         row.imap_port,
         row.imap_tls,
         &email,
@@ -652,6 +699,18 @@ pub async fn passkey_login_complete(
         }
     }
 
+    // Re-check the SSO-only policy under the policy lock (shared with other
+    // sign-ins) right before creating the session, so a login that started
+    // before the policy was enabled cannot slip past the enable/revoke.
+    let _policy_guard = super::oidc::policy::shared(&admin).await;
+    match super::oidc::policy::active(&config, &server_db).await {
+        Ok(true) => return super::oidc::policy::sso_required_response(),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "passkey/login/complete: could not read the SSO-only policy");
+            return service_unavailable("Signing in is not possible right now; try again later");
+        }
+    }
     // Provision user data and create session (mirrors create_login_session in auth.rs).
     if db_pool_manager.flags().is_disabled(&email) {
         tracing::warn!(email = %email, "Passkey login refused: account disabled");
@@ -701,13 +760,11 @@ pub async fn passkey_login_complete(
         config.session_timeout_hours
     };
 
-    // A browser id that is not one of ours is dropped (a new one is made),
-    // as `auth::login` does: it becomes a key in the session store and goes
-    // back in Set-Cookie.
-    let browser_id = body
-        .browser_id
-        .clone()
-        .filter(|id| crate::auth::session::SessionStore::valid_browser_id(id))
+    // The HttpOnly cookie wins; the body field stays for internal/old callers.
+    // A browser id that is not one of ours is dropped (a new one is made):
+    // it becomes a key in the session store and goes back in Set-Cookie.
+    let browser_id = super::auth::extract_browser_id(&headers)
+        .or_else(|| body.browser_id.clone().filter(|id| crate::auth::session::SessionStore::valid_browser_id(id)))
         .unwrap_or_else(|| store.create_browser());
 
     let (token, account_id) = store.add_account_to_browser(&browser_id, email.clone(), imap_password, user_hash.clone(), ServerEndpoint { host: row.imap_host.clone(), port: row.imap_port, tls: row.imap_tls }, ServerEndpoint { host: row.smtp_host.clone(), port: row.smtp_port, tls: row.smtp_tls });
@@ -718,7 +775,7 @@ pub async fn passkey_login_complete(
     let max_age = session_hours * 3600;
 
     let browser_cookie = format!(
-        "rav_browser={};{} SameSite=Strict; Path=/; Max-Age={}",
+        "rav_browser={};{} HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         browser_id,
         if secure { " Secure;" } else { "" },
         max_age,
@@ -804,6 +861,9 @@ pub async fn passkey_delete(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(cred_id): Path<String>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     enum DeleteOutcome {
         LastPasskey,
         Deleted(bool),
@@ -867,6 +927,9 @@ pub async fn passkey_only_set(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Json(body): Json<PasskeyOnlyRequest>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     enum SetOutcome {
         NoPasskeys,
         Ok,
@@ -948,6 +1011,9 @@ pub async fn second_factor_register_begin(
     Extension(pk_svc): Extension<Arc<PasskeyService>>,
     Json(body): Json<SecondFactorRegisterBeginRequest>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     if pk_svc.webauthn.is_none() {
         return service_unavailable("Passkeys are not configured on this server");
     }
@@ -984,6 +1050,9 @@ pub async fn second_factor_register_complete(
     Extension(pk_svc): Extension<Arc<PasskeyService>>,
     Json(body): Json<SecondFactorRegisterCompleteRequest>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     let (key, name) = match pk_svc.finish_second_factor_registration(&body.nonce, &session.user_hash, body.credential) {
         Ok(t) => t,
         Err(e) => return second_factor_error(e, "second-factor/register/complete: finish failed"),
@@ -1055,6 +1124,9 @@ pub async fn second_factor_delete(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(cred_id): Path<String>,
 ) -> Response {
+    if let Some(refused) = refuse_oidc_session(&session) {
+        return refused;
+    }
     match db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
         db::mfa::delete_second_factor_key(conn, &cred_id)
     })
@@ -1375,4 +1447,60 @@ fn service_unavailable(msg: &str) -> Response {
         .to_string(),
     )
         .into_response()
+}
+
+/// Settings → Security (`routes::registry`): signed in, with CSRF. Changing
+/// how one signs in (a factor enrolled or removed, passkey-only) needs a
+/// re-authentication within ten minutes (`POST /api/mfa/reauth`, limited per
+/// IP as login: it checks the password over IMAP). Starting a passkey
+/// ceremony is limited per IP too.
+pub(crate) fn routes(limits: &crate::routes::RateLimits) -> crate::routes::Routes {
+    use std::time::Duration;
+
+    use axum::middleware;
+    use axum::routing::{delete, get, post, put};
+    use tower_governor::GovernorLayer;
+
+    use super::admin::require_recent_auth;
+    use crate::routes::Routes;
+
+    let lists = Routes::new()
+        .route("/mfa/status", get(status))
+        .route("/mfa/passkeys", get(passkey_list))
+        .demo_hidden()
+        .route("/mfa/second-factor/keys", get(second_factor_list))
+        .demo_hidden()
+        .authed();
+    let reauthentication = Routes::new()
+        .route("/mfa/reauth", post(reauth))
+        .authed()
+        .layer(GovernorLayer::new(limits.config(Duration::from_secs(12), 5)));
+    let changes = Routes::new()
+        .route("/mfa/totp/setup", post(totp_setup))
+        .route("/mfa/totp/confirm", post(totp_confirm))
+        .route("/mfa/totp", delete(totp_delete))
+        .route("/mfa/passkey/register/complete", post(passkey_register_complete))
+        .route("/mfa/passkeys/{id}", delete(passkey_delete))
+        .demo_hidden()
+        .route("/mfa/settings/passkey-only", put(passkey_only_set))
+        .route("/mfa/second-factor/register/complete", post(second_factor_register_complete))
+        .demo_hidden()
+        .route("/mfa/second-factor/keys/{id}", delete(second_factor_delete))
+        .demo_hidden()
+        .layer(middleware::from_fn(require_recent_auth))
+        .authed();
+    let ceremonies = Routes::new()
+        .merge(
+            Routes::new()
+                .route("/mfa/passkey/register/begin", post(passkey_register_begin))
+                .route("/mfa/second-factor/register/begin", post(second_factor_register_begin))
+                .demo_hidden()
+                .layer(middleware::from_fn(require_recent_auth)),
+        )
+        .route("/mfa/second-factor/challenge", post(second_factor_challenge))
+        .demo_hidden()
+        .authed()
+        .layer(GovernorLayer::new(limits.config(Duration::from_secs(3), 20)));
+
+    lists.merge(reauthentication).merge(changes).merge(ceremonies)
 }

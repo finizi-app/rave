@@ -25,7 +25,47 @@ export const EVENT_COLORS = [
  * subscription or a CalDAV calendar the server does not let the user write to.
  */
 export function isReadOnlyEvent(ev: { source: string }): boolean {
-  return ev.source === "google-readonly" || ev.source === "subscription" || ev.source === "caldav-readonly" || ev.source === "graph-readonly";
+  return (
+    ev.source === "google-readonly" ||
+    ev.source === "subscription" ||
+    ev.source === "caldav-readonly" ||
+    ev.source === "graph-readonly" ||
+    ev.source === "shared-readonly" ||
+    isBusyBlock(ev)
+  );
+}
+
+/**
+ * A busy block of a calendar another user shares "Free/busy only": its
+ * times and whether it is tentative, nothing else (the server sends no
+ * title, place, notes, guests or colour). Shown hatched as *Busy*.
+ */
+export function isBusyBlock(ev: { source: string }): boolean {
+  return ev.source === "shared-freebusy";
+}
+
+/** The colour name busy blocks are given (see getEventColorClasses). */
+export const BUSY_COLOR = "busy";
+
+/** Neutral hatched look of a busy block (`.calendar-busy-hatch` in globals.css). */
+const BUSY_CLASSES = {
+  bg: "calendar-busy-hatch border-l-[3px] border-dashed border-muted-foreground",
+  text: "text-foreground",
+  dot: "calendar-busy-hatch border border-muted-foreground/60",
+} as const;
+
+/**
+ * Busy blocks with their shown title (*Busy* / *Tentative*) and the busy
+ * colour, the other events as they are (the same array when there are none).
+ */
+export function labelBusyBlocks<E extends { source: string; status: string; title: string; color: string | null }>(
+  events: E[],
+  labels: { busy: string; tentative: string },
+): E[] {
+  if (!events.some(isBusyBlock)) return events;
+  return events.map((e) =>
+    isBusyBlock(e) ? { ...e, title: e.status === "tentative" ? labels.tentative : labels.busy, color: BUSY_COLOR } : e,
+  );
 }
 
 /** Whether an event is an occurrence of a repeating series. */
@@ -42,12 +82,48 @@ export function subscriptionCalendarId(id: string): number | null {
 /** Reminder options in minutes before the event (null: none). */
 export const REMINDER_OPTIONS = [null, 5, 15, 30, 60, 1440] as const;
 
+/** The palette's colours as RGB (Tailwind 500 shades, as the server's `calendar::store::PALETTE`). */
+const PALETTE_RGB: ReadonlyArray<readonly [string, number, number, number]> = [
+  ["blue", 0x3b, 0x82, 0xf6],
+  ["red", 0xef, 0x44, 0x44],
+  ["green", 0x22, 0xc5, 0x5e],
+  ["yellow", 0xea, 0xb3, 0x08],
+  ["purple", 0xa8, 0x55, 0xf7],
+  ["pink", 0xec, 0x48, 0x99],
+  ["orange", 0xf9, 0x73, 0x16],
+  ["teal", 0x14, 0xb8, 0xa6],
+];
+
+/**
+ * A palette colour name as it is, or the palette colour nearest to a
+ * `#rrggbb` calendar colour (as the server colours a Google calendar's
+ * events); "blue" for anything else.
+ */
+export function nearestEventColor(color: string | null | undefined): string {
+  if (!color) return "blue";
+  if (PALETTE_RGB.some(([name]) => name === color)) return color;
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
+  if (!m) return "blue";
+  const [r, g, b] = [m[1], m[2], m[3]].map((h) => parseInt(h, 16));
+  let best = "blue";
+  let bestDistance = Infinity;
+  for (const [name, pr, pg, pb] of PALETTE_RGB) {
+    const d = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2;
+    if (d < bestDistance) {
+      best = name;
+      bestDistance = d;
+    }
+  }
+  return best;
+}
+
 /** Get the color classes for an event by its color value. */
 export function getEventColorClasses(color: string | null): {
   bg: string;
   text: string;
   dot: string;
 } {
+  if (color === BUSY_COLOR) return { ...BUSY_CLASSES };
   const found = EVENT_COLORS.find((c) => c.value === color) ?? EVENT_COLORS[0];
   return { bg: found.bg, text: found.text, dot: found.dot };
 }

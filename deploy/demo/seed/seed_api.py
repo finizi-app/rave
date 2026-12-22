@@ -8,13 +8,23 @@ so Rave syncs and indexes the mailbox, creates the contacts and calendar
 events from OUT/contacts.json and OUT/calendar.json (written by generate.py),
 checks the identity's display name (DEMO_NAME), waits until the search index covers the
 mailbox, names and colours the tags Rave made from the Maildir's keywords
-(OUT/tags.json), and signs out. Python standard library only; talks to Rave over
+(OUT/tags.json), uploads the example files (OUT/files.json, with Files on and
+DEMO_SEEDING), and signs out. Python standard library only; talks to Rave over
 plain HTTP on the host (Rave's published loopback port).
 
 With --chat-hs (the demo's own homeserver), it also turns chat on for the demo
 login (POST /api/chat/connect/internal), fills it with chat_seed.py while
 Rave is connected (so Rave receives every event and counts the unread ones),
 and waits until Rave lists the seeded rooms.
+
+    python3 seed_api.py --url http://127.0.0.1:3011 --warm
+
+The second pass, after warm_previews.py has filled the office preview cache:
+waits until Files has read the text of every example file (OCR of the
+receipt and the scan included), then asks once for the thumbnail of every
+example file and every mail attachment that has one, so the snapshot holds
+them and the running demo makes none (no worker process, no memory) for
+what the seed brought. Signs out again.
 """
 
 import argparse
@@ -31,6 +41,27 @@ import urllib.parse
 import urllib.request
 
 
+class DemoLimit(Exception):
+    """429 DEMO_LIMIT: the demo's limit of changes a minute."""
+
+
+class Multipart:
+    """A multipart/form-data body: text fields and files, in order."""
+
+    def __init__(self, parts):
+        boundary = "rave-seed-" + base64.b16encode(os.urandom(8)).decode()
+        out = []
+        for name, filename, value in parts:
+            disposition = f'form-data; name="{name}"' + (f'; filename="{filename}"' if filename is not None else "")
+            out.append(f"--{boundary}\r\nContent-Disposition: {disposition}\r\n".encode())
+            if filename is not None:
+                out.append(b"Content-Type: application/octet-stream\r\n")
+            out.append(b"\r\n" + (value if isinstance(value, bytes) else value.encode()) + b"\r\n")
+        out.append(f"--{boundary}--\r\n".encode())
+        self.data = b"".join(out)
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+
+
 class Rave:
     def __init__(self, url):
         self.url = url.rstrip("/")
@@ -38,11 +69,24 @@ class Rave:
         self.account = None
 
     def request(self, method, path, body=None, ok=(200, 201, 202, 204)):
-        data = None if body is None else json.dumps(body).encode()
+        # The seed is one client of the demo: past its limit of changes a
+        # minute (DEMO_LIMIT), wait for the window to move on and try again.
+        for _ in range(20):
+            try:
+                return self._request(method, path, body, ok)
+            except DemoLimit:
+                time.sleep(10)
+        return self._request(method, path, body, ok)
+
+    def _request(self, method, path, body, ok):
+        if isinstance(body, Multipart):
+            data, content_type = body.data, body.content_type
+        else:
+            data, content_type = (None, None) if body is None else (json.dumps(body).encode(), "application/json")
         req = urllib.request.Request(self.url + "/api" + path, data=data, method=method)
         req.add_header("X-Requested-With", "XMLHttpRequest")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
+        if content_type is not None:
+            req.add_header("Content-Type", content_type)
         if self.cookies:
             req.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in self.cookies.items()))
         if self.account:
@@ -59,6 +103,8 @@ class Rave:
                 self.cookies[name.strip()] = value
             else:
                 self.cookies.pop(name.strip(), None)
+        if status == 429 and b"DEMO_LIMIT" in raw and 429 not in ok:
+            raise DemoLimit()
         if status not in ok:
             raise RuntimeError(f"{method} {path}: {status} {raw[:300]!r}")
         return json.loads(raw) if raw else None
@@ -116,6 +162,94 @@ def name_tags(rave, out_dir):
     print(f"named {done} of {len(wanted)} tags")
 
 
+def seed_files(rave, out_dir):
+    """Files (generate.py's files/ and files.json): each file uploaded with
+    its path (folders are made on the way), then tagged. Uploads need
+    DEMO_SEEDING (demo.sh seed sets it); a Rave without Files is skipped."""
+    path = os.path.join(out_dir, "files.json")
+    if not os.path.exists(path):
+        return
+    if "files" not in rave.request("GET", "/health").get("capabilities", []):
+        print("  Files are off (FILES_ENABLED): no example files", file=sys.stderr)
+        return
+    with open(path) as f:
+        wanted = json.load(f)
+    tags = {t["name"]: t["id"] for t in rave.request("GET", "/tags")["tags"]}
+    for w in wanted:
+        with open(os.path.join(out_dir, "files", *w["path"].split("/")), "rb") as fh:
+            data = fh.read()
+        name = w["path"].rsplit("/", 1)[-1]
+        body = Multipart([("path", None, w["path"]), ("file", name, data)])
+        up = rave.request("POST", "/files?conflict=version", body)
+        file_id = up["files"][0]["id"]
+        for tag in w["tags"]:
+            if tag in tags:
+                rave.request("PUT", f"/files/{file_id}/tags/{urllib.parse.quote(tags[tag], safe='')}")
+    print(f"uploaded {len(wanted)} files")
+
+
+def get_ok(rave, path):
+    """GET for its side effect (a thumbnail made and kept); 404 and the
+    like are fine (no thumbnail for that type)."""
+    req = urllib.request.Request(rave.url + "/api" + path)
+    req.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in rave.cookies.items()))
+    if rave.account:
+        req.add_header("X-Active-Account", rave.account)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.status == 200 and bool(resp.read())
+    except urllib.error.HTTPError as e:
+        e.read()
+        return False
+
+
+def wait_files_text(rave, timeout):
+    """Until Files has read the text of every example file (/api/status
+    search.files_text: nothing pending)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = rave.request("GET", "/status")
+        t = (st.get("search") or {}).get("files_text")
+        if t is None:
+            print("  files text: not reported (no reader)", file=sys.stderr)
+            return
+        print(f"  files text: {t.get('files')} files, {t.get('pending')} pending")
+        if not t.get("pending"):
+            return
+        time.sleep(5)
+    print("files text still pending at the timeout; the snapshot is taken anyway", file=sys.stderr)
+
+
+def warm(rave, timeout):
+    """Files' text and the thumbnails of the example files and of the mail
+    attachments, made now so the snapshot keeps them."""
+    wait_files_text(rave, timeout)
+    made = tried = 0
+    folders = [None]
+    while folders:
+        parent = folders.pop()
+        q = "?limit=500" + (f"&parent={parent}" if parent is not None else "")
+        for f in rave.request("GET", "/files" + q)["items"]:
+            if f["kind"] == "folder":
+                folders.append(f["id"])
+                continue
+            tried += 1
+            made += get_ok(rave, f"/files/{f['id']}/thumb?v={urllib.parse.quote(f['etag'])}")
+    print(f"thumbnails of example files: {made} of {tried}")
+    made = tried = 0
+    offset = 0
+    while offset is not None:
+        page = rave.request("GET", f"/files/sources/mail-attachments?limit=500&offset={offset}")
+        for a in page.get("items") or [x for g in page.get("groups", []) for x in g.get("attachments", [])]:
+            if a.get("file_type") not in ("images", "pdf", "docs", "sheets", "slides"):
+                continue
+            tried += 1
+            path = f"/messages/{urllib.parse.quote(a['folder_id'], safe='')}/{a['uid']}/attachments/{urllib.parse.quote(a['attachment_id'], safe='')}/thumb?size=grid"
+            made += get_ok(rave, path)
+        offset = page.get("next_offset")
+    print(f"thumbnails of mail attachments: {made} of {tried}")
+
+
 def seed_tasks(rave):
     """A few example tasks in Rave's own default list, due around today."""
     lists = rave.request("GET", "/tasks/lists")["lists"]
@@ -131,6 +265,123 @@ def seed_tasks(rave):
     done = rave.request("POST", "/tasks", {"list_id": home, "title": "Water the plants"})
     rave.request("PATCH", f"/tasks/{done['id']}", {"completed": True})
     print("created example tasks")
+    seed_boards(rave)
+
+
+def seed_boards(rave):
+    """Two lists of Rave's own shown as boards: "Website relaunch" (its own
+    columns, labels, a released milestone with its archive and an open one,
+    links, checklists, priorities, comments) and a small "Garden project" on
+    the default columns. Dates are relative to the seed day."""
+    day = lambda n: (datetime.date.today() + datetime.timedelta(days=n)).isoformat()
+    lid = rave.request("POST", "/tasks/lists", {"name": "Website relaunch", "color": "purple"})["id"]
+    rave.request("PUT", f"/tasks/lists/{lid}", {"view": "board"})
+    board = rave.request("PUT", f"/tasks/lists/{lid}/board", {"columns": [
+        {"name": "Backlog", "role": "todo"},
+        {"name": "Design"},
+        {"name": "In progress", "role": "in_progress"},
+        {"name": "Review"},
+        {"name": "Done", "role": "done"},
+    ]})
+    col = {c["name"]: c["id"] for c in board["columns"]}
+    rave.request("PUT", f"/tasks/lists/{lid}/labels", {"labels": [
+        {"name": "design", "color": "purple"},
+        {"name": "frontend", "color": "blue"},
+        {"name": "content", "color": "green"},
+        {"name": "bug", "color": "red"},
+        {"name": "seo", "color": "orange"},
+        {"name": "infra", "color": "teal"},
+    ]})
+    rave.request("PUT", f"/tasks/lists/{lid}/milestones", {"milestones": [{"name": "Launch", "date": day(16), "state": "open"}]})
+
+    def card(column, title, labels=(), milestone=None, due=None, priority=None, me=False, notes=None):
+        body = {"list_id": lid, "title": title, "labels": list(labels)}
+        if milestone:
+            body["milestone"] = milestone
+        if due is not None:
+            body.update({"due": day(due), "due_all_day": True})
+        if priority:
+            body["priority"] = priority
+        if me:
+            body["assignees"] = ["me"]
+        if notes:
+            body["notes"] = notes
+        t = rave.request("POST", "/tasks", body)
+        rave.request("PUT", f"/tasks/{t['id']}/place", {"column": col[column]})
+        return t
+
+    # The beta: done, then "Archive done as release" files them under "Beta"
+    # (released 12 days ago) in the board's archive. Cards #1-#4.
+    card("Done", "Pick the colour palette", ["design"])
+    card("Done", "Wireframes for the home page", ["design"], notes="- [x] Desktop\n- [x] Tablet\n- [x] Phone")
+    card("Done", "Set up the staging server", ["infra"], notes="staging.example.com, behind a password.")
+    card("Done", "Migrate the blog posts", ["content"])
+    rave.request("POST", f"/tasks/lists/{lid}/release", {"milestone": "Beta", "date": day(-12)})
+
+    # The launch, under way (#5 on).
+    nav = card("In progress", "Responsive navigation menu", ["frontend"], "Launch", 2, 1, True,
+               "Collapse into a menu button below 768 px.\n\n- [x] Markup\n- [x] Keyboard focus order\n- [ ] Animation\n- [ ] Test on a phone")
+    hero = card("Review", "Hero section for the home page", ["design", "frontend"], "Launch", -1, 5,
+                notes="Photo from the shoot; the headline comes from the About page copy (#7).")
+    about = card("In progress", "Write the About page", ["content"], "Launch", 4, me=True,
+                 notes="- [x] Team bios\n- [x] History\n- [ ] Contact details\n- [ ] Proofread")
+    card("Design", "Product page layout", ["design"], "Launch", 6)
+    form = card("Backlog", "Contact form sends twice on double click", ["bug", "frontend"], "Launch", -3, 1,
+                notes="Seen in Firefox and Safari. Disable the button while sending.")
+    meta = card("Backlog", "Meta descriptions for all pages", ["seo", "content"], "Launch", 9, 9)
+    redirects = card("Backlog", "Redirects from the old URLs", ["seo", "infra"], "Launch", 12, 5,
+                     notes="- [ ] Export the old sitemap\n- [ ] Map old paths to new ones\n- [ ] Add the 301 rules\n- [ ] Check with a crawler")
+    dns = card("Backlog", "Switch DNS to the new host", ["infra"], "Launch", 16, 1,
+               notes="www.example.com and example.com; lower the TTL two days before.")
+    card("Review", "Cookie banner text", ["content"], "Launch", 3)
+    card("Done", "Favicon and app icons", ["design"], "Launch")
+    card("Design", "Analytics without cookies", ["infra"], notes="Compare two self-hosted options.")
+    card("Backlog", "Dark mode", ["design", "frontend"], priority=9)
+
+    # Links by card number: the DNS switch waits for the redirects and the
+    # contact form fix (so it shows as blocked); the meta descriptions block
+    # the redirects; the menu and the hero are related.
+    rave.request("PATCH", f"/tasks/{dns['id']}", {"links": [
+        {"type": "blocked_by", "card": redirects["number"]},
+        {"type": "blocked_by", "card": form["number"]},
+    ]})
+    rave.request("PATCH", f"/tasks/{meta['id']}", {"links": [{"type": "blocks", "card": redirects["number"]}]})
+    rave.request("PATCH", f"/tasks/{nav['id']}", {"links": [{"type": "related", "card": hero["number"]}]})
+
+    # Comments (a list of Rave's own keeps them in Rave).
+    for task, text in (
+        (hero, "The photo is cropped too tight on phones. Can we use the wider one?"),
+        (hero, "Swapped it for the wider one, ready for another look."),
+        (form, "Happens on slow connections too, not only on a double click."),
+        (about, "Bios are in. The history needs one more photo."),
+        (redirects, "The old sitemap has about 140 URLs; most blog paths map **one to one**."),
+    ):
+        rave.request("POST", f"/tasks/{task['id']}/comments", {"body": text})
+
+    # A small board on the default columns (To do, In progress, Done).
+    gid = rave.request("POST", "/tasks/lists", {"name": "Garden project", "color": "green"})["id"]
+    rave.request("PUT", f"/tasks/lists/{gid}", {"view": "board"})
+    role = {c.get("role"): c["id"] for c in rave.request("GET", f"/tasks/lists/{gid}/board")["columns"]}
+    rave.request("PUT", f"/tasks/lists/{gid}/labels", {"labels": [
+        {"name": "planting", "color": "green"},
+        {"name": "shopping", "color": "yellow"},
+        {"name": "tools", "color": "gray"},
+    ]})
+    for column, title, labels, due, notes in (
+        ("todo", "Order seeds", ["shopping"], 5, "- [ ] Tomatoes\n- [ ] Runner beans\n- [ ] Sweet peas"),
+        ("in_progress", "Build the raised bed", ["tools"], 8, "Two boards are still missing."),
+        ("todo", "Sharpen the shears", ["tools"], None, None),
+        ("todo", "Compost bin", ["shopping"], -2, "Ask the garden centre about delivery."),
+        ("done", "Plant the bulbs", ["planting"], None, None),
+    ):
+        body = {"list_id": gid, "title": title, "labels": labels}
+        if due is not None:
+            body.update({"due": day(due), "due_all_day": True})
+        if notes:
+            body["notes"] = notes
+        t = rave.request("POST", "/tasks", body)
+        rave.request("PUT", f"/tasks/{t['id']}/place", {"column": role[column]})
+    print("created example boards")
 
 
 def seed_chat(rave, args):
@@ -184,7 +435,8 @@ def seed_chat(rave, args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:3011")
-    ap.add_argument("--dir", required=True, help="generate.py's output (contacts.json, calendar.json)")
+    ap.add_argument("--dir", help="generate.py's output (contacts.json, calendar.json); not with --warm")
+    ap.add_argument("--warm", action="store_true", help="the second pass: wait for Files' text, make the thumbnails")
     ap.add_argument("--name", default="Alex Morgan")
     ap.add_argument("--timeout", type=int, default=900, help="seconds to wait for the first sync")
     ap.add_argument("--settle", type=int, default=60, help="seconds to let indexing finish after it")
@@ -209,6 +461,13 @@ def main():
     acc = rave.request("POST", "/auth/demo", {})
     rave.account = acc["account"]["id"]
     print(f"signed in as {acc['account']['email']}")
+    if args.warm:
+        warm(rave, args.timeout)
+        rave.request("POST", "/auth/logout", {})
+        print("done")
+        return
+    if not args.dir:
+        sys.exit("--dir is needed (or --warm)")
 
     stop = threading.Event()
     ws = threading.Thread(target=rave.websocket, args=(stop,), daemon=True)
@@ -236,8 +495,8 @@ def main():
 
     # Open every folder once (the list fills Rave's cache), then wait until
     # a sync has run and the deep index (bodies) has had time to follow.
-    # Without Tika, Rave never reports the index as complete, so: the first
-    # sync, then --settle seconds.
+    # Rave may not report the index as complete yet (attachments still being
+    # read), so: the first sync, then --settle seconds.
     folders = rave.request("GET", "/folders")
     folders = folders.get("folders", []) if isinstance(folders, dict) else folders
     deadline = time.time() + args.timeout
@@ -263,6 +522,7 @@ def main():
         print("no sync before the timeout; the snapshot is taken anyway", file=sys.stderr)
 
     name_tags(rave, args.dir)
+    seed_files(rave, args.dir)
 
     stop.set()
     rave.request("POST", "/auth/logout", {})

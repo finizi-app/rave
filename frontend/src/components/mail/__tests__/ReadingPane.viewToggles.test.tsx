@@ -1,9 +1,11 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 
 // The view toggles under the headers stay on one line; icons alone when narrow.
 
+vi.mock("@/hooks/useMute", async () => (await import("@/test/muteFollowUpMocks")).muteModule);
+vi.mock("@/hooks/useFollowUps", async () => (await import("@/test/muteFollowUpMocks")).followUpModule);
 vi.mock("framer-motion", () => ({
   AnimatePresence: ({ children }: { children: ReactNode }) => <>{children}</>,
   motion: { div: ({ children, ...props }: React.HTMLAttributes<HTMLDivElement>) => <div {...props}>{children}</div> },
@@ -38,9 +40,11 @@ vi.mock("@/stores/useUiStore", () => {
   useUiStore.getState = () => mockUiState;
   return { useUiStore };
 });
-vi.mock("@/stores/useAuthStore", () => ({
-  useAuthStore: (selector: (state: { activeAccountId: string }) => unknown) => selector({ activeAccountId: "acc-1" }),
-}));
+vi.mock("@/stores/useAuthStore", () => {
+  const useAuthStore = (selector: (state: { activeAccountId: string }) => unknown) => selector({ activeAccountId: "acc-1" });
+  useAuthStore.getState = () => ({ activeAccountId: "acc-1" });
+  return { useAuthStore };
+});
 vi.mock("@/hooks/useIsMobile", () => ({ useIsMobile: () => false }));
 vi.mock("@/hooks/useRemoteImages", () => ({
   useRemoteImageSettings: () => ({ data: settings.value }),
@@ -53,6 +57,7 @@ vi.mock("@/hooks/useMessages", () => ({
 }));
 vi.mock("@/hooks/usePgp", () => ({
   usePgpKeys: () => ({ data: null }),
+  useServerHealth: () => ({ data: undefined }),
   useServerCapability: (cap: string) => (cap === "image_proxy" ? proxy.on : false),
 }));
 vi.mock("../EmailRenderer", async () => {
@@ -81,7 +86,7 @@ vi.mock("../ReadingPane/index", () => ({
 
 import { COMPACT_VIEW_TOGGLES_PX, ReadingPane } from "../ReadingPane";
 
-function show(uid: number, remoteImages: "load" | "ask" | undefined) {
+function show(uid: number, remoteImages: "load" | "ask" | undefined, attachments: unknown[] = []) {
   mockUiState.selectedMessageUid = uid;
   mockUseMessage.mockReturnValue({
     data: {
@@ -98,7 +103,7 @@ function show(uid: number, remoteImages: "load" | "ask" | undefined) {
       html: '<p>Hi</p><img src="/api/img/u/1/s/x">',
       text: "Hi",
       raw_headers: "",
-      attachments: [],
+      attachments,
       thread: [],
       remote_images: remoteImages,
     },
@@ -163,5 +168,24 @@ describe("ReadingPane view toggles", () => {
     }
     setWidth(COMPACT_VIEW_TOGGLES_PX + 20);
     expect(within(row).getByRole("button", { name: "Headers" }).textContent).toBe("Headers");
+  });
+});
+
+describe("ReadingPane attachment chips", () => {
+  beforeEach(() => vi.stubGlobal("ResizeObserver", FakeResizeObserver));
+  afterEach(() => {
+    observers.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it("drag out of the browser as the attachment's download (#123)", () => {
+    show(1, "load", [{ id: "2", filename: "Q4: report.pdf", content_type: "application/pdf", size: 10, content_id: null, inline: false }]);
+    render(<ReadingPane />);
+    const chip = screen.getByRole("button", { name: /Q4: report\.pdf/ });
+    expect(chip.getAttribute("draggable")).toBe("true");
+    const data = new Map<string, string>();
+    const dt = { effectAllowed: "uninitialized", setData: (k: string, v: string) => void data.set(k, v), getData: (k: string) => data.get(k) ?? "" };
+    fireEvent.dragStart(chip, { dataTransfer: dt });
+    expect(data.get("DownloadURL")).toBe(`application/pdf:Q4_ report.pdf:${window.location.origin}/api/messages/inbox-id/1/attachments/2?account_id=acc-1`);
   });
 });

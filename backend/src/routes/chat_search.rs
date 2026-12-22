@@ -16,8 +16,10 @@
 //!   most 100 (default 20). Every room the index holds is searched, muted
 //!   and low-priority ones too.
 //! - `GET /chat/search/status` → `{rooms_total, rooms_done, percent,
-//!   messages, pending_decrypt, pending_files, done}`: how far history has
-//!   been read into the index.
+//!   messages, pending_decrypt, pending_files, history_scans, done}`: how
+//!   far history has been read into the index; `history_scans` counts removed
+//!   conversations still scanning for where their removal ends (their new
+//!   messages show when that is done).
 
 use axum::extract::Query;
 use axum::response::{IntoResponse, Response};
@@ -85,14 +87,34 @@ pub async fn search(
         relevance: p.order.as_deref() == Some("relevance"),
     };
     let user = session.user_hash.clone();
-    let (hits, total) = if mail_only || !engine.has_chat_index(&user) {
+    let (mut hits, mut total) = if mail_only || !engine.has_chat_index(&user) {
         (Vec::new(), 0)
     } else {
-        tokio::task::spawn_blocking(move || engine.open_chat_index(&user)?.search(&query))
+        crate::matrix::timing::phase("index", tokio::task::spawn_blocking(move || engine.open_chat_index(&user)?.search(&query)))
             .await
             .map_err(|e| AppError::InternalError(e.to_string()))?
             .map_err(AppError::InternalError)?
     };
+    if !hits.is_empty() && let Some(manager) = crate::matrix::global() {
+        // Recheck hits from an index opened before a removal or built by a
+        // previous version of the history filter.
+        let before = hits.len();
+        for client in manager.all(&session.user_hash).await {
+            let account = client.account.as_str();
+            let events: Vec<_> = hits.iter().filter(|hit| hit.account == account)
+                .map(|hit| hit.event_id.clone()).collect();
+            if events.is_empty() { continue }
+            match crate::matrix::timing::phase("history", crate::matrix::history::for_events(&session.user_hash, &client.client, events)).await {
+                Ok(histories) => hits.retain(|hit| hit.account != account
+                    || crate::matrix::history::visible(histories.get(&hit.room), Some(&hit.event_id))),
+                Err(error) => {
+                    tracing::warn!(%error, "Chat: could not verify search visibility");
+                    hits.retain(|hit| hit.account != account);
+                }
+            }
+        }
+        total = total.saturating_sub(before - hits.len());
+    }
     let mut hits = linked_names(&session.user_hash, hits).await;
     mark_kept(&session.user_hash, &mut hits).await;
     Ok(Json(json!({ "hits": hits, "total": total, "offset": offset, "limit": limit, "mail_only": mail_only })).into_response())
@@ -134,7 +156,15 @@ pub async fn status(
         None => Vec::new(),
     };
     let accounts: Vec<&'static str> = clients.iter().map(|c| c.account.as_str()).collect();
-    let joined: i64 = clients.iter().map(|c| c.client.joined_rooms().len() as i64).sum();
+    // The rooms the index reads: not task boards, not bridge management rooms.
+    let mut joined: i64 = 0;
+    for c in &clients {
+        for r in c.client.joined_rooms() {
+            if !crate::matrix::boards::is_board(&r) && c.meta.bridge_room(&r).await.is_none() {
+                joined += 1;
+            }
+        }
+    }
     let progress = db::pool::with_user_db(&db_pool_manager, &user, move |c| db::chat_index::progress(c, &accounts))
         .await
         .map_err(AppError::InternalError)?;
@@ -152,6 +182,7 @@ pub async fn status(
         "messages": messages,
         "pending_decrypt": progress.pending_decrypt,
         "pending_files": progress.pending_files,
+        "history_scans": progress.history_scans,
         "done": done,
     }))
     .into_response())
@@ -182,6 +213,20 @@ async fn mark_kept(user: &str, hits: &mut [crate::search::chat::ChatHit]) {
             }
         }
     }
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones logged (`matrix::timing`).
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::get;
+
+    Routes::new()
+        .route("/chat/search", get(search))
+        .route("/chat/search/status", get(status))
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
 }
 
 #[cfg(test)]

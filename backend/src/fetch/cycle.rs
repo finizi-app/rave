@@ -55,7 +55,15 @@ pub struct Report {
     pub too_large: u32,
 }
 
+/// A run of an account: the sum, and what each folder brought.
+pub type AccountRun = (Report, Vec<(String, Report)>);
+
 impl Report {
+    /// Nothing new: delivered, skipped, refused or too large.
+    pub fn is_quiet(&self) -> bool {
+        *self == Report::default()
+    }
+
     fn add(&mut self, o: &Report) {
         self.fetched += o.fetched;
         self.skipped += o.skipped;
@@ -95,10 +103,22 @@ fn day_of(ts: i64) -> NaiveDate {
 }
 
 /// Fetch every folder of an account over one connection.
+#[cfg(test)]
 pub async fn run_account(svc: &FetchService, user_hash: &str, account: &FetchAccount) -> Result<Report, FetchError> {
+    run_account_as(svc, user_hash, account, crate::activity_log::trigger::AUTO).await.map(|(r, _)| r)
+}
+
+/// `run_account`, started by `trigger` (for the Activity log of the mirrored
+/// deletions after it); also what each folder brought.
+pub async fn run_account_as(
+    svc: &FetchService,
+    user_hash: &str,
+    account: &FetchAccount,
+    trigger: &str,
+) -> Result<AccountRun, FetchError> {
     let login = svc.login_for(user_hash, account).await?;
     let mut session = svc.connector.connect(&login).await?;
-    let result = run_on_session(svc, user_hash, account, session.as_mut()).await;
+    let result = run_on_session(svc, user_hash, account, session.as_mut(), trigger).await;
     session.logout().await;
     result
 }
@@ -108,9 +128,11 @@ pub async fn run_on_session(
     user_hash: &str,
     account: &FetchAccount,
     session: &mut dyn RemoteSession,
-) -> Result<Report, FetchError> {
+    trigger: &str,
+) -> Result<AccountRun, FetchError> {
     let folders = session.list_folders().await?;
     let mut report = Report::default();
+    let mut by_folder = Vec::new();
     let mut roles = vec![Role::Inbox];
     if account.fetch_spam {
         roles.push(Role::Spam);
@@ -120,15 +142,18 @@ pub async fn run_on_session(
             tracing::debug!(account = account.id, "Other accounts: no spam folder at the source");
             continue;
         };
-        report.add(&fetch_folder(svc, user_hash, account, session, role, &name).await?);
+        let r = fetch_folder(svc, user_hash, account, session, role, &name).await?;
+        report.add(&r);
+        by_folder.push((name, r));
     }
+    svc.mirror_after_fetch(user_hash, account, session, trigger).await;
     if account.backfill_days.is_some() {
         let id = account.id;
         db::pool::with_user_db(&svc.db, user_hash, move |c| db::fetch_accounts::clear_backfill(c, id))
             .await
             .map_err(|e| FetchError::new(codes::PROTOCOL, &e))?;
     }
-    Ok(report)
+    Ok((report, by_folder))
 }
 
 /// Fetch one remote folder (`session` may have another selected).
@@ -277,17 +302,20 @@ pub async fn fetch_folder(
                 let (n, at) = (raw.len() as u64, now());
                 let _ = db::pool::with_user_db(dbm, user_hash, move |c| db::fetch_import::log_bytes(c, id, at, n)).await;
                 // Durably noted before delivering (see the module docs).
+                // With the delivery's trust token (see `deliver`).
                 let entry = ledger_entry(id, remote_name, meta, selected.uid_validity, key, db::fetch_accounts::PENDING);
-                db::pool::with_user_db(dbm, user_hash, move |c| db::fetch_accounts::ledger_begin(c, &entry))
+                let fresh = db::fetch_accounts::new_trust_token();
+                let token = db::pool::with_user_db(dbm, user_hash, move |c| db::fetch_accounts::ledger_begin(c, &entry, &fresh))
                     .await
                     .map_err(|e| FetchError::new(codes::PROTOCOL, &e))?;
-                match svc.deliver(&target, role, meta, raw).await {
+                match svc.deliver(&target, role, meta, raw, Some(&token)).await {
                     Ok(d) => {
                         if matches!(d, Delivered::Rejected(_)) {
                             tracing::warn!(account = id, uid = meta.uid, result = %d.ledger_result(), "Other accounts: message refused here");
                             report.rejected += 1;
                         } else {
                             report.fetched += 1;
+                            dbm.stats().messages(user_hash, crate::internal_stats::Key::MailFetched, crate::internal_stats::Key::MailFetchedBytes, 1, n);
                         }
                         Some(d.ledger_result())
                     }

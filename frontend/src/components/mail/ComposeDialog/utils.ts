@@ -27,7 +27,7 @@ const BLOCKS = new Set(["P", "DIV", "LI", "H1", "H2", "H3", "H4", "H5", "H6", "B
  * The editor's HTML as plain text, for the text part of a message, drafts and
  * previews: one line per paragraph, <br> and list item ("- " before an item),
  * so "Hej" and "Du" on two lines do not become "HejDu". An empty paragraph is
- * an empty line.
+ * an empty line; a table row is a line, its cells apart.
  */
 export function stripHtml(html: string): string {
   const doc = new DOMParser().parseFromString(html, "text/html");
@@ -45,6 +45,8 @@ export function stripHtml(html: string): string {
       return;
     }
     if (el.tagName === "SCRIPT" || el.tagName === "STYLE") return;
+    // A table's cells (an HTML signature's columns) stay apart on their row.
+    if ((el.tagName === "TD" || el.tagName === "TH") && el.previousElementSibling && out && !/\s$/.test(out)) out += " ";
     const block = BLOCKS.has(el.tagName);
     // A list item's own paragraph stays on the item's line.
     if (block && out && !out.endsWith("\n") && !out.endsWith("- ")) out += "\n";

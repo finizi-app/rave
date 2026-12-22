@@ -3,7 +3,7 @@
  * vCards, and who counts as the sender of a run of messages.
  */
 import type { ChatMessage } from "@/types/chat";
-import type { ContactEntry, ContactInput } from "@/types/contact";
+import type { ContactEntry, ContactInput, PostalAddress } from "@/types/contact";
 
 /** Largest vCard file read for a contact card (bytes). */
 export const MAX_VCARD = 64 * 1024;
@@ -16,6 +16,10 @@ export interface VCardContact {
   phones: ContactEntry[];
   emails: ContactEntry[];
   company: string;
+  /** NOTE, BDAY (`YYYY-MM-DD` or `--MM-DD`) and ADR: read for the contact form; absent when the card has none. */
+  notes?: string;
+  birthday?: string;
+  addresses?: PostalAddress[];
 }
 
 /** vCard TYPE values Rave's contacts know (types/contact EntryKind). */
@@ -25,17 +29,70 @@ function unescape(v: string): string {
   return v.replace(/\\([nN,;:\\])/g, (_, c: string) => (c === "n" || c === "N" ? "\n" : c));
 }
 
-/** The vCard's contacts (most {@link MAX_CARDS}); those without a name, number or address left out. */
-export function parseVCards(text: string): VCardContact[] {
-  // Folded lines (RFC 6350 3.2) go back together.
-  const lines = text.replace(/\r\n|\r/g, "\n").replace(/\n[ \t]/g, "").split("\n");
+/** A vCard BDAY as the contact form keeps it: `YYYY-MM-DD`, `--MM-DD`, or "" when not a date. */
+function vcardBirthday(v: string): string {
+  const s = v.trim().replace(/T.*$/, "");
+  let m = s.match(/^(\d{4})-?(\d{2})-?(\d{2})$/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  m = s.match(/^--(\d{2})-?(\d{2})$/);
+  return m ? `--${m[1]}-${m[2]}` : "";
+}
+
+/** Whether a property's parameters say its value is quoted-printable (vCard 2.1: `ENCODING=QUOTED-PRINTABLE`, or bare). */
+const isQuotedPrintable = (head: string) => /;(?:ENCODING=)?QUOTED-PRINTABLE(?:;|$)/i.test(head);
+
+/**
+ * A quoted-printable value (vCard 2.1, as Android and Samsung write names with
+ * letters outside ASCII: `=C3=85sa` → Åsa) in its `CHARSET` (UTF-8 when not
+ * given or not known).
+ */
+function decodeQuotedPrintable(value: string, head: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const hex = value[i] === "=" ? value.slice(i + 1, i + 3) : "";
+    if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+      bytes.push(parseInt(hex, 16));
+      i += 2;
+    } else {
+      for (const b of new TextEncoder().encode(value[i])) bytes.push(b);
+    }
+  }
+  const charset = /;CHARSET=([^;:]+)/i.exec(head)?.[1]?.replace(/"/g, "").trim() || "utf-8";
+  try {
+    return new TextDecoder(charset).decode(new Uint8Array(bytes));
+  } catch {
+    return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+  }
+}
+
+/**
+ * Logical lines: folded lines (RFC 6350 3.2) back together, and the soft
+ * line breaks of quoted-printable values (vCard 2.1: a line ending in `=`
+ * goes on on the next).
+ */
+function contentLines(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.replace(/\r\n|\r/g, "\n").split("\n")) {
+    const last = out.length - 1;
+    if (last >= 0 && /^[ \t]/.test(raw)) out[last] += raw.slice(1);
+    else if (last >= 0 && out[last].endsWith("=") && isQuotedPrintable(out[last].slice(0, Math.max(0, out[last].indexOf(":")))))
+      out[last] = out[last].slice(0, -1) + raw;
+    else out.push(raw);
+  }
+  return out;
+}
+
+/** The vCard's contacts (most `max`, by default {@link MAX_CARDS}); those without a name, number or address left out. */
+export function parseVCards(text: string, max = MAX_CARDS): VCardContact[] {
+  const lines = contentLines(text);
   const out: VCardContact[] = [];
   let cur: (VCardContact & { n: string }) | null = null;
   for (const line of lines) {
     const colon = line.indexOf(":");
     if (colon < 0) continue;
     const head = line.slice(0, colon);
-    const value = line.slice(colon + 1).trim();
+    const rawValue = line.slice(colon + 1);
+    const value = (isQuotedPrintable(head) ? decodeQuotedPrintable(rawValue, head) : rawValue).trim();
     const [rawName, ...params] = head.split(";");
     // `item1.TEL` → TEL
     const prop = rawName.replace(/^[^.]*\./, "").toUpperCase();
@@ -46,9 +103,12 @@ export function parseVCards(text: string): VCardContact[] {
     if (!cur) continue;
     if (prop === "END" && value.toUpperCase() === "VCARD") {
       const name = cur.name || cur.n;
-      if (name || cur.phones.length || cur.emails.length) out.push({ name, phones: cur.phones, emails: cur.emails, company: cur.company });
+      if (name || cur.phones.length || cur.emails.length) {
+        const { phones, emails, company, notes, birthday, addresses } = cur;
+        out.push({ name, phones, emails, company, ...(notes ? { notes } : {}), ...(birthday ? { birthday } : {}), ...(addresses ? { addresses } : {}) });
+      }
       cur = null;
-      if (out.length >= MAX_CARDS) break;
+      if (out.length >= max) break;
       continue;
     }
     const types = params
@@ -82,6 +142,24 @@ export function parseVCards(text: string): VCardContact[] {
       case "ORG":
         cur.company = unescape(value.split(/(?<!\\);/)[0] ?? "").trim();
         break;
+      case "NOTE": {
+        const v = unescape(value).trim();
+        if (v) cur.notes = cur.notes ? `${cur.notes}\n${v}` : v;
+        break;
+      }
+      case "BDAY": {
+        const v = vcardBirthday(value);
+        if (v) cur.birthday = v;
+        break;
+      }
+      case "ADR": {
+        // pobox;extended;street;city;region;postal code;country
+        const [pobox = "", ext = "", street = "", city = "", region = "", postal = "", country = ""] = value.split(/(?<!\\);/).map((p) => unescape(p).trim());
+        const lines = [street, ext, pobox].filter(Boolean).join("\n");
+        const a = { types, street: lines, city, region, postal_code: postal, country };
+        if ([lines, city, region, postal, country].some(Boolean) && (cur.addresses?.length ?? 0) < 10) cur.addresses = [...(cur.addresses ?? []), a];
+        break;
+      }
     }
   }
   return out;
@@ -97,6 +175,9 @@ export function contactInput(c: VCardContact): ContactInput {
     emails: rest,
     phones: c.phones,
     company: c.company || undefined,
+    ...(c.notes ? { notes: c.notes } : {}),
+    ...(c.birthday ? { birthday: c.birthday } : {}),
+    ...(c.addresses?.length ? { addresses: c.addresses } : {}),
   };
 }
 

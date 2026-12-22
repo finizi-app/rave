@@ -1,11 +1,11 @@
 "use client";
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { Dialog } from "radix-ui";
-import { CheckCircle2, KeyRound, Loader2, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { CheckCircle2, KeyRound, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Dialog } from "@/components/ui/Dialog";
 import { Input } from "@/components/ui/input";
 import {
   cancelDeviceCode,
@@ -25,6 +25,7 @@ import {
 import { translate, useTranslations } from "@/lib/i18n";
 import type { ChatDiscovery, ChatExternalAccount, ChatVerification } from "@/types/chat";
 import { fieldLabelClass, SettingsBlock, SettingsRow, SettingsSection, StatusBadge } from "./SettingsUi";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
 
 const OUTCOMES = {
   connected: ["oauthConnected", "success"],
@@ -46,30 +47,10 @@ export function announceChatConnect(): boolean {
 }
 
 function ModalShell({ title, description, onClose, testId, children }: { title: string; description?: string; onClose: () => void; testId: string; children: ReactNode }) {
-  const tc = useTranslations("common");
   return (
-    <Dialog.Root open onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm" />
-        <Dialog.Content
-          data-testid={testId}
-          className="fixed left-1/2 top-1/2 z-50 max-h-[90vh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border border-border bg-background p-6 shadow-2xl"
-        >
-          <Dialog.Title className="mb-1 pr-6 text-lg font-semibold">{title}</Dialog.Title>
-          <Dialog.Description className={description ? "mb-4 text-sm text-muted-foreground" : "sr-only"}>{description ?? title}</Dialog.Description>
-          <Dialog.Close asChild>
-            <button
-              type="button"
-              aria-label={tc("close")}
-              className="absolute right-4 top-4 rounded-md p-1 text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <X className="size-4" />
-            </button>
-          </Dialog.Close>
-          {children}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <Dialog title={title} description={description} onClose={onClose} testId={testId}>
+      {children}
+    </Dialog>
   );
 }
 
@@ -519,8 +500,8 @@ export function MatrixAccountSection({ account }: { account: ChatExternalAccount
   const [connecting, setConnecting] = useState(false);
   const server = account?.server_name ?? account?.homeserver ?? "";
 
-  const doDisconnect = () => {
-    if (!account || !window.confirm(t("confirmDisconnect", { userId: account.user_id ?? "" }))) return;
+  const doDisconnect = async () => {
+    if (!account || !(await confirmDialog({ message: t("confirmDisconnect", { userId: account.user_id ?? "" }), confirmLabel: t("disconnect"), destructive: true }))) return;
     disconnect.mutate(undefined, {
       onSuccess: () => toast.success(t("disconnected")),
       onError: (err) => toast.error(t("disconnectFailed", { error: err.message })),
@@ -532,7 +513,7 @@ export function MatrixAccountSection({ account }: { account: ChatExternalAccount
       {account ? (
         <>
           <SettingsRow label={t("connectedAs", { userId: account.user_id ?? "" })} description={t("trustShort")}>
-            <Button variant="outline" size="sm" onClick={doDisconnect} disabled={disconnect.isPending}>
+            <Button variant="outline" size="sm" onClick={() => void doDisconnect()} disabled={disconnect.isPending}>
               {t("disconnect")}
             </Button>
           </SettingsRow>

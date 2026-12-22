@@ -16,6 +16,10 @@ pub struct Identity {
     pub account_id: Option<i64>,
     /// Reply-To for mail sent as this identity ('' = none).
     pub reply_to: String,
+    /// A shared mailbox's address this member may send as (V154,
+    /// `crate::shared_mailbox`): kept by the server, not editable to another
+    /// address or deletable here; sending is authorised at send time.
+    pub shared_mailbox_id: Option<i64>,
 }
 
 /// Fields for creating a new identity.
@@ -53,11 +57,12 @@ fn row_to_identity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Identity> {
         updated_at: row.get(6)?,
         account_id: row.get(7)?,
         reply_to: row.get(8)?,
+        shared_mailbox_id: row.get(9)?,
     })
 }
 
 const IDENTITY_SELECT_COLS: &str =
-    "id, display_name, email, signature_html, is_default, created_at, updated_at, account_id, reply_to";
+    "id, display_name, email, signature_html, is_default, created_at, updated_at, account_id, reply_to, shared_mailbox_id";
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -133,7 +138,7 @@ pub fn create_identity_with(
         params![
             data.display_name,
             data.email,
-            data.signature_html,
+            crate::signature::sanitize(&data.signature_html),
             data.is_default as i32,
             account_id,
             reply_to.trim(),
@@ -178,7 +183,7 @@ pub fn update_identity(
     }
     if let Some(ref signature_html) = data.signature_html {
         sets.push(format!("signature_html = ?{idx}"));
-        values.push(Box::new(signature_html.clone()));
+        values.push(Box::new(crate::signature::sanitize(signature_html)));
         idx += 1;
     }
     if let Some(ref reply_to) = data.reply_to {
@@ -217,6 +222,60 @@ pub fn set_account(conn: &Connection, id: i64, account_id: Option<i64>) -> Resul
     )
     .map_err(|e| format!("Failed to move identity: {e}"))?;
     Ok(())
+}
+
+/// The shared mailbox an identity sends as, if it is one (`crate::shared_mailbox`).
+pub fn shared_mailbox_of(conn: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
+    Ok(conn
+        .query_row("SELECT shared_mailbox_id FROM identities WHERE id = ?1", [id], |r| r.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// The member's identities of shared mailboxes: (id, mailbox id, address).
+pub fn shared_identities(conn: &Connection) -> rusqlite::Result<Vec<(i64, i64, String)>> {
+    let mut stmt = conn.prepare("SELECT id, shared_mailbox_id, email FROM identities WHERE shared_mailbox_id IS NOT NULL ORDER BY id")?;
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+}
+
+/// Keep an identity for sending as `email` of shared mailbox `mailbox_id`:
+/// the one there is (its name and signature are the member's), else a new
+/// row of its own. A personal identity with the same address (the member
+/// connected that account themselves too) is never taken over: it stays
+/// theirs, with its own server, and removing the membership leaves it.
+pub fn ensure_shared_identity(conn: &Connection, mailbox_id: i64, email: &str, display_name: &str) -> rusqlite::Result<i64> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM identities WHERE lower(email) = lower(?1) AND shared_mailbox_id = ?2 ORDER BY id LIMIT 1",
+            params![email, mailbox_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    conn.execute(
+        "INSERT INTO identities (display_name, email, signature_html, is_default, shared_mailbox_id) VALUES (?1, ?2, '', 0, ?3)",
+        params![display_name.trim(), email.trim(), mailbox_id],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Remove the identities of shared mailbox `mailbox_id` whose address is not
+/// in `keep` (all of them with an empty `keep`), and the unsent mail in the
+/// outbox that would go out as them. The removed identities' ids.
+pub fn remove_shared_identities(conn: &Connection, mailbox_id: i64, keep: &[String]) -> rusqlite::Result<Vec<i64>> {
+    let gone: Vec<i64> = shared_identities(conn)?
+        .into_iter()
+        .filter(|(_, m, email)| *m == mailbox_id && !keep.iter().any(|k| k.eq_ignore_ascii_case(email)))
+        .map(|(id, _, _)| id)
+        .collect();
+    for id in &gone {
+        conn.execute("DELETE FROM outbox WHERE from_identity_id = ?1 AND state IN ('scheduled', 'failed', 'held')", [id])?;
+        conn.execute("DELETE FROM identity_smtp WHERE identity_id = ?1", [id])?;
+        conn.execute("DELETE FROM identities WHERE id = ?1", [id])?;
+    }
+    Ok(gone)
 }
 
 /// Delete an identity by ID. Returns true if a row was deleted.
@@ -472,5 +531,66 @@ mod tests {
         .unwrap();
 
         assert!(has_identities(&conn).unwrap());
+    }
+
+    #[test]
+    fn test_signature_is_cleaned_when_saved() {
+        let conn = open_test_db();
+        let identity = create_identity(
+            &conn,
+            &CreateIdentity {
+                display_name: "Alice".to_string(),
+                email: "alice@example.com".to_string(),
+                signature_html: r#"<table><tr><td style="padding: 4px; position: fixed">Alice</td></tr></table><script>alert(1)</script>"#.to_string(),
+                is_default: true,
+            },
+        )
+        .unwrap();
+        assert!(identity.signature_html.contains(r#"<td style="padding: 4px">Alice</td>"#), "{}", identity.signature_html);
+        assert!(!identity.signature_html.contains("script"));
+
+        let update = UpdateIdentity {
+            display_name: None,
+            email: None,
+            signature_html: Some(r#"<p onclick="alert(1)">Bye</p>"#.to_string()),
+            is_default: None,
+            reply_to: None,
+        };
+        let updated = update_identity(&conn, identity.id, &update).unwrap().unwrap();
+        assert_eq!(updated.signature_html, "<p>Bye</p>");
+    }
+    #[test]
+    fn a_shared_mailbox_never_takes_over_a_personal_identity() {
+        let conn = open_test_db();
+        // The member also connected the team account personally.
+        let own = create_identity(
+            &conn,
+            &CreateIdentity { display_name: "Team".into(), email: "team@example.com".into(), signature_html: String::new(), is_default: false },
+        )
+        .unwrap()
+        .id;
+        conn.execute(
+            "INSERT INTO identity_smtp (identity_id, mode, host, port, security, updated_at) VALUES (?1, 'custom', 'smtp.example.com', 465, 'tls', 0)",
+            [own],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO outbox (id, to_addrs, from_identity_id, send_after, scheduled) VALUES ('o1', '[]', ?1, '2030-01-01T00:00:00Z', 1)",
+            [own],
+        )
+        .unwrap();
+
+        let shared = ensure_shared_identity(&conn, 3, "TEAM@example.com", "Team").unwrap();
+        assert_ne!(shared, own);
+        assert_eq!(ensure_shared_identity(&conn, 3, "team@example.com", "Team").unwrap(), shared);
+        assert_eq!(shared_mailbox_of(&conn, own).unwrap(), None);
+        assert_eq!(shared_mailbox_of(&conn, shared).unwrap(), Some(3));
+
+        // Demotion keeps nothing of the mailbox's; removal the same.
+        assert_eq!(remove_shared_identities(&conn, 3, &[]).unwrap(), vec![shared]);
+        assert_eq!(list_identities(&conn).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), vec![own]);
+        let smtp: i64 = conn.query_row("SELECT COUNT(*) FROM identity_smtp WHERE identity_id = ?1", [own], |r| r.get(0)).unwrap();
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE from_identity_id = ?1", [own], |r| r.get(0)).unwrap();
+        assert_eq!((smtp, queued), (1, 1));
     }
 }

@@ -36,3 +36,19 @@ pub async fn update_notification_preferences(
 
     Ok(Json(prefs).into_response())
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::get;
+
+    Routes::new()
+        .route(
+            "/settings/notifications",
+            get(get_notification_preferences)
+                .put(update_notification_preferences),
+        )
+        .demo(Method::PUT, Demo::Write)
+        .authed()
+}

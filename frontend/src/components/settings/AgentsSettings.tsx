@@ -8,6 +8,8 @@ import { Input } from "@/components/ui/input";
 import { DemoLocked, LOCKED_CLASS, useDemo } from "@/components/shared/DemoLocked";
 import {
   MCP_SCOPES,
+  SCOPE_KEYS,
+  SENDING,
   isMcpToken,
   useAppTokens,
   useCreateMcpToken,
@@ -20,6 +22,8 @@ import {
   type McpScope,
 } from "@/hooks/useAppTokens";
 import { useChatAvailable } from "@/hooks/useChat";
+import { useFilesEnabled } from "@/hooks/useFiles";
+import { useServerCapability } from "@/hooks/usePgp";
 import { useTranslations } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { formatAgo, formatDateTime } from "./format";
@@ -28,52 +32,19 @@ import { copyText } from "@/lib/clipboard";
 import { ApiRequestError } from "@/lib/apiErrors";
 import { reauthenticateSecurity, useAgentsReauthStore } from "@/hooks/useReauth";
 import { ReauthPrompt } from "./ReauthDialog";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
 
 /**
  * Ticked when the form opens: reading mail, contacts and settings, drafting,
  * and reading the calendar and tasks. Never sending, nor changing the
- * calendar, tasks or contacts, nor chat (personal: family and work chats).
+ * calendar, tasks, contacts or filters, nor chat (personal: family and work
+ * chats), nor Files (private documents).
  */
 export const DEFAULT_SCOPES: McpScope[] = ["mail.read", "mail.draft", "calendar.read", "tasks.read", "contacts.read", "settings.read"];
 
-type ScopeKey =
-  | "mailRead"
-  | "mailDraft"
-  | "mailOrganize"
-  | "mailSend"
-  | "calendarRead"
-  | "calendarWrite"
-  | "tasksRead"
-  | "tasksWrite"
-  | "contactsRead"
-  | "contactsWrite"
-  | "settingsRead"
-  | "chatRead"
-  | "chatSend";
-
-/** Message keys of the scopes (settings.agents.scopes.*). */
-const SCOPE_KEYS: Record<McpScope, ScopeKey> = {
-  "mail.read": "mailRead",
-  "mail.draft": "mailDraft",
-  "mail.organize": "mailOrganize",
-  "mail.send": "mailSend",
-  "calendar.read": "calendarRead",
-  "calendar.write": "calendarWrite",
-  "tasks.read": "tasksRead",
-  "tasks.write": "tasksWrite",
-  "contacts.read": "contactsRead",
-  "contacts.write": "contactsWrite",
-  "settings.read": "settingsRead",
-  "chat.read": "chatRead",
-  "chat.send": "chatSend",
-};
-
-/** Scopes that send something in the user's name (marked in amber). */
-const SENDING: readonly McpScope[] = ["mail.send", "chat.send"];
-
-/** The scopes offered: the chat ones only when this server has chat. */
-export function offeredScopes(chat: boolean): McpScope[] {
-  return MCP_SCOPES.filter((s) => chat || !s.startsWith("chat."));
+/** The scopes offered: the chat ones only when this server has chat, the Files one only with Files. */
+export function offeredScopes(chat: boolean, files = false): McpScope[] {
+  return MCP_SCOPES.filter((s) => (chat || !s.startsWith("chat.")) && (files || !s.startsWith("files.")));
 }
 
 /** Where AI clients reach this server: `<origin><BASE_PATH>/api/mcp`. */
@@ -215,7 +186,9 @@ export function AgentsSettings() {
   const [name, setName] = useState("");
   const [scopes, setScopes] = useState<McpScope[]>(DEFAULT_SCOPES);
   const [created, setCreated] = useState<CreatedAppToken | null>(null);
-  const offered = offeredScopes(useChatAvailable());
+  const offered = offeredScopes(useChatAvailable(), useFilesEnabled());
+  // Apps may connect by signing in (OAuth, claude.ai connectors).
+  const oauth = useServerCapability("mcp_oauth", false);
 
   const endpoint = mcpEndpoint();
   const snippets = setupSnippets(endpoint, created?.token ?? "YOUR_TOKEN");
@@ -280,8 +253,9 @@ export function AgentsSettings() {
     );
   };
 
-  const remove = (token: AppToken) => {
-    if (!window.confirm(t("confirmRevoke", { name: token.name }))) return;
+  const remove = async (token: AppToken) => {
+    const message = token.oauth ? t("confirmDisconnect", { name: token.name }) : t("confirmRevoke", { name: token.name });
+    if (!(await confirmDialog({ message, confirmLabel: t("revoke"), destructive: true }))) return;
     revoke.mutate(token.id, {
       onSuccess: () => toast.success(t("revoked")),
       onError: (err) => toast.error(t("revokeFailed", { error: err.message })),
@@ -374,7 +348,14 @@ export function AgentsSettings() {
                 <Bot className="size-4" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-medium">{token.name}</div>
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate text-sm font-medium">{token.name}</span>
+                  {token.oauth && (
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground" data-testid="mcp-token-oauth">
+                      {t("connectedApp")}
+                    </span>
+                  )}
+                </div>
                 <div className="mt-1 flex flex-wrap gap-1">
                   {MCP_SCOPES.filter((s) => token.scope.split(" ").includes(s)).map((s) => (
                     <span
@@ -407,7 +388,7 @@ export function AgentsSettings() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => remove(token)}
+                onClick={() => void remove(token)}
                 disabled={revoke.isPending && revoke.variables === token.id}
                 aria-label={t("revokeNamed", { name: token.name })}
               >
@@ -434,6 +415,12 @@ export function AgentsSettings() {
 
       <SettingsSection id="setting-mcp-setup" title={t("setupTitle")} description={created ? t("setupWithToken") : t("setupHint")}>
         <SettingsBlock>
+          {oauth && (
+            <div className="space-y-1.5" data-testid="mcp-connector">
+              <CodeBlock code={endpoint} label={t("connectorTitle")} />
+              <p className="text-xs text-muted-foreground">{t("connectorHint")}</p>
+            </div>
+          )}
           <CodeBlock code={snippets.claudeCode} label={t("setupClaudeCode")} />
           <p className="text-xs text-muted-foreground">{t("setupClaudeCodeNote")}</p>
           <CodeBlock code={snippets.claudeDesktop} label={t("setupClaudeDesktop")} />

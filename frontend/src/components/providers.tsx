@@ -5,13 +5,16 @@ import { LazyMotion, domAnimation } from "framer-motion";
 import { useEffect, useState } from "react";
 import { Toaster } from "sonner";
 import { I18nProvider } from "@/components/I18nProvider";
+import { ConfirmDialogHost } from "@/components/shared/ConfirmDialog";
 import { MotionProvider } from "@/lib/motion/MotionProvider";
 import { clearThemeTransitionArtifacts } from "@/lib/motion/theme-spread";
 import { makeQueryClient } from "@/lib/query-client";
 import { restoreCache, startPersisting } from "@/lib/persistCache";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { useNativeBridge } from "@/hooks/useNativeBridge";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { refreshOpenedView } from "@/lib/mailResume";
+import { watchAppBuild } from "@/lib/appBuild";
 
 const THEME_STORAGE_KEY = "rav-theme";
 
@@ -52,9 +55,35 @@ function ServiceWorkerRegistrar() {
   return null;
 }
 
+/** Switches to a new build when build files fail to load after a deploy (lib/appBuild). */
+function AppBuildWatcher() {
+  useEffect(() => watchAppBuild(), []);
+  return null;
+}
+
 /** The Android app's bridge (only inside the app; see lib/nativeBridge). */
 function NativeBridge() {
   useNativeBridge();
+  return null;
+}
+
+/**
+ * A provider re-confirmation popup returns here after the callback. Tell the
+ * opener that it may retry the action that asked for confirmation, then close.
+ */
+function ReauthReturnListener() {
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const success = params.has("sso_reauth");
+    const failed = params.get("sso") === "reauth_failed";
+    if ((!success && !failed) || !window.opener) return;
+    try {
+      window.opener.postMessage({ type: "rave-sso-reauth", ok: success && !failed }, window.location.origin);
+    } catch {
+      // The opener is gone or cross-origin; just close if possible.
+    }
+    window.close();
+  }, []);
   return null;
 }
 
@@ -106,20 +135,38 @@ export function Providers({ children }: { children: React.ReactNode }) {
       <I18nProvider>
         <ThemeInitializer />
         <ServiceWorkerRegistrar />
+        <AppBuildWatcher />
         <NativeBridge />
+        <ReauthReturnListener />
         <LazyMotion features={domAnimation}>
           <MotionProvider>
             <CachePersistence>{children}</CachePersistence>
           </MotionProvider>
         </LazyMotion>
-        <Toaster
-          position="bottom-center"
-          toastOptions={{
-            className:
-              "!bg-foreground !text-background !border-border !shadow-lg !rounded-lg !text-sm",
-          }}
-        />
+        <AppToaster />
+        <ConfirmDialogHost />
       </I18nProvider>
     </QueryClientProvider>
+  );
+}
+
+/**
+ * Toasts at the bottom centre. Below `lg` the bottom tab bar is there, so
+ * they sit above it (as the compose button does) and never cover the tabs:
+ * going through mail with the Mail tab and a toast after each Delete must
+ * not wait for the toast to go.
+ */
+function AppToaster() {
+  const wide = useMediaQuery("(min-width: 1024px)");
+  const aboveTabs = "calc(env(safe-area-inset-bottom) + 72px)";
+  return (
+    <Toaster
+      position="bottom-center"
+      offset={wide ? undefined : { bottom: aboveTabs }}
+      mobileOffset={{ bottom: aboveTabs }}
+      toastOptions={{
+        className: "!bg-foreground !text-background !border-border !shadow-lg !rounded-lg !text-sm",
+      }}
+    />
   );
 }

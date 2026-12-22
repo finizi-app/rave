@@ -356,18 +356,26 @@ async fn redeem_and_establish(
         }
     }
 
-    let established = crate::routes::auth::EstablishedLogin {
-        email: redeemed.login.clone(),
-        password: redeemed.password,
-        browser_id,
-        remember: true,
+    // The session is bound to the b4b-api session the ticket was minted for:
+    // signing out (or revoking) that one ends this webmail session too.
+    let mut response = crate::routes::auth::create_login_session_bound(
+        crate::routes::auth::LoginRequest {
+            password: redeemed.password,
+            browser_id,
+            ..request
+        },
         server,
-        method: AuthMethod::Password,
+        &services,
+        client,
+        &resolved,
+        crate::routes::auth::SignIn {
+            method: AuthMethod::Password,
+            oauth_session_secret: None,
+            sid: redeemed.session_id.clone(),
+        },
         secure,
-        sid: redeemed.session_id.clone(),
-    };
-    let mut response =
-        crate::routes::auth::create_login_session(established, &services, client, &resolved).await;
+    )
+    .await;
     // A bare 302 leaves a cross-site initiator behind, under which Strict
     // cookies are withheld: answer same-site HTML that navigates instead.
     if response.status().is_success() {

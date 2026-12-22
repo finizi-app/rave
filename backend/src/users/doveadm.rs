@@ -21,11 +21,26 @@ use crate::config::AppConfig;
 
 /// doveadm's exit code for an unknown user (EX_NOUSER).
 const EX_NOUSER: i64 = 67;
+/// doveadm's exit code for something else not found, such as a folder.
+const EX_NOTFOUND: i64 = 68;
+
+/// The namespace other users' mailboxes are seen under (`shared/<owner>/…`,
+/// see `crate::shared_mailbox`). doveadm lists a member's shared folders with
+/// their own, so export and purge leave out every name in it: the member's
+/// export does not carry the mailbox, and their purge cannot touch its mail.
+pub const SHARED_NAMESPACE: &str = "shared";
+
+/// Whether a name as doveadm lists it for a user is in [`SHARED_NAMESPACE`].
+pub fn in_shared_namespace(name: &str) -> bool {
+    name == SHARED_NAMESPACE || name.strip_prefix(SHARED_NAMESPACE).is_some_and(|rest| rest.starts_with('/'))
+}
 
 #[derive(Debug, PartialEq)]
 pub enum DoveadmError {
     /// The mail server does not know the user.
     NoUser,
+    /// The folder (or other object) the command names does not exist.
+    NotFound,
     /// The API could not be reached or refused the key.
     Unavailable(String),
     /// A command failed.
@@ -36,6 +51,7 @@ impl std::fmt::Display for DoveadmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DoveadmError::NoUser => write!(f, "no such user on the mail server"),
+            DoveadmError::NotFound => write!(f, "not found on the mail server"),
             DoveadmError::Unavailable(e) => write!(f, "doveadm API unavailable: {e}"),
             DoveadmError::Failed(e) => write!(f, "doveadm command failed: {e}"),
         }
@@ -147,6 +163,9 @@ impl Doveadm {
                 (Some("error"), Some(e)) if e.get("exitCode").and_then(Value::as_i64) == Some(EX_NOUSER) => {
                     Err(DoveadmError::NoUser)
                 }
+                (Some("error"), Some(e)) if e.get("exitCode").and_then(Value::as_i64) == Some(EX_NOTFOUND) => {
+                    Err(DoveadmError::NotFound)
+                }
                 (_, e) => Err(DoveadmError::Failed(e.map(Value::to_string).unwrap_or_default())),
             })
             .collect())
@@ -156,9 +175,16 @@ impl Doveadm {
         self.batch(vec![(cmd, params)]).await?.pop().expect("one answer")
     }
 
-    /// The user's folders and their Maildirs, INBOX first.
-    pub async fn mailboxes(&self, user: &str) -> Result<Vec<Mailbox>, DoveadmError> {
+    /// The names of the user's own folders (not those shared with them).
+    async fn own_folder_names(&self, user: &str) -> Result<Vec<String>, DoveadmError> {
         let mut names = strings(&self.call("mailboxList", json!({ "user": user })).await?, "mailbox");
+        names.retain(|n| !in_shared_namespace(n));
+        Ok(names)
+    }
+
+    /// The user's folders and their Maildirs, INBOX first (their own only).
+    pub async fn mailboxes(&self, user: &str) -> Result<Vec<Mailbox>, DoveadmError> {
+        let mut names = self.own_folder_names(user).await?;
         names.sort_by_key(|n| (n != "INBOX", n.clone()));
         names.dedup();
         if names.is_empty() {
@@ -179,7 +205,15 @@ impl Doveadm {
     /// Messages in all of the user's folders.
     pub async fn message_count(&self, user: &str) -> Result<u64, DoveadmError> {
         let status = self.call("mailboxStatus", json!({ "user": user, "field": ["messages"], "mailboxMask": ["*"] })).await?;
-        Ok(strings(&status, "messages").iter().filter_map(|n| n.parse::<u64>().ok()).sum())
+        // Dovecot 2.4.5 leaves the shared namespace out of `*` here; checked
+        // anyway, as for the list.
+        Ok(status
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|o| !o.get("mailbox").and_then(Value::as_str).is_some_and(in_shared_namespace))
+            .filter_map(|o| o.get("messages").and_then(Value::as_str)?.parse::<u64>().ok())
+            .sum())
     }
 
     /// The user's Sieve scripts (their filters).
@@ -210,6 +244,74 @@ impl Doveadm {
             .collect()
     }
 
+    /// Folders as the mail server calls them for `user`, theirs only (the
+    /// names rights are set on; `crate::shared_mailbox`).
+    pub async fn folder_names(&self, user: &str) -> Result<Vec<String>, DoveadmError> {
+        self.own_folder_names(user).await
+    }
+
+    /// Create a folder of `user`'s (a shared mailbox's top-level folder,
+    /// which its members cannot create themselves).
+    pub async fn create_folder(&self, user: &str, name: &str) -> Result<(), DoveadmError> {
+        self.call("mailboxCreate", json!({ "user": user, "mailbox": [name] })).await.map(|_| ())
+    }
+
+    /// The rights on one of `user`'s folders: (identifier, rights by name).
+    pub async fn acl_get(&self, user: &str, mailbox: &str) -> Result<Vec<(String, Vec<String>)>, DoveadmError> {
+        let data = self.call("aclGet", json!({ "user": user, "mailbox": mailbox })).await?;
+        Ok(acl_entries(&data))
+    }
+
+    /// The rights on several of `user`'s folders, in one request (a folder
+    /// that is gone has none). Any other failure is an error: rights that
+    /// could not be read are not taken for none.
+    pub async fn acl_get_many(&self, user: &str, mailboxes: &[String]) -> Result<Vec<Vec<(String, Vec<String>)>>, DoveadmError> {
+        if mailboxes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let commands = mailboxes.iter().map(|m| ("aclGet", json!({ "user": user, "mailbox": m }))).collect();
+        self.batch(commands)
+            .await?
+            .into_iter()
+            .map(|r| match r {
+                Ok(d) => Ok(acl_entries(&d)),
+                Err(DoveadmError::NotFound) => Ok(Vec::new()),
+                Err(e) => Err(e),
+            })
+            .collect()
+    }
+
+    /// Close `user`'s open IMAP connections (after their rights shrank: an
+    /// open connection may go on with what it had selected).
+    pub async fn kick(&self, user: &str) -> Result<(), DoveadmError> {
+        self.call("kick", json!({ "mask": [user] })).await.map(|_| ())
+    }
+
+    /// Set or remove rights on `user`'s folders, in batches. Every change
+    /// must work: the first failure is returned (the others were tried).
+    pub async fn acl_apply(&self, user: &str, changes: &[AclChange]) -> Result<(), DoveadmError> {
+        let mut first_error = None;
+        for chunk in changes.chunks(200) {
+            let commands = chunk
+                .iter()
+                .map(|c| match c {
+                    AclChange::Set { mailbox, id, rights } => {
+                        ("aclSet", json!({ "user": user, "mailbox": mailbox, "id": id, "right": rights }))
+                    }
+                    AclChange::Delete { mailbox, id } => ("aclDelete", json!({ "user": user, "mailbox": mailbox, "id": id })),
+                })
+                .collect();
+            for r in self.batch(commands).await? {
+                if let Err(e) = r
+                    && first_error.is_none()
+                {
+                    first_error = Some(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Remove all of the user's mail: every message, every folder but INBOX
     /// (which cannot be), and their Sieve scripts. What stays in their home
     /// is an empty INBOX's index files and the folder list's log; the
@@ -217,8 +319,16 @@ impl Doveadm {
     /// a count, so a purge that left a message is an error, not a success.
     /// `NoUser` when the mail server does not know them (purged already).
     pub async fn purge_mail(&self, user: &str) -> Result<(), DoveadmError> {
-        let mailboxes = strings(&self.call("mailboxList", json!({ "user": user })).await?, "mailbox");
-        self.call("expunge", json!({ "user": user, "query": ["mailbox", "*", "all"] })).await?;
+        let mailboxes = self.own_folder_names(user).await?;
+        // Folder by folder, never `mailbox *`: that would reach the folders
+        // of shared mailboxes the user may expunge in.
+        if !mailboxes.is_empty() {
+            let commands =
+                mailboxes.iter().map(|n| ("expunge", json!({ "user": user, "query": ["mailbox", n, "all"] }))).collect();
+            for r in self.batch(commands).await? {
+                r?;
+            }
+        }
 
         // Deepest first, each on its own: a folder's children go with it
         // (recursive), and one that is already gone fails alone.
@@ -248,6 +358,27 @@ impl Doveadm {
             n => Err(DoveadmError::Failed(format!("{n} message(s) left after the purge"))),
         }
     }
+}
+
+/// A change of rights on one folder (`Doveadm::acl_apply`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AclChange {
+    /// Replace the identifier's rights (doveadm names: lookup, read, ...).
+    Set { mailbox: String, id: String, rights: Vec<&'static str> },
+    Delete { mailbox: String, id: String },
+}
+
+/// `aclGet`'s answer: (identifier, rights), the rights as names.
+fn acl_entries(data: &Value) -> Vec<(String, Vec<String>)> {
+    data.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            let id = o.get("id")?.as_str()?.to_string();
+            let rights = o.get("rights").and_then(Value::as_str).unwrap_or("").split_whitespace().map(str::to_string).collect();
+            Some((id, rights))
+        })
+        .collect()
 }
 
 /// The string values of `field` in a response's list of objects (doveadm
@@ -283,6 +414,12 @@ pub mod mock {
         pub folders: BTreeMap<String, PathBuf>,
         /// Script name → (active, text).
         pub sieve: BTreeMap<String, (bool, String)>,
+        /// (folder, identifier) → rights by name, as `aclSet` left them.
+        pub acl: BTreeMap<(String, String), Vec<String>>,
+        /// `aclGet` fails (a temporary error, not a missing folder).
+        pub acl_fails: bool,
+        /// How often the user's connections were kicked.
+        pub kicked: usize,
     }
 
     #[derive(Default)]
@@ -290,6 +427,8 @@ pub mod mock {
         pub users: BTreeMap<String, MockUser>,
         /// Every command run, in order.
         pub commands: Vec<String>,
+        /// The API refuses every command (Dovecot down) while set.
+        pub down: bool,
     }
 
     pub type Shared = Arc<Mutex<MockState>>;
@@ -316,10 +455,22 @@ pub mod mock {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let mut st = state.lock().unwrap();
+        if st.down {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let mut out = Vec::new();
         for c in cmds {
             let (cmd, p, tag) = (c[0].as_str().unwrap().to_string(), c[1].clone(), c[2].clone());
             st.commands.push(cmd.clone());
+            if cmd == "kick" {
+                for m in p["mask"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(u) = st.users.get_mut(m) {
+                        u.kicked += 1;
+                    }
+                }
+                out.push(json!(["doveadmResponse", [], tag]));
+                continue;
+            }
             let user_name = p["user"].as_str().unwrap_or_default().to_string();
             let Some(user) = st.users.get_mut(&user_name) else {
                 out.push(json!(["error", {"type": "exitCode", "exitCode": 67}, tag]));
@@ -354,7 +505,11 @@ pub mod mock {
                     json!([{ "sieve script": s.unwrap_or_default() }])
                 }
                 "expunge" => {
-                    for d in user.folders.values() {
+                    // ["mailbox", <name or *>, "all"]
+                    let which = p["query"][1].as_str().unwrap_or("*").to_string();
+                    st.commands.push(format!("expunge {which}"));
+                    let Some(user) = st.users.get_mut(&user_name) else { unreachable!() };
+                    for (_, d) in user.folders.iter().filter(|(n, _)| which == "*" || **n == which) {
                         for s in ["cur", "new"] {
                             for e in std::fs::read_dir(d.join(s)).into_iter().flatten().flatten() {
                                 let _ = std::fs::remove_file(e.path());
@@ -377,6 +532,36 @@ pub mod mock {
                         }
                     }
                     json!([])
+                }
+                "mailboxCreate" => {
+                    let name = p["mailbox"][0].as_str().unwrap_or_default().to_string();
+                    user.folders.entry(name).or_default();
+                    json!([])
+                }
+                "aclSet" => {
+                    let (mailbox, id) = (p["mailbox"].as_str().unwrap_or_default(), p["id"].as_str().unwrap_or_default());
+                    let rights = p["right"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(str::to_string)).collect();
+                    user.acl.insert((mailbox.to_string(), id.to_string()), rights);
+                    json!([])
+                }
+                "aclDelete" => {
+                    let (mailbox, id) = (p["mailbox"].as_str().unwrap_or_default(), p["id"].as_str().unwrap_or_default());
+                    user.acl.remove(&(mailbox.to_string(), id.to_string()));
+                    json!([])
+                }
+                "aclGet" if user.acl_fails => {
+                    out.push(json!(["error", {"type": "exitCode", "exitCode": 75}, tag]));
+                    continue;
+                }
+                "aclGet" => {
+                    let mailbox = p["mailbox"].as_str().unwrap_or_default();
+                    json!(
+                        user.acl
+                            .iter()
+                            .filter(|((m, _), _)| m == mailbox)
+                            .map(|((_, id), r)| json!({ "id": id, "global": "", "rights": r.join(" ") }))
+                            .collect::<Vec<_>>()
+                    )
                 }
                 "sieveDeactivate" => {
                     user.sieve.values_mut().for_each(|s| s.0 = false);
@@ -465,6 +650,39 @@ mod tests {
         // Again: nothing to do, still fine.
         api.purge_mail("anna@example.com").await.unwrap();
         assert_eq!(api.purge_mail("nobody@example.com").await, Err(DoveadmError::NoUser));
+    }
+
+    #[tokio::test]
+    async fn shared_mailboxes_are_neither_exported_nor_purged() {
+        let (tmp, url, state) = anna().await;
+        {
+            // doveadm lists a member's shared folders with her own.
+            let mut st = state.lock().unwrap();
+            let user = st.users.get_mut("anna@example.com").unwrap();
+            for (name, dir) in [("shared", "s"), ("shared/team@example.com", "s/team"), ("shared/team@example.com/Sent", "s/team-sent")] {
+                user.folders.insert(name.into(), maildir(tmp.path(), dir, &[("9.z:2,", b"Subject: shared\n\nz\n")]));
+            }
+        }
+        let api = Doveadm::with_key(&url, KEY);
+        let names: Vec<String> = api.mailboxes("anna@example.com").await.unwrap().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["INBOX", "Archive/2024", "Köp"]);
+        api.purge_mail("anna@example.com").await.unwrap();
+        let st = state.lock().unwrap();
+        assert!(!st.commands.iter().any(|c| c == "expunge *"), "never every folder at once: {:?}", st.commands);
+        assert!(st.commands.iter().all(|c| !c.starts_with("expunge shared")));
+        let user = &st.users["anna@example.com"];
+        assert!(user.folders.contains_key("shared/team@example.com/Sent"), "the shared folders stay");
+        assert_eq!(std::fs::read_dir(tmp.path().join("s/team/cur")).unwrap().count(), 1, "their mail stays");
+        assert_eq!(std::fs::read_dir(tmp.path().join("Maildir/cur")).unwrap().count(), 0, "her own goes");
+    }
+
+    #[test]
+    fn the_shared_namespace_by_name() {
+        assert!(in_shared_namespace("shared"));
+        assert!(in_shared_namespace("shared/team@example.com/Sent"));
+        assert!(!in_shared_namespace("sharedthings"));
+        assert!(!in_shared_namespace("Shared"));
+        assert!(!in_shared_namespace("INBOX/shared"));
     }
 
     #[tokio::test]

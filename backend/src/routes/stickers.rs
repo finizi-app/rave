@@ -70,3 +70,20 @@ pub async fn delete_sticker(
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, put};
+
+    Routes::new()
+        .route("/calendar/stickers", get(list_stickers))
+        .route(
+            "/calendar/stickers/{date}",
+            put(put_sticker).delete(delete_sticker),
+        )
+        .demo_capped(Method::PUT, Demo::Write, "calendar_stickers", 100)
+        .demo(Method::DELETE, Demo::Write)
+        .authed()
+}

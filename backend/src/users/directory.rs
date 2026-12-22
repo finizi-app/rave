@@ -254,6 +254,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         Ok(Outcome::Changed) => {
+            revoke_invitations_for_directory_change(&input);
             // Dovecot checks the file again at most once a second; wait so
             // the change is in effect when we report success.
             std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -268,6 +269,38 @@ pub fn run_cli(args: &[String]) -> i32 {
             e.exit_code()
         }
     }
+}
+
+/// A CLI `disable` or `delete` of a user revokes their pending SSO
+/// invitations in `DATA_DIR/server.sqlite` when that database is there (the
+/// web routes do the same). The other operations leave invitations alone.
+fn revoke_invitations_for_directory_change(input: &[u8]) {
+    let Ok(request) = serde_json::from_slice::<serde_json::Value>(input) else { return };
+    let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(op, "disable" | "delete") {
+        return;
+    }
+    let Some(login) = request.get("username").and_then(|v| v.as_str()) else { return };
+    let Some(data_dir) = std::env::var_os("DATA_DIR") else { return };
+    let path = Path::new(&data_dir).join("server.sqlite");
+    if !path.is_file() {
+        return;
+    }
+    if let Err(e) = revoke_invitations_in(&path, login, chrono::Utc::now().timestamp()) {
+        eprintln!("user-directory: {e}");
+    }
+}
+
+/// Revoke `login`'s pending SSO invitations in the server database at `path`
+/// (which must exist). The connection gets the server database's SQL
+/// functions, as the pool's do: its queries need `rave_lower`.
+fn revoke_invitations_in(path: &Path, login: &str, now: i64) -> Result<usize, String> {
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| format!("could not open the server database: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    crate::db::server::register_functions(&conn).map_err(|e| format!("could not open the server database: {e}"))?;
+    crate::db::server::revoke_sso_invitations_for_login(&conn, login, now)
+        .map_err(|e| format!("could not revoke pending SSO invitations: {e}"))
 }
 
 /// Validate a login. Dovecot compares logins in lower case
@@ -682,5 +715,38 @@ mod tests {
         assert_eq!(run_cli(&[]), 3);
         assert_eq!(run_cli(&["ldap".into(), "/x".into()]), 3);
         assert_eq!(run_cli(&["passwd-file".into(), "/x".into(), "extra".into()]), 3);
+    }
+
+    /// The helper opens `server.sqlite` itself, not through the server's pool:
+    /// revoking must still find the invitation (its query uses `rave_lower`).
+    #[test]
+    fn revoking_invitations_works_on_the_helpers_own_connection() {
+        use crate::db::server::{self, NewSsoInvitation};
+        let dir = TempDir::new().unwrap();
+        let data = dir.path().to_str().unwrap().to_string();
+        let db = server::ServerDb::open(&data).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(server::with_server_db(&db, |c| {
+            server::create_sso_invitation(
+                c,
+                NewSsoInvitation {
+                    id: "i1".into(),
+                    token_sha256: "h1".into(),
+                    login: "Örjan@example.com".into(),
+                    provider_id: "idp".into(),
+                    created_by: "admin@example.com".into(),
+                    created_at: 100,
+                    expires_at: 200,
+                    created_user: false,
+                },
+            )
+        }))
+        .unwrap();
+        drop(db);
+        let path = dir.path().join("server.sqlite");
+        assert_eq!(revoke_invitations_in(&path, "örjan@example.com", 150), Ok(1));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let revoked: Option<i64> = conn.query_row("SELECT revoked_at FROM sso_invitations WHERE id = 'i1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(revoked, Some(150));
     }
 }

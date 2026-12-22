@@ -82,7 +82,7 @@ export function useChatFilterHelp({ onInsert, searchable, id }: { onInsert: (exa
           >
             <code className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-primary">{tip.operator}</code>
             <span className="min-w-0 flex-1 truncate text-muted-foreground">{t(`filterTip.${tip.desc}`)}</span>
-            {tip.search && <span className="shrink-0 text-[10px] text-muted-foreground/80">{t("filterTipMessages")}</span>}
+            {tip.search && <span className="shrink-0 text-[10px] text-muted-foreground">{t("filterTipMessages")}</span>}
           </button>
         ))}
       </div>

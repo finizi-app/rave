@@ -58,6 +58,7 @@ fn fields(auth: &str) -> AccountFields {
         backfill_days: None,
         local_login: "anna@here.example".into(),
         deliver_folder: None,
+        mirror_deletes: None,
     }
 }
 
@@ -259,6 +260,84 @@ async fn the_estimate_counts_messages_size_and_days() {
     assert_eq!(est.days as u64, est.bytes.div_ceil(1000));
     let job = e.job().await;
     assert_eq!((job.state.as_str(), job.total_estimate), (state::OFFERED, Some(7)));
+}
+
+/// Sets the size the server reports for each message of All Mail, oldest first.
+fn sizes(r: &FakeRemote, sizes: &[u32]) {
+    let mut s = r.state.lock().unwrap();
+    let all = s.folders.get_mut(ALL).unwrap();
+    for (m, size) in all.messages.values_mut().zip(sizes) {
+        m.reported_size = Some(*size);
+    }
+}
+
+/// Years of small mail and a few recent ones with big attachments: the
+/// estimate is the real sum, not the newest messages' average times the
+/// count, and never more than the account's storage.
+#[tokio::test]
+async fn the_estimate_adds_up_every_size_and_stays_under_the_storage() {
+    let r = mailbox();
+    for i in 0..593 {
+        r.add_gmail(ALL, None, &format!("Old {i}"), 4000 - i, &[], &[]);
+    }
+    // 600 messages (more than the 500 newest the estimate used to average):
+    // 597 of 20 kB, the 3 newest of 25 MB.
+    let mut all = vec![20_000u32; 597];
+    all.extend([25_000_000; 3]);
+    sizes(&r, &all);
+    r.state.lock().unwrap().storage_used = Some(10 << 30);
+    let e = env(r.clone()).await;
+    let est = import::estimate(&e.svc, USER, e.id).await.unwrap();
+    let real = 597 * 20_000 + 3 * 25_000_000;
+    assert_eq!((est.messages, est.bytes), (600, real));
+    assert_eq!(e.job().await.bytes_estimate, Some(real));
+    assert_eq!(r.state.lock().unwrap().size_fetches, vec![600], "sizes only, all at once");
+
+    // Gmail's storage (Drive and Photos included) is an upper bound.
+    r.state.lock().unwrap().storage_used = Some(50_000_000);
+    let est = import::estimate(&e.svc, USER, e.id).await.unwrap();
+    assert_eq!((est.bytes, est.storage_used), (50_000_000, Some(50_000_000)));
+}
+
+/// A server refusing the size of every message: a sample spread over the
+/// whole folder, so the newest big ones do not set the size of the rest.
+#[tokio::test]
+async fn the_estimate_samples_the_whole_folder_when_sizes_are_refused() {
+    let r = mailbox();
+    for i in 0..993 {
+        r.add_gmail(ALL, None, &format!("Old {i}"), 4000 - i, &[], &[]);
+    }
+    let mut all = vec![10_000u32; 990];
+    all.extend([30_000_000; 10]);
+    sizes(&r, &all);
+    r.state.lock().unwrap().refuse_sizes = 1;
+    let e = env(r.clone()).await;
+    let est = import::estimate(&e.svc, USER, e.id).await.unwrap();
+    assert_eq!(r.state.lock().unwrap().size_fetches, vec![500], "one spread sample");
+    // Every other message, from the first: 5 of the 10 big ones.
+    assert_eq!(est.bytes, (495 * 10_000 + 5 * 30_000_000) / 500 * 1000);
+}
+
+/// Above `EXACT_SIZES` messages the sample is spread over every sequence
+/// number, from the oldest to the newest, and the server is asked in chunks
+/// when adding up.
+#[tokio::test]
+async fn folder_bytes_spreads_the_sample_and_chunks_the_sum() {
+    let r = mailbox();
+    for i in 0..25_000 - 7 {
+        r.add(ALL, None, &format!("M {i}"), 1, &[]);
+    }
+    let mut all = vec![1_000u32; 24_000];
+    all.extend([1_000_000; 1_000]);
+    sizes(&r, &all);
+    let mut s = r.session();
+    s.select(ALL).await.unwrap();
+    assert_eq!(import::folder_bytes(s.as_mut(), 25_000, true, 500).await.unwrap(), 24_000 * 1_000 + 1_000 * 1_000_000);
+    assert_eq!(r.state.lock().unwrap().size_fetches, vec![10_000, 10_000, 5_000]);
+    // 500 of 25 000: every 50th, so 20 of the newest thousand.
+    let sampled = import::folder_bytes(s.as_mut(), 25_000, false, 500).await.unwrap();
+    assert_eq!(sampled, (480 * 1_000 + 20 * 1_000_000) / 500 * 25_000);
+    assert_eq!(import::folder_bytes(s.as_mut(), 0, true, 500).await.unwrap(), 0);
 }
 
 /// A message whose labels fail to parse, one whose headers cannot be read at
@@ -563,7 +642,7 @@ async fn cleanup_never_moves_imported_mail() {
         db::messages::upsert_message(c, "INBOX", 1, db::messages::UpsertMessageParams { message_id: Some("<old@x.example>"), in_reply_to: None, references_header: None, subject: "Old", from_address: &from, from_name: "", to_json: "[]", cc_json: "[]", date: "", date_epoch: date, flags_csv: "", size: size + 200, has_attachments: false, snippet: "", reaction: None })
     })
     .await;
-    let plan = e.svc.cleanup_now(USER, e.id, 30, true).await.unwrap();
+    let plan = e.svc.cleanup_now(USER, e.id, Some(30), true).await.unwrap();
     assert_eq!((plan.moved, plan.by_local, plan.by_ledger, plan.imported), (0, 0, 0, 1));
     assert_eq!(plan.kept_examples[0].reason, "imported");
     assert!(e.remote.state.lock().unwrap().moves.is_empty());

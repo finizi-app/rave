@@ -110,6 +110,12 @@ pub fn own_logins(cfg: &BridgeConfig, whoami: &Value, server_name: &str) -> Vec<
         .unwrap_or_default()
 }
 
+/// The user's management room with the bridge's bot (whoami's
+/// `management_room`), if the bridge names one.
+pub fn management_room(whoami: &Value) -> Option<String> {
+    whoami["management_room"].as_str().filter(|r| r.starts_with('!') && r.contains(':') && r.len() <= 255).map(str::to_string)
+}
+
 /// The login (whoami's `logins[].id`) to open a chat through from a room
 /// the user's `room_logins` (login keys, see [`super::mute::login_key`])
 /// are in: the first of those the bridge has, else its only login, else

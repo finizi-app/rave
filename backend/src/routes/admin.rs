@@ -6,8 +6,10 @@
 //! session is on the configured mail server, and, with
 //! RAVE_ADMIN_REQUIRE_2FA (the default), that the administrator has
 //! two-step verification: TOTP or a second-factor passkey, or passwordless
-//! passkeys with passkey-only sign-in (`db::mfa::has_two_step`). That
-//! includes `reauth`: it is only a step towards the other routes, which
+//! passkeys with passkey-only sign-in (`db::mfa::has_two_step`); a session
+//! signed in through an OIDC provider that the administrator explicitly
+//! marked "trusted for administrator two-step" is trusted without a local
+//! factor, otherwise it must step up with one. That includes `reauth`: it is only a step towards the other routes, which
 //! would refuse anyway, and answering it would let a taken-over session test
 //! the administrator's password for nothing in return. All but `reauth` also
 //! need a session that went through two-step verification (signed in with a
@@ -45,7 +47,7 @@ use crate::routes::auth::json_error;
 use crate::users::deletion::{self, PurgeCtx};
 use crate::users::doveadm::{Doveadm, DoveadmError};
 use crate::users::export::{self, ExportPlan};
-use crate::users::shutdown::{UserServices, delete_user_data, shutdown_user};
+use crate::users::shutdown::{UserServices, shutdown_user};
 
 /// How long a re-authentication lasts.
 pub const REAUTH_TTL: Duration = Duration::from_secs(10 * 60);
@@ -71,6 +73,9 @@ pub struct AdminState {
     exports: ExportTickets,
     /// The first-run page (`routes::setup`).
     pub first_run: crate::routes::setup::FirstRun,
+    /// The SSO-only policy lock (`routes::oidc::policy::shared` and
+    /// `exclusive`), one per server.
+    pub(crate) sso_policy: tokio::sync::RwLock<()>,
 }
 
 /// Exports prepared by `start_export`, waiting for the browser to fetch
@@ -108,8 +113,15 @@ impl AdminState {
         self.reauth.lock().unwrap_or_else(|e| e.into_inner()).get(account_id).is_some_and(|t| t.elapsed() < REAUTH_TTL)
     }
 
-    /// Count one addition, reset or deletion for `admin`; false when over the limit.
-    fn take(&self, admin: &str) -> bool {
+    /// The one freshness check used by middleware and routes that check
+    /// directly: a timestamp stamped by a completed re-authentication, valid
+    /// for [`REAUTH_TTL`]. Ordinary sign-ins do not open the window.
+    pub(crate) fn session_recently_authenticated(&self, session: &SessionState) -> bool {
+        self.recently_authenticated(&session.account_id)
+    }
+
+    /// Count one addition, reset, invitation or deletion for `admin`; false when over the limit.
+    pub(crate) fn take(&self, admin: &str) -> bool {
         self.take_kind(admin, "change", RATE_LIMIT)
     }
 
@@ -150,8 +162,13 @@ impl AdminState {
 /// is named in RAVE_ADMINS (checked now) and signed in to the configured mail
 /// server (a login on another server is somebody else's account with the
 /// same address), and with RAVE_ADMIN_REQUIRE_2FA has two-step verification
-/// enrolled. Any error reading that refuses (fail closed).
+/// enrolled. OIDC sessions are trusted through their configured provider and
+/// do not need a local factor. Any error reading that refuses (fail closed).
 pub async fn admin_guard(req: Request, next: Next) -> Response {
+    #[cfg(test)]
+    if crate::routes::probe::passes(&req, "admin") {
+        return next.run(req).await;
+    }
     let config = req.extensions().get::<Arc<AppConfig>>().cloned();
     let session = req.extensions().get::<SessionState>().cloned();
     let (Some(config), Some(session)) = (config, session) else {
@@ -163,7 +180,22 @@ pub async fn admin_guard(req: Request, next: Next) -> Response {
     if !config.is_admin(&session.email) || !config.is_configured_server(&session.imap_host, session.imap_port, session.imap_tls) {
         return json_error(StatusCode::FORBIDDEN, codes::NOT_ADMIN, "Only administrators can do this");
     }
-    if config.rave_admin_require_2fa {
+    let server_db = req.extensions().get::<Arc<db::server::ServerDb>>().cloned();
+    let trusted_oidc = if session.auth_method == AuthMethod::Oidc {
+        match oidc_admin_two_step_trusted(&session, server_db.as_deref()).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "Admin: could not read OIDC provider trust");
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "Try again later");
+            }
+        }
+    } else {
+        false
+    };
+    // Only a provider explicitly marked trusted by the administrator
+    // satisfies the administrator two-step requirement without a local
+    // factor; any other OIDC admin must have and use a local factor.
+    if config.rave_admin_require_2fa && !trusted_oidc {
         let Some(db_pool_manager) = req.extensions().get::<Arc<db::pool::DbPoolManager>>().cloned() else {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred");
         };
@@ -185,6 +217,25 @@ pub async fn admin_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// Whether this session signed in through an enabled OIDC provider whose
+/// administrator-set "trusted for administrator two-step" option is on.
+async fn oidc_admin_two_step_trusted(
+    session: &SessionState,
+    server_db: Option<&db::server::ServerDb>,
+) -> Result<bool, String> {
+    if session.auth_method != AuthMethod::Oidc {
+        return Ok(false);
+    }
+    let Some(provider_id) = crate::auth::oidc::mail_provider(&session.password) else {
+        return Ok(false);
+    };
+    let Some(server_db) = server_db else {
+        return Err("the server database is unavailable".to_string());
+    };
+    let provider = crate::auth::oidc::provider_from_db(server_db, &provider_id).await?;
+    Ok(provider.is_some_and(|p| p.enabled && p.trusted_admin_two_step))
+}
+
 /// Whether two-step verification is enrolled (`db::mfa::has_two_step`), and
 /// passkey-only sign-in is on. Read now, on every admin request, so turning
 /// it off takes effect at once.
@@ -197,9 +248,14 @@ async fn two_step_state(db_pool_manager: &Arc<db::pool::DbPoolManager>, user_has
 
 /// After `admin_guard`, on every admin route but `reauth`: with
 /// RAVE_ADMIN_REQUIRE_2FA the session itself went through two-step
-/// verification (signed in with the password and a factor, or stepped up by
-/// a re-authentication with one), not only the account having it enrolled.
+/// verification (signed in with the password and a factor, stepped up by
+/// a re-authentication with one, or signed in through a trusted OIDC
+/// provider), not only the account having it enrolled.
 pub async fn require_two_step_session(req: Request, next: Next) -> Response {
+    #[cfg(test)]
+    if crate::routes::probe::passes(&req, "two_step_session") {
+        return next.run(req).await;
+    }
     let config = req.extensions().get::<Arc<AppConfig>>().cloned();
     let session = req.extensions().get::<SessionState>().cloned();
     let db_pool_manager = req.extensions().get::<Arc<db::pool::DbPoolManager>>().cloned();
@@ -207,6 +263,14 @@ pub async fn require_two_step_session(req: Request, next: Next) -> Response {
         return json_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Invalid or expired session");
     };
     if config.rave_admin_require_2fa {
+        let server_db = req.extensions().get::<Arc<db::server::ServerDb>>().cloned();
+        let trusted_oidc = match oidc_admin_two_step_trusted(&session, server_db.as_deref()).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(error = %e, "Admin: could not read OIDC provider trust");
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "Try again later");
+            }
+        };
         let passkey_only = match two_step_state(&db_pool_manager, &session.user_hash).await {
             Ok((_, passkey_only)) => passkey_only,
             Err(e) => {
@@ -214,7 +278,7 @@ pub async fn require_two_step_session(req: Request, next: Next) -> Response {
                 return json_error(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "Try again later");
             }
         };
-        if !session.auth_method.is_two_step(passkey_only) {
+        if !trusted_oidc && !session.went_through_two_step(passkey_only) {
             return json_error(
                 StatusCode::UNAUTHORIZED,
                 codes::REAUTH_REQUIRED,
@@ -229,8 +293,12 @@ pub async fn require_two_step_session(req: Request, next: Next) -> Response {
 /// again within [`REAUTH_TTL`]: the admin routes, and in Settings → Security
 /// every change to sign-in (enrolling or removing a factor, passkey-only).
 pub async fn require_recent_auth(req: Request, next: Next) -> Response {
+    #[cfg(test)]
+    if crate::routes::probe::passes(&req, "recent_auth") {
+        return next.run(req).await;
+    }
     let fresh = match (req.extensions().get::<Arc<AdminState>>(), req.extensions().get::<SessionState>()) {
-        (Some(state), Some(session)) => state.recently_authenticated(&session.account_id),
+        (Some(state), Some(session)) => state.session_recently_authenticated(session),
         _ => false,
     };
     if !fresh {
@@ -394,10 +462,17 @@ pub(crate) async fn verify_reauth(
 /// that showed the password and a second factor now counts as one that went
 /// through two-step verification, whatever it signed in with (the password
 /// alone, or a passwordless passkey, which is not two-step unless
-/// passkey-only sign-in is on).
+/// passkey-only sign-in is on). An OIDC session stays `Oidc` and records the
+/// local factor step-up separately, so its sealed mailbox marker, link and
+/// provider checks and SSO restrictions keep applying.
 pub(crate) fn stamp_reauth(services: &AppServices, session: &SessionState, method: AuthMethod) -> Response {
     services.admin.stamp(&session.account_id, Instant::now());
-    if method.is_two_step(false) && !session.auth_method.is_two_step(false) {
+    let fresh_two_step = method.is_two_step(false);
+    if session.auth_method == AuthMethod::Oidc {
+        if fresh_two_step {
+            services.store.set_local_step_up(&session.account_id, method);
+        }
+    } else if fresh_two_step && !session.auth_method.is_two_step(false) {
         services.store.set_auth_method(&session.account_id, method);
     }
     (StatusCode::OK, Json(serde_json::json!({ "status": "ok", "validSeconds": REAUTH_TTL.as_secs() }))).into_response()
@@ -451,6 +526,16 @@ pub struct AdminUser {
     /// Two-step verification (TOTP, a second-factor or a passwordless
     /// passkey) enrolled; `None` when it could not be read.
     two_step: Option<bool>,
+    /// Bytes of their Files (every version and the trash; part of
+    /// `data_bytes`); `None` when Files are off or it could not be read.
+    files_bytes: Option<u64>,
+    /// The Files quota an administrator set for them (MB); `None`: the
+    /// server's (`filesQuotaMb` of the list).
+    files_quota_mb: Option<u64>,
+    /// How many single sign-on providers the account is linked to.
+    sso_links: usize,
+    /// An SSO invitation for this login is waiting to be accepted.
+    invite_pending: bool,
 }
 
 fn helper_timeout(config: &AppConfig) -> Duration {
@@ -480,22 +565,23 @@ pub(crate) async fn directory(config: &AppConfig, input: serde_json::Value) -> R
 /// enrolled (`db::mfa::has_two_step`), read
 /// from their database opened read-only (no pool, no migration, nothing
 /// created). `None` where it cannot be read.
-fn user_stats(data_dir: &str, user_hash: &str) -> (Option<u64>, Option<bool>) {
+fn user_stats(data_dir: &str, user_hash: &str) -> (Option<u64>, Option<bool>, Option<u64>) {
     let dir = std::path::Path::new(data_dir).join(user_hash);
     if !dir.is_dir() {
-        return (None, None);
+        return (None, None, None);
     }
     let size = dir_size(&dir);
-    let two_step = rusqlite::Connection::open_with_flags(
+    let conn = rusqlite::Connection::open_with_flags(
         dir.join("db.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()
-    .and_then(|c| {
+    .ok();
+    if let Some(c) = &conn {
         let _ = c.busy_timeout(Duration::from_millis(500));
-        db::mfa::has_two_step(&c).ok()
-    });
-    (Some(size), two_step)
+    }
+    let two_step = conn.as_ref().and_then(|c| db::mfa::has_two_step(c).ok());
+    let files = conn.as_ref().and_then(|c| crate::files::db::usage(c).ok()).map(|u| u.used);
+    (Some(size), two_step, files)
 }
 
 fn dir_size(dir: &std::path::Path) -> u64 {
@@ -536,18 +622,33 @@ pub async fn list_users(services: AppServices) -> Response {
     }
     let rows = by_login;
 
+    // Shared mailboxes' owners are listed under Shared mailboxes, not here.
+    let owners: std::collections::HashSet<String> =
+        db::server::with_server_db_as(&services.server_db, db::shared_mailboxes::list)
+            .await
+            .map(|all| all.into_iter().map(|m| m.login).collect())
+            .unwrap_or_default();
+    let quotas = server::with_server_db(&services.server_db, server::files_quotas).await.unwrap_or_default();
+    let sso_links = server::with_server_db(&services.server_db, server::count_oidc_links_by_login).await.unwrap_or_default();
+    let invite_pending: std::collections::HashSet<String> = server::with_server_db(&services.server_db, server::list_sso_invitations)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.login.to_lowercase())
+        .collect();
     let gate = services.db_pool_manager.gate().clone();
     let data_dir = config.data_dir.clone();
     let users = tokio::task::spawn_blocking(move || {
         listed
             .users
             .into_iter()
+            .filter(|u| !owners.contains(&u.username.to_lowercase()))
             .map(|u| {
                 let login = u.username.to_lowercase();
                 let row = rows.get(&login);
                 let hash = row.map(|r| r.user_hash.clone()).unwrap_or_else(|| config.user_hash(&login));
                 // A directory being deleted is not opened.
-                let (data_bytes, two_step) = if gate.is_deleted(&hash) { (None, None) } else { user_stats(&data_dir, &hash) };
+                let (data_bytes, two_step, files_bytes) = if gate.is_deleted(&hash) { (None, None, None) } else { user_stats(&data_dir, &hash) };
                 AdminUser {
                     is_admin: config.is_admin(&login),
                     disabled: u.disabled || row.is_some_and(|r| r.disabled_at.is_some()),
@@ -560,6 +661,10 @@ pub async fn list_users(services: AppServices) -> Response {
                     purge_at: row.and_then(|r| r.deletion_pending_at).map(|at| deletion::purge_at(&config, at)),
                     data_bytes,
                     two_step,
+                    files_bytes: files_bytes.filter(|_| config.files_enabled),
+                    files_quota_mb: quotas.get(&login).copied(),
+                    sso_links: sso_links.get(&login).copied().unwrap_or(0),
+                    invite_pending: invite_pending.contains(&login),
                     login,
                 }
             })
@@ -567,11 +672,24 @@ pub async fn list_users(services: AppServices) -> Response {
     })
     .await
     .unwrap_or_default();
+    let sso_only = super::oidc::policy::active(&services.config, &services.server_db).await.unwrap_or(false);
+    let invite_providers: Vec<serde_json::Value> = super::oidc::invite_providers(&services)
+        .await
+        .into_iter()
+        .map(|p| serde_json::json!({ "id": p.id, "displayName": p.display_name }))
+        .collect();
+    let invite_available = !invite_providers.is_empty();
     let body = serde_json::json!({
         "users": users,
+        "ssoOnly": sso_only,
+        "inviteAvailable": invite_available,
+        "inviteProviders": invite_providers,
         // Export and deletion need the doveadm API.
         "mailAccess": Doveadm::from_config(&services.config).is_some(),
         "deleteGraceDays": services.config.user_delete_grace_days,
+        // Files (FILES_ENABLED) and the quota of users without their own (MB, 0: none).
+        "filesEnabled": services.config.files_enabled,
+        "filesQuotaMb": services.config.files_quota_mb,
     });
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -589,7 +707,7 @@ pub(crate) async fn log_action(services: &AppServices, admin: &str, action: &'st
     log_action_detail(services, admin, action, target, None).await;
 }
 
-async fn log_action_detail(services: &AppServices, admin: &str, action: &'static str, target: &str, detail: Option<String>) {
+pub(crate) async fn log_action_detail(services: &AppServices, admin: &str, action: &'static str, target: &str, detail: Option<String>) {
     let (admin, target) = (admin.to_string(), target.to_string());
     let now = chrono::Utc::now().timestamp();
     let logged = server::with_server_db(&services.server_db, move |c| {
@@ -611,8 +729,20 @@ pub(crate) fn clean_login(raw: &str) -> Result<String, Box<Response>> {
     Ok(login)
 }
 
+/// Not on a shared mailbox's owner (Administration → Shared mailboxes manages it).
+async fn check_not_shared(services: &AppServices, login: &str) -> Result<(), Box<Response>> {
+    match crate::routes::auth::is_shared_mailbox(services, login).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Box::new(json_error(StatusCode::NOT_FOUND, codes::USER_NOT_FOUND, "No such user"))),
+        Err(e) => {
+            tracing::error!(error = %e, "Admin: could not read the server database");
+            Err(Box::new(json_error(StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "Try again later")))
+        }
+    }
+}
+
 /// Not on oneself or another administrator (the command line can).
-fn check_target(config: &AppConfig, session: &SessionState, login: &str) -> Result<(), Box<Response>> {
+pub(crate) fn check_target(config: &AppConfig, session: &SessionState, login: &str) -> Result<(), Box<Response>> {
     if login == session.email.trim().to_lowercase() || config.is_admin(login) {
         return Err(Box::new(json_error(
             StatusCode::FORBIDDEN,
@@ -629,17 +759,18 @@ fn rate_limited() -> Response {
 
 /// The user's data directories: the one LOGIN_CASE gives first, then those
 /// of other spellings the server database has seen.
-async fn user_hashes(services: &AppServices, login: &str) -> Vec<String> {
+pub(crate) async fn user_hashes(services: &AppServices, login: &str) -> Vec<String> {
+    hashes_of(&services.config, &services.server_db, login).await
+}
+
+/// [`user_hashes`] with only the configuration and the server database.
+pub(crate) async fn hashes_of(config: &crate::config::AppConfig, server_db: &server::ServerDb, login: &str) -> Vec<String> {
     let l = login.to_string();
-    let known = server::with_server_db(&services.server_db, move |c| server::hashes_for_login(c, &l))
-        .await
-        .unwrap_or_default();
+    let known = server::with_server_db(server_db, move |c| server::hashes_for_login(c, &l)).await.unwrap_or_default();
     // Every directory on disk that could be the login's (another spelling's
     // too), so deleting the user leaves none for a later user of the login.
-    let on_disk = crate::users::login_case::existing_dirs(&services.config, &services.server_db, login)
-        .await
-        .unwrap_or_default();
-    let mut hashes = vec![services.config.user_hash(login)];
+    let on_disk = crate::users::login_case::existing_dirs(config, server_db, login).await.unwrap_or_default();
+    let mut hashes = vec![config.user_hash(login)];
     for h in known.into_iter().chain(on_disk) {
         if !hashes.contains(&h) {
             hashes.push(h);
@@ -713,8 +844,19 @@ pub async fn reset_password(
         Ok(l) => l,
         Err(r) => return *r,
     };
+    if let Err(r) = check_not_shared(&services, &login).await {
+        return *r;
+    }
     if let Err(r) = check_target(&services.config, &session, &login) {
         return *r;
+    }
+    match super::oidc::policy::active(&services.config, &services.server_db).await {
+        Ok(true) => return super::oidc::policy::sso_required_response(),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "Could not read the SSO-only policy");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred");
+        }
     }
     if !state.take(&session.email) {
         return rate_limited();
@@ -730,7 +872,13 @@ pub async fn reset_password(
     }
     services.db_pool_manager.flags().set_must_change(&login, true);
     sign_out_user(&services, &login).await;
-    log_action(&services, &session.email, "reset_password", &login).await;
+    // Whoever made the reset necessary may have linked their own provider
+    // account: the links go with the password.
+    let sso = match remove_sso_links(&services, &login).await {
+        Ok(n) => n,
+        Err(r) => return *r,
+    };
+    log_action_detail(&services, &session.email, "reset_password", &login, Some(format!("sso_links={sso}"))).await;
     tracing::info!(admin = %session.email, user = %login, "Administrator reset a password");
     one_time_response(StatusCode::OK, &login, &password)
 }
@@ -763,6 +911,9 @@ pub async fn reset_two_step(
         Ok(l) => l,
         Err(r) => return *r,
     };
+    if let Err(r) = check_not_shared(&services, &login).await {
+        return *r;
+    }
     if let Err(r) = check_target(&services.config, &session, &login) {
         return *r;
     }
@@ -796,13 +947,19 @@ pub async fn reset_two_step(
             }
         }
     }
+    // SSO links are a sign-in method too: removed with the factors, and
+    // their sessions signed out even when the others are kept.
+    let sso = match remove_sso_links(&services, &login).await {
+        Ok(n) => n,
+        Err(r) => return *r,
+    };
     // After the reset: signing out closes the user's databases.
     if !keep_sessions {
         sign_out_user(&services, &login).await;
     }
     let detail = format!(
-        "totp={} second_factor_passkeys={} passkeys={} signed_out={}",
-        removed.totp, removed.second_factor_keys, removed.passkeys, !keep_sessions
+        "totp={} second_factor_passkeys={} passkeys={} sso_links={} signed_out={}",
+        removed.totp, removed.second_factor_keys, removed.passkeys, sso, !keep_sessions
     );
     log_action_detail(&services, &session.email, "reset_two_step", &login, Some(detail)).await;
     tracing::info!(admin = %session.email, user = %login, signed_out = !keep_sessions, "Administrator reset two-step verification");
@@ -813,10 +970,63 @@ pub async fn reset_two_step(
             "totp": removed.totp,
             "secondFactorPasskeys": removed.second_factor_keys,
             "passkeys": removed.passkeys,
+            "ssoLinks": sso,
             "signedOut": !keep_sessions,
         })),
     )
         .into_response()
+}
+
+/// Remove all of a login's SSO links and sessions; how many providers.
+async fn remove_sso_links(services: &AppServices, login: &str) -> Result<usize, Box<Response>> {
+    super::oidc::remove_user_links(services, login, None).await.map(|r| r.len()).map_err(|e| {
+        tracing::error!(error = %e, user = %login, "Could not remove the user's SSO links");
+        Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred"))
+    })
+}
+
+/// `GET /api/admin/users/{login}/sso-links`: the single sign-on providers
+/// the account is linked to (provider, its name, the provider account's email).
+pub async fn list_sso_links(services: AppServices, Path(login): Path<String>) -> Response {
+    let login = match clean_login(&login) {
+        Ok(l) => l,
+        Err(r) => return *r,
+    };
+    match super::oidc::user_links(&services, &login).await {
+        Ok(links) => (StatusCode::OK, Json(serde_json::json!({ "links": links }))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "Could not read the user's SSO links");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred")
+        }
+    }
+}
+
+/// `DELETE /api/admin/users/{login}/sso-links/{provider}`: remove one link,
+/// sign out the sessions made through it and revoke its refresh token.
+pub async fn remove_sso_link(
+    Extension(session): Extension<SessionState>,
+    services: AppServices,
+    Path((login, provider)): Path<(String, String)>,
+) -> Response {
+    let login = match clean_login(&login) {
+        Ok(l) => l,
+        Err(r) => return *r,
+    };
+    if let Err(r) = check_target(&services.config, &session, &login) {
+        return *r;
+    }
+    let removed = match super::oidc::remove_user_links(&services, &login, Some(&provider)).await {
+        Ok(r) => !r.is_empty(),
+        Err(e) => {
+            tracing::error!(error = %e, user = %login, "Could not remove the user's SSO link");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred");
+        }
+    };
+    if removed {
+        log_action_detail(&services, &session.email, "remove_sso_link", &login, Some(format!("provider={provider}"))).await;
+        tracing::info!(admin = %session.email, user = %login, provider = %provider, "Administrator removed an SSO link");
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "removed": removed }))).into_response()
 }
 
 /// `POST /api/admin/users/{login}/disable`: no sign-in, signed out
@@ -830,6 +1040,9 @@ pub async fn disable_user(
         Ok(l) => l,
         Err(r) => return *r,
     };
+    if let Err(r) = check_not_shared(&services, &login).await {
+        return *r;
+    }
     if let Err(r) = check_target(&services.config, &session, &login) {
         return *r;
     }
@@ -840,8 +1053,18 @@ pub async fn disable_user(
     if let Err(e) = server::with_server_db(&services.server_db, move |c| server::set_disabled(c, &l, &hash, Some(now))).await {
         tracing::error!(error = %e, "Could not record the disabled user in the server database");
     }
+    let l = login.clone();
+    if let Err(e) = server::with_server_db(&services.server_db, move |c| {
+        server::revoke_sso_invitations_for_login(c, &l, now)
+    })
+    .await
+    {
+        tracing::warn!(error = %e, "Could not revoke the disabled user's pending SSO invitations");
+    }
     services.db_pool_manager.flags().set_disabled(&login, true);
     sign_out_user(&services, &login).await;
+    // No longer a member of any shared mailbox (re-enabling does not bring that back).
+    crate::shared_mailbox::remove_memberships(&crate::shared_mailbox::Ctx::from_app(&services), &login).await;
     log_action(&services, &session.email, "disable_user", &login).await;
     tracing::info!(admin = %session.email, user = %login, "Administrator disabled a user");
     (StatusCode::OK, Json(serde_json::json!({ "status": "disabled" }))).into_response()
@@ -857,6 +1080,9 @@ pub async fn enable_user(
         Ok(l) => l,
         Err(r) => return *r,
     };
+    if let Err(r) = check_not_shared(&services, &login).await {
+        return *r;
+    }
     if let Err(e) = directory(&services.config, serde_json::json!({ "op": "enable", "username": login })).await {
         return directory_error(e);
     }
@@ -868,6 +1094,40 @@ pub async fn enable_user(
     log_action(&services, &session.email, "enable_user", &login).await;
     tracing::info!(admin = %session.email, user = %login, "Administrator enabled a user");
     (StatusCode::OK, Json(serde_json::json!({ "status": "enabled" }))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesQuotaBody {
+    /// MB (0: no limit); `null` or absent: the server's `FILES_QUOTA_MB`.
+    #[serde(default)]
+    quota_mb: Option<u64>,
+}
+
+/// `PUT /api/admin/users/{login}/files-quota`: the user's own Files quota,
+/// or back to the server's. Files already stored stay; new ones are refused
+/// while the user is over it.
+pub async fn set_files_quota(
+    Extension(session): Extension<SessionState>,
+    services: AppServices,
+    Path(login): Path<String>,
+    Json(body): Json<FilesQuotaBody>,
+) -> Response {
+    let login = match clean_login(&login) {
+        Ok(l) => l,
+        Err(r) => return *r,
+    };
+    let (l, hash, mb) = (login.clone(), services.config.user_hash(&login), body.quota_mb);
+    if let Err(e) = server::with_server_db(&services.server_db, move |c| server::set_files_quota(c, &l, &hash, mb)).await {
+        tracing::error!(error = %e, "Could not record the Files quota");
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred");
+    }
+    let detail = match mb {
+        Some(mb) => format!("{mb} MB"),
+        None => "server default".to_string(),
+    };
+    log_action_detail(&services, &session.email, "set_files_quota", &login, Some(detail)).await;
+    (StatusCode::OK, Json(serde_json::json!({ "quotaMb": mb }))).into_response()
 }
 
 /// The doveadm API, or why export and deletion are not offered.
@@ -915,10 +1175,25 @@ pub async fn start_export(
     let gate = services.db_pool_manager.gate().clone();
     let hashes: Vec<String> =
         user_hashes(&services, &login).await.into_iter().filter(|h| !gate.is_deleted(h)).collect();
-    let plan = match ExportPlan::gather(&doveadm, &login, &services.config.data_dir, &hashes).await {
+    // The usage counts still in memory go into the copied database too.
+    for h in &hashes {
+        crate::internal_stats::flush_user(&services.db_pool_manager, h).await;
+    }
+    let mut plan = match ExportPlan::gather(&doveadm, &login, &services.config.data_dir, services.config.files_dir(), &hashes).await {
         Ok(p) => p,
         Err(e) => return doveadm_error(e),
     };
+    // Calendars shared with the user: named in the manifest, never copied.
+    let member_of = hashes.clone();
+    plan.calendar_memberships = crate::db::server::with_server_db(&services.server_db, move |c| {
+        let mut all = Vec::new();
+        for h in &member_of {
+            all.extend(crate::calendar::sharing::memberships(c, h)?);
+        }
+        Ok(all)
+    })
+    .await
+    .unwrap_or_default();
     let file_name = plan.file_name();
     let token = state.add_ticket(&session.account_id, plan);
     (StatusCode::OK, Json(serde_json::json!({ "token": token, "fileName": file_name }))).into_response()
@@ -991,6 +1266,9 @@ pub async fn delete_user(
         Ok(l) => l,
         Err(r) => return *r,
     };
+    if let Err(r) = check_not_shared(&services, &login).await {
+        return *r;
+    }
     if let Err(r) = check_target(&services.config, &session, &login).and_then(|_| check_confirm(&login, &body)) {
         return *r;
     }
@@ -1006,25 +1284,15 @@ pub async fn delete_user(
     if !state.take(&session.email) {
         return rate_limited();
     }
-    if let Err(e) = directory(&services.config, serde_json::json!({ "op": "disable", "username": login })).await {
-        return directory_error(e);
-    }
-    let (l, hash, now) = (login.clone(), services.config.user_hash(&login), chrono::Utc::now().timestamp());
-    if let Err(e) = server::with_server_db(&services.server_db, move |c| server::mark_deletion(c, &l, &hash, now)).await {
-        // Sign-in is off in the directory; without the mark there is no purge.
-        tracing::error!(error = %e, "Could not mark the user for deletion");
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred");
-    }
-    services.db_pool_manager.flags().set_disabled(&login, true);
-    // The first-run page's administrator, deleted: never one again by that
-    // login (someone else may get it later).
-    crate::routes::setup::forget_admin(&services.config, &login);
-    let ctx = UserServices::from_app(&services);
-    for hash in user_hashes(&services, &login).await {
-        if let Err(e) = delete_user_data(&ctx, &hash).await {
-            tracing::error!(error = %e, "Could not remove a deleted user's Rave data");
+    let now = match deletion::begin(&services, &login).await {
+        Ok(now) => now,
+        Err(deletion::BeginError::Directory(e)) => return directory_error(e),
+        Err(deletion::BeginError::Mark(e)) => {
+            tracing::error!(error = %e, "Could not mark the user for deletion");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred");
         }
-    }
+    };
+    crate::shared_mailbox::remove_memberships(&crate::shared_mailbox::Ctx::from_app(&services), &login).await;
     let purge_at = deletion::purge_at(&services.config, now);
     let detail = format!("mail kept until {}", chrono::DateTime::from_timestamp(purge_at, 0).unwrap_or_default().format("%Y-%m-%d"));
     log_action_detail(&services, &session.email, "delete_user", &login, Some(detail)).await;
@@ -1045,6 +1313,9 @@ pub async fn restore_user(
         Ok(l) => l,
         Err(r) => return *r,
     };
+    if let Err(r) = check_not_shared(&services, &login).await {
+        return *r;
+    }
     match pending_since(&services, &login).await {
         Ok(Some(_)) => {}
         Ok(None) => return json_error(StatusCode::CONFLICT, codes::NOT_PENDING, "This user is not waiting for deletion"),
@@ -1115,6 +1386,78 @@ pub async fn admin_log(services: AppServices, Query(q): Query<LogQuery>) -> Resp
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "An internal error occurred")
         }
     }
+}
+
+
+/// The routes below `/api/admin` (`routes::registry`; `create_router` nests
+/// them there): CSRF -> auth_guard -> RAVE_ADMINS -> two-step session ->
+/// recent re-auth. Re-authentication checks a password over IMAP: limited
+/// per IP as login.
+pub(crate) fn routes(limits: &crate::routes::RateLimits) -> crate::routes::Routes {
+    use std::time::Duration;
+
+    use axum::middleware;
+    use axum::routing::{delete, get, post, put};
+    use tower_governor::GovernorLayer;
+
+    use super::oidc;
+    use crate::routes::Routes;
+
+    let admin_reauth = Routes::new()
+        .route("/reauth", post(reauth))
+        .demo_hidden()
+        .layer(middleware::from_fn(admin_guard))
+        .authed()
+        .layer(GovernorLayer::new(limits.config(Duration::from_secs(12), 5)));
+    Routes::new()
+        .route("/users", get(list_users).post(add_user))
+        .demo_hidden()
+        .route("/users/{login}/reset-password", post(reset_password))
+        .demo_hidden()
+        .route("/users/{login}/reset-two-step", post(reset_two_step))
+        .demo_hidden()
+        .route("/users/{login}/disable", post(disable_user))
+        .demo_hidden()
+        .route("/users/{login}/enable", post(enable_user))
+        .demo_hidden()
+        .route("/users/{login}/files-quota", put(set_files_quota))
+        .demo_hidden()
+        .route("/users/{login}/sso-links", get(list_sso_links))
+        .demo_hidden()
+        .route("/users/{login}/sso-links/{provider}", delete(remove_sso_link))
+        .demo_hidden()
+        .route("/users/{login}/export", post(start_export))
+        .demo_hidden()
+        .route("/users/{login}/delete", post(delete_user))
+        .demo_hidden()
+        .route("/users/{login}/restore", post(restore_user))
+        .demo_hidden()
+        .route("/users/{login}/purge", post(purge_user))
+        .demo_hidden()
+        // A plain link (the download goes straight to disk), so no CSRF
+        // header: the one-time ticket from `start_export` stands in for it.
+        .route("/exports/{token}", get(download_export))
+        .demo_hidden()
+        .route("/log", get(admin_log))
+        .demo_hidden()
+        .route("/sso/providers", get(oidc::admin_list).post(oidc::admin_create))
+        .demo_hidden()
+        .route("/sso/providers/{id}", put(oidc::admin_update).delete(oidc::admin_delete))
+        .demo_hidden()
+        .merge(super::shared_mailboxes::admin_routes())
+        .route("/sso/policy", get(oidc::get_policy).put(oidc::put_policy))
+        .demo_hidden()
+        .route("/invitations", get(oidc::admin_list_invitations).post(oidc::admin_create_invitation))
+        .demo_hidden()
+        .route("/invitations/{id}/resend", post(oidc::admin_resend_invitation))
+        .demo_hidden()
+        .route("/invitations/{id}", delete(oidc::admin_revoke_invitation))
+        .demo_hidden()
+        .layer(middleware::from_fn(require_recent_auth))
+        .layer(middleware::from_fn(require_two_step_session))
+        .layer(middleware::from_fn(admin_guard))
+        .authed()
+        .merge(admin_reauth)
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
 "use client";
 
-import { ZoomableImage } from "@/components/shared/ZoomableImage";
-import { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from "react";
+import { ImagePreview, type ImageEditTarget } from "@/components/shared/ImagePreview";
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from "react";
 import { isTypingTarget } from "@/lib/shortcuts/engine";
-import { Dialog } from "radix-ui";
-import { AnimatePresence } from "framer-motion";
+import { Dialog, DialogClose, DialogTitle } from "@/components/ui/Dialog";
 import {
   Paperclip,
   X,
@@ -21,14 +20,27 @@ import {
   Mail,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { createFadeSlideVariants, createScaleFadeVariants } from "@/lib/motion/variants";
-import { AnimatedDiv } from "@/lib/motion/AnimatedDiv";
-import { useUiStore } from "@/stores/useUiStore";
 import { formatFileSize } from "./utils";
 import { useTranslations } from "@/lib/i18n";
 import { IcsPreview } from "./IcsPreview";
 import type { Attachment } from "@/types/message";
 import { officeKind } from "@/lib/officeTypes";
+import { usePlayableVideo, useVideoAspect } from "@/hooks/usePlayableVideo";
+
+/** HEIC/HEIF (iPhone photos), by type or name: only Safari shows them, so the server converts them to JPEG (capability `heic_preview`). */
+export function isHeic(contentType: string, filename?: string | null): boolean {
+  return /^image\/hei[cf](-sequence)?$/i.test(contentType.split(";")[0].trim()) || (!!filename && /\.(heic|heif|hif)$/i.test(filename));
+}
+
+/** Photoshop files (PSD, PSB), by type or name: no browser shows them, so the server converts their composite image to JPEG (capability `psd_preview`, every build). */
+export function isPsd(contentType: string, filename?: string | null): boolean {
+  return /^image\/(vnd\.adobe\.photoshop|x-photoshop|psd)$/i.test(contentType.split(";")[0].trim()) || (!!filename && /\.(psd|psb|psdt)$/i.test(filename));
+}
+
+/** JPEG 2000 (JP2, J2K), by type or name: browsers no longer show it, so the server converts it to JPEG (capability `jp2_preview`, every build). */
+export function isJp2(contentType: string, filename?: string | null): boolean {
+  return /^image\/(jp2|jpx|j2c|x-jp2)$/i.test(contentType.split(";")[0].trim()) || (!!filename && /\.(jp2|jpf|jpx|j2k|j2c|jpc)$/i.test(filename));
+}
 
 // pdf.js is large: its chunk is only fetched when a PDF is opened.
 const PdfPreview = lazy(() => import("./PdfPreview"));
@@ -107,16 +119,56 @@ function ThumbnailIcon({ contentType, filename }: { contentType: string; filenam
   return <File className="size-6 text-muted-foreground" />;
 }
 
+/** A text file is shown up to this much (a log of gigabytes would take the tab with it). */
+export const TEXT_PREVIEW_BYTES = 1024 * 1024;
+/** Pictures larger than this are offered as a download, not decoded here. */
+export const IMAGE_PREVIEW_BYTES = 50 * 1024 * 1024;
+/** The strip shows pictures as thumbnails this near the one open, and this small… */
+const THUMB_WINDOW = 10;
+const THUMB_BYTES = 8 * 1024 * 1024;
+/** …the others as an icon, so a folder of photos is not all loaded at once. */
+function thumbnailShown(thumb: Attachment, i: number, index: number): boolean {
+  // A HEIC, PSD or JPEG 2000 picture would need converting on the server: an icon.
+  return thumb.content_type.startsWith("image/") && !isHeic(thumb.content_type, thumb.filename) && !isPsd(thumb.content_type, thumb.filename) && !isJp2(thumb.content_type, thumb.filename) && Math.abs(i - index) <= THUMB_WINDOW && thumb.size <= THUMB_BYTES;
+}
+
+/** The start of `url` as text, at most `max` bytes, and whether there was more. */
+export async function readTextStart(url: string, max: number, signal?: AbortSignal): Promise<{ text: string; cut: boolean }> {
+  const r = await fetch(url, { signal });
+  if (!r.ok) throw new Error(String(r.status));
+  const reader = r.body?.getReader();
+  if (!reader) {
+    const all = await r.text();
+    return { text: all.slice(0, max), cut: all.length > max };
+  }
+  const decoder = new TextDecoder();
+  let text = "";
+  let read = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return { text: text + decoder.decode(), cut: false };
+    const room = max - read;
+    if (value.length > room) {
+      text += decoder.decode(value.subarray(0, room), { stream: true });
+      void reader.cancel();
+      return { text, cut: true };
+    }
+    read += value.length;
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
 function TextPreview({ url }: { url: string }) {
-  const [text, setText] = useState<string | null>(null);
+  const [text, setText] = useState<{ text: string; cut: boolean } | null>(null);
   const [error, setError] = useState(false);
   const t = useTranslations("reader.attachments");
 
   useEffect(() => {
-    fetch(url)
-      .then((r) => r.text())
+    const abort = new AbortController();
+    readTextStart(url, TEXT_PREVIEW_BYTES, abort.signal)
       .then(setText)
-      .catch(() => setError(true));
+      .catch(() => !abort.signal.aborted && setError(true));
+    return () => abort.abort();
   }, [url]);
 
   if (error) return <p className="text-sm text-muted-foreground">{t("previewFailed")}</p>;
@@ -124,9 +176,16 @@ function TextPreview({ url }: { url: string }) {
 
   // React renders {text} as a text node - no HTML escaping needed, no XSS risk.
   return (
-    <pre data-preview-scroll="" className="h-full w-full overflow-auto rounded-md bg-muted p-4 font-mono text-xs leading-relaxed text-foreground">
-      {text}
-    </pre>
+    <div className="flex h-full w-full flex-col gap-2">
+      {text.cut && (
+        <p className="shrink-0 text-sm text-muted-foreground" data-testid="text-preview-cut">
+          {t("textCut", { size: formatFileSize(TEXT_PREVIEW_BYTES) })}
+        </p>
+      )}
+      <pre data-preview-scroll="" className="min-h-0 w-full flex-1 overflow-auto rounded-md bg-muted p-4 font-mono text-xs leading-relaxed text-foreground">
+        {text.text}
+      </pre>
+    </div>
   );
 }
 
@@ -148,6 +207,55 @@ function DownloadFallback({ url, filename, message }: { url: string; filename: s
   );
 }
 
+/**
+ * A video: the file itself, else (a phone's HEVC, often 10-bit HDR, that this browser cannot
+ * decode) the server's H.264 of it when `converted` is given, else the download. With `poster`
+ * (the server's thumbnail of it) a picture shows before Play, and its shape sizes the player to
+ * the space there is from the start, so nothing jumps on Play or on the switch to the conversion.
+ * Nothing loads before Play.
+ */
+function VideoPreview({ url, converted, poster, filename }: { url: string; converted: string | null; poster: string | null; filename: string | null | undefined }) {
+  const t = useTranslations("reader.attachments");
+  const video = usePlayableVideo(converted);
+  const aspect = useVideoAspect(null, poster);
+  if (video.stage === "unplayable" || video.stage === "broken") {
+    return <DownloadFallback url={url} filename={filename} message={t(video.stage === "unplayable" ? "videoUnplayable" : "previewFailed")} />;
+  }
+  const ratio = aspect.ratio;
+  return (
+    // A size container: the player is as large as fits it at the video's shape.
+    <div className="relative flex size-full items-center justify-center [container-type:size]" data-testid="attachment-video-box">
+      <video
+        key={video.isConverted ? "converted" : "original"}
+        src={video.isConverted && converted ? converted : url}
+        poster={poster ?? undefined}
+        controls
+        // Nothing is loaded while the user only looks (browsing the previewer would otherwise
+        // start conversions): the conversion is asked for once Play fails on the original.
+        preload={video.preload}
+        autoPlay={video.autoPlay}
+        onPlay={video.onPlay}
+        onError={video.onError}
+        onLoadedMetadata={(e) => {
+          aspect.onLoadedMetadata(e);
+          video.onLoadedMetadata(e);
+        }}
+        onLoadedData={video.onReady}
+        // As wide as fits at that shape: the box's width, or its height times the ratio.
+        className={cn("rounded-md", ratio ? "w-[min(100cqw,calc(var(--video-ratio)*100cqh))]" : "max-h-full max-w-full")}
+        style={ratio ? ({ aspectRatio: String(ratio), "--video-ratio": String(ratio) } as React.CSSProperties) : undefined}
+        data-testid="attachment-video"
+        data-converted={video.isConverted ? "1" : undefined}
+      />
+      {video.converting && (
+        <p className="pointer-events-none absolute inset-x-0 bottom-2 text-center text-sm text-muted-foreground" role="status">
+          {t("videoConverting")}
+        </p>
+      )}
+    </div>
+  );
+}
+
 interface AttachmentPreviewerProps {
   attachments: Attachment[];
   baseUrl: string;
@@ -161,6 +269,33 @@ interface AttachmentPreviewerProps {
    * message are in this browser only (blob: URLs).
    */
   urlOf?: (att: Attachment) => string;
+  /**
+   * Where a file's office preview (PDF) is, with `urlOf` (Files): office
+   * files are converted then too.
+   */
+  officeUrlOf?: (att: Attachment) => string;
+  /** The server converts HEIC pictures to JPEG (capability `heic_preview`). */
+  heicPreview?: boolean;
+  /** Where a HEIC or PSD picture's JPEG preview is, with `urlOf` (Files). */
+  heicUrlOf?: (att: Attachment) => string;
+  /** The server converts videos browsers cannot play to H.264 (capability `video_transcode`). */
+  videoTranscode?: boolean;
+  /**
+   * Where a video's H.264 conversion is (for a video this browser cannot play), with `urlOf`
+   * (Files, chat files); without `urlOf` it is the attachment's `/video.mp4`.
+   */
+  videoUrlOf?: (att: Attachment) => string;
+  /** The server makes thumbnails of videos (capability `video_thumbs`): a mail attachment's is its poster. */
+  videoThumbs?: boolean;
+  /**
+   * A video's poster (its thumbnail), with `urlOf` (Files, chat files); null for none. Without
+   * `urlOf` it is the attachment's `/thumb` where the server makes video thumbnails.
+   */
+  posterUrlOf?: (att: Attachment) => string | null;
+  /** More buttons in the header for the file shown (Save to Files). */
+  actions?: (att: Attachment) => React.ReactNode;
+  /** Quick edits of a picture (#107): where Save goes, or null for none. */
+  imageEdit?: (att: Attachment) => ImageEditTarget | null;
 }
 
 export function AttachmentPreviewer({
@@ -171,11 +306,19 @@ export function AttachmentPreviewer({
   onClose,
   officePreview = false,
   urlOf,
+  officeUrlOf,
+  heicPreview = false,
+  heicUrlOf,
+  videoTranscode = false,
+  videoUrlOf,
+  videoThumbs = false,
+  posterUrlOf,
+  actions,
+  imageEdit,
 }: AttachmentPreviewerProps) {
-  const effectiveAnimationMode = useUiStore((s) => s.effectiveAnimationMode);
-  const overlayMotionProps = useMemo(() => createFadeSlideVariants(effectiveAnimationMode, "y"), [effectiveAnimationMode]);
-  const contentMotionProps = useMemo(() => createScaleFadeVariants(effectiveAnimationMode), [effectiveAnimationMode]);
   const [index, setIndex] = useState(initialIndex);
+  // A picture being edited keeps the preview on it.
+  const [editing, setEditing] = useState(false);
   const t = useTranslations("reader.attachments");
   const tc = useTranslations("common");
   const att = attachments[index];
@@ -188,16 +331,39 @@ export function AttachmentPreviewer({
   const url = buildUrl(att.id);
   // Office files are converted to PDF by the server and shown like PDFs
   // (not files only this browser has).
-  const asOffice = !urlOf && officePreview && officeKind(att.content_type, att.filename) !== null;
+  const asOffice = (!urlOf || !!officeUrlOf) && officePreview && officeKind(att.content_type, att.filename) !== null;
   const asPdf = asOffice || isPdfType(att.content_type);
+  // HEIC, PSD and JPEG 2000 pictures as JPEG from the server (not files
+  // only this browser has). The server reads only a PSD's composite: no size
+  // limit here.
+  const asPsd = (!urlOf || !!heicUrlOf) && isPsd(att.content_type, att.filename);
+  const asJp2 = (!urlOf || !!heicUrlOf) && isJp2(att.content_type, att.filename);
+  const asHeic = asPsd || asJp2 || ((!urlOf || !!heicUrlOf) && heicPreview && isHeic(att.content_type, att.filename));
+  // A video this browser cannot play, converted by the server (not files only this browser has).
+  const convertedVideo =
+    !videoTranscode || !isVideoType(att.content_type) ? null
+    : videoUrlOf ? videoUrlOf(att)
+    : urlOf ? null
+    : buildUrl(att.id, "/video.mp4");
+  // The picture a video shows before it plays (and its shape).
+  const videoPoster =
+    !isVideoType(att.content_type) ? null
+    : posterUrlOf ? posterUrlOf(att)
+    : urlOf || !videoThumbs ? null
+    : buildUrl(att.id, "/thumb");
 
-  const goPrev = useCallback(() => setIndex((i) => Math.max(0, i - 1)), [setIndex]);
+  const goPrev = useCallback(() => {
+    if (!editing) setIndex((i) => Math.max(0, i - 1));
+  }, [editing, setIndex]);
   const goNext = useCallback(
-    () => setIndex((i) => Math.min(attachments.length - 1, i + 1)),
-    [attachments.length, setIndex],
+    () => {
+      if (!editing) setIndex((i) => Math.min(attachments.length - 1, i + 1));
+    },
+    [attachments.length, editing, setIndex],
   );
 
   const [layer] = useState(() => Symbol("preview"));
+  const isTop = useCallback(() => openPreviews[openPreviews.length - 1] === layer, [layer]);
   const contentRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     openPreviews.push(layer);
@@ -231,173 +397,181 @@ export function AttachmentPreviewer({
   }, [goPrev, goNext, layer]);
 
   return (
-    <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
-      <Dialog.Portal forceMount>
-        <AnimatePresence>
-          <Dialog.Overlay key="overlay" asChild>
-            <AnimatedDiv
-              data-testid="reading-pane-attachment-overlay-transition"
-              variants={overlayMotionProps}
-              initial="initial"
-              animate="animate"
-              exit="exit"
-              className="fixed inset-0 z-50 bg-black/70"
-            />
-          </Dialog.Overlay>
-          <Dialog.Content key="content" asChild>
-            <AnimatedDiv
-              data-testid="reading-pane-attachment-content-transition"
-              // The app's shortcuts (useKeyboardShortcuts) leave the keys alone while open.
-              data-attachment-preview=""
-              ref={contentRef}
-              variants={contentMotionProps}
-              initial="initial"
-              animate="animate"
-              exit="exit"
-              className="fixed inset-4 z-50 flex flex-col rounded-xl border border-border bg-background shadow-2xl"
-            >
-          {/* Header */}
-          <div className="flex items-center justify-between border-b border-border px-4 py-3">
-            <Dialog.Title className="flex items-center gap-2 text-sm font-semibold">
-              <Paperclip className="size-4 text-muted-foreground" />
-              <span className="max-w-[400px] truncate">
-                {att.filename ?? t("attachment")}
+    <Dialog
+      onClose={onClose}
+      size="full"
+      initialFocus={false}
+      overlayClassName="bg-black/70"
+      bodyClassName="flex flex-col overflow-hidden p-0"
+      testId="reading-pane-attachment-content-transition"
+      header={
+        <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+          <DialogTitle className="flex min-w-0 items-center gap-2 text-sm font-semibold">
+            <Paperclip className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <span className="max-w-[400px] truncate">
+              {att.filename ?? t("attachment")}
+            </span>
+            <span className="shrink-0 text-xs font-normal text-muted-foreground">
+              ({formatFileSize(att.size)})
+            </span>
+            {attachments.length > 1 && (
+              <span className="shrink-0 text-xs font-normal text-muted-foreground">
+                — {t("position", { index: index + 1, total: attachments.length })}
               </span>
-              <span className="text-xs font-normal text-muted-foreground">
-                ({formatFileSize(att.size)})
-              </span>
-              {attachments.length > 1 && (
-                <span className="text-xs font-normal text-muted-foreground">
-                  — {t("position", { index: index + 1, total: attachments.length })}
-                </span>
-              )}
-            </Dialog.Title>
-            <div className="flex items-center gap-1">
-              {attachments.length > 1 && (
-                <>
-                  <button
-                    onClick={goPrev}
-                    disabled={index === 0}
-                    className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-30"
-                    title={tc("previous")}
-                  >
-                    <ChevronLeft className="size-4" />
-                  </button>
-                  <button
-                    onClick={goNext}
-                    disabled={index === attachments.length - 1}
-                    className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-30"
-                    title={tc("next")}
-                  >
-                    <ChevronRight className="size-4" />
-                  </button>
-                </>
-              )}
-              <a
-                href={url}
-                download={att.filename ?? undefined}
-                className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                title={tc("download")}
-              >
-                <Download className="size-4" />
-              </a>
-              <Dialog.Close asChild>
+            )}
+          </DialogTitle>
+          <div className="flex shrink-0 items-center gap-1">
+            {actions?.(att)}
+            {attachments.length > 1 && (
+              <>
                 <button
-                  className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                  title={tc("close")}
+                  type="button"
+                  onClick={goPrev}
+                  disabled={index === 0 || editing}
+                  className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-30"
+                  title={tc("previous")}
+                  aria-label={tc("previous")}
                 >
-                  <X className="size-4" />
+                  <ChevronLeft className="size-4" />
                 </button>
-              </Dialog.Close>
-            </div>
+                <button
+                  type="button"
+                  onClick={goNext}
+                  disabled={index === attachments.length - 1 || editing}
+                  className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-30"
+                  title={tc("next")}
+                  aria-label={tc("next")}
+                >
+                  <ChevronRight className="size-4" />
+                </button>
+              </>
+            )}
+            <a
+              href={url}
+              download={att.filename ?? undefined}
+              className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+              title={tc("download")}
+              aria-label={tc("download")}
+            >
+              <Download className="size-4" />
+            </a>
+            <DialogClose
+              className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+              title={tc("close")}
+              aria-label={tc("close")}
+            >
+              <X className="size-4" />
+            </DialogClose>
           </div>
+        </div>
+      }
+    >
+      {/* The app's shortcuts (useKeyboardShortcuts) leave the keys alone while open. */}
+      <div ref={contentRef} data-attachment-preview="" className="flex min-h-0 flex-1 flex-col">
+        {/* Thumbnail strip */}
+        {attachments.length > 1 && (
+          <div className="flex shrink-0 gap-2 overflow-x-auto border-b border-border bg-muted/30 px-4 py-2">
+            {attachments.map((thumb, i) => {
+              const thumbUrl = thumbnailShown(thumb, i, index) ? buildUrl(thumb.id) : "";
+              const isActive = i === index;
+              return (
+                <button
+                  key={`${thumb.id}-${i}`}
+                  onClick={() => setIndex(i)}
+                  disabled={editing && !isActive}
+                  className={cn(
+                    "flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-md border-2 transition-colors",
+                    isActive
+                      ? "border-primary bg-accent"
+                      : "border-transparent bg-muted hover:border-muted-foreground/30",
+                  )}
+                  title={thumb.filename ?? t("attachmentNumber", { number: i + 1 })}
+                >
+                  {thumbnailShown(thumb, i, index) ? (
+                    // eslint-disable-next-line @next/next/no-img-element -- blob URL thumbnail, not optimizable
+                    <img
+                      src={thumbUrl}
+                      alt={thumb.filename ?? ""}
+                      loading="lazy"
+                      decoding="async"
+                      className="size-full object-cover"
+                    />
+                  ) : (
+                    <ThumbnailIcon contentType={thumb.content_type} filename={thumb.filename} />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
-          {/* Thumbnail strip */}
-          {attachments.length > 1 && (
-            <div className="flex shrink-0 gap-2 overflow-x-auto border-b border-border bg-muted/30 px-4 py-2">
-              {attachments.map((thumb, i) => {
-                const thumbUrl = buildUrl(thumb.id);
-                const isActive = i === index;
-                return (
-                  <button
-                    key={`${thumb.id}-${i}`}
-                    onClick={() => setIndex(i)}
-                    className={cn(
-                      "flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-md border-2 transition-colors",
-                      isActive
-                        ? "border-primary bg-accent"
-                        : "border-transparent bg-muted hover:border-muted-foreground/30",
-                    )}
-                    title={thumb.filename ?? t("attachmentNumber", { number: i + 1 })}
-                  >
-                    {thumb.content_type.startsWith("image/") ? (
-                      // eslint-disable-next-line @next/next/no-img-element -- blob URL thumbnail, not optimizable
-                      <img
-                        src={thumbUrl}
-                        alt={thumb.filename ?? ""}
-                        className="size-full object-cover"
-                      />
-                    ) : (
-                      <ThumbnailIcon contentType={thumb.content_type} filename={thumb.filename} />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+        {/* Preview content */}
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 items-center justify-center overflow-auto",
+            asPdf || isMessageType(att.content_type) ? "p-0" : "p-4",
           )}
-
-          {/* Preview content */}
-          <div
-            className={cn(
-              "flex min-h-0 flex-1 items-center justify-center overflow-auto",
-              asPdf || isMessageType(att.content_type) ? "p-0" : "p-4",
-            )}
-          >
-            {att.content_type.startsWith("image/") ? (
-              <ZoomableImage src={url} alt={att.filename ?? t("attachment")} />
-            ) : asOffice ? (
-              <Suspense fallback={<p className="text-sm text-muted-foreground">{t("converting")}</p>}>
-                <PdfPreview
-                  key={`${url}#office`}
-                  url={buildUrl(att.id, "/preview.pdf")}
-                  loadingText={t("converting")}
-                  fallback={<DownloadFallback url={url} filename={att.filename} message={t("officeUnavailable")} />}
-                  tooLong={(pages) => <DownloadFallback url={url} filename={att.filename} message={t("pdfTooLong", { pages })} />}
-                />
-              </Suspense>
-            ) : isPdfType(att.content_type) ? (
-              <Suspense fallback={<p className="text-sm text-muted-foreground">{t("loading")}</p>}>
-                <PdfPreview
-                  key={url}
-                  url={url}
-                  fallback={<DownloadFallback url={url} filename={att.filename} message={t("pdfUnavailable")} />}
-                  tooLong={(pages) => <DownloadFallback url={url} filename={att.filename} message={t("pdfTooLong", { pages })} />}
-                />
-              </Suspense>
-            ) : isMessageType(att.content_type) ? (
-              <Suspense fallback={<p className="text-sm text-muted-foreground">{t("loading")}</p>}>
-                <MessagePreview
-                  key={url}
-                  url={url}
-                  fallback={<DownloadFallback url={url} filename={att.filename} message={t("previewFailed")} />}
-                />
-              </Suspense>
-            ) : isCalendarType(att.content_type) ? (
-              <IcsPreview url={url} filename={att.filename} />
-            ) : isTextType(att.content_type) || isPgpType(att.content_type) ? (
-              <TextPreview key={url} url={url} />
-            ) : isVideoType(att.content_type) ? (
-              <video src={url} controls className="max-h-full max-w-full rounded-md" />
-            ) : isAudioType(att.content_type) ? (
-              <audio src={url} controls className="w-full max-w-md" />
-            ) : (
-              <DownloadFallback url={url} filename={att.filename} message={t("previewUnavailable")} />
-            )}
-          </div>
-            </AnimatedDiv>
-          </Dialog.Content>
-        </AnimatePresence>
-      </Dialog.Portal>
-    </Dialog.Root>
+        >
+          {!asPsd && (asHeic || att.content_type.startsWith("image/")) && att.size > IMAGE_PREVIEW_BYTES ? (
+            <DownloadFallback url={url} filename={att.filename} message={t("tooLargeToPreview")} />
+          ) : asHeic ? (
+            <ImagePreview
+              key={`${url}#jpeg`}
+              src={heicUrlOf ? heicUrlOf(att) : buildUrl(att.id, "/preview.jpg")}
+              alt={att.filename ?? t("attachment")}
+              edit={null}
+              isTop={isTop}
+              onEditingChange={setEditing}
+            />
+          ) : att.content_type.startsWith("image/") ? (
+            <ImagePreview
+              key={url}
+              src={url}
+              alt={att.filename ?? t("attachment")}
+              edit={imageEdit?.(att) ?? null}
+              isTop={isTop}
+              onEditingChange={setEditing}
+            />
+          ) : asOffice ? (
+            <Suspense fallback={<p className="text-sm text-muted-foreground">{t("converting")}</p>}>
+              <PdfPreview
+                key={`${url}#office`}
+                url={officeUrlOf ? officeUrlOf(att) : buildUrl(att.id, "/preview.pdf")}
+                loadingText={t("converting")}
+                fallback={<DownloadFallback url={url} filename={att.filename} message={t("officeUnavailable")} />}
+                tooLong={(pages) => <DownloadFallback url={url} filename={att.filename} message={t("pdfTooLong", { pages })} />}
+              />
+            </Suspense>
+          ) : isPdfType(att.content_type) ? (
+            <Suspense fallback={<p className="text-sm text-muted-foreground">{t("loading")}</p>}>
+              <PdfPreview
+                key={url}
+                url={url}
+                fallback={<DownloadFallback url={url} filename={att.filename} message={t("pdfUnavailable")} />}
+                tooLong={(pages) => <DownloadFallback url={url} filename={att.filename} message={t("pdfTooLong", { pages })} />}
+              />
+            </Suspense>
+          ) : isMessageType(att.content_type) ? (
+            <Suspense fallback={<p className="text-sm text-muted-foreground">{t("loading")}</p>}>
+              <MessagePreview
+                key={url}
+                url={url}
+                fallback={<DownloadFallback url={url} filename={att.filename} message={t("previewFailed")} />}
+              />
+            </Suspense>
+          ) : isCalendarType(att.content_type) ? (
+            <IcsPreview url={url} filename={att.filename} />
+          ) : isTextType(att.content_type) || isPgpType(att.content_type) ? (
+            <TextPreview key={url} url={url} />
+          ) : isVideoType(att.content_type) ? (
+            <VideoPreview key={url} url={url} converted={convertedVideo} poster={videoPoster} filename={att.filename} />
+          ) : isAudioType(att.content_type) ? (
+            <audio src={url} controls className="w-full max-w-md" />
+          ) : (
+            <DownloadFallback url={url} filename={att.filename} message={t("previewUnavailable")} />
+          )}
+        </div>
+      </div>
+    </Dialog>
   );
 }

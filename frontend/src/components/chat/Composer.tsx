@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import dynamic from "next/dynamic";
 import {
   AtSign,
@@ -8,13 +8,17 @@ import {
   Camera,
   Code,
   File as FileIcon,
+  FolderOpen,
   Image as ImageIcon,
+  Images,
   Italic,
   Link as LinkIcon,
   List,
+  Loader2,
   ListOrdered,
   Mic,
   Paperclip,
+  FileCode,
   Plus,
   Quote,
   SendHorizontal,
@@ -27,9 +31,13 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useChatMemberSearch, useChatMembers, type ChatSendText } from "@/hooks/useChat";
+import { useChatMemberSearch, useChatMembers, useResolveMentions, type ChatSendText } from "@/hooks/useChat";
+import { Sheet } from "@/components/ui/Sheet";
 import { DemoLocked, LOCKED_CLASS, useDemo } from "@/components/shared/DemoLocked";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import { useFilesEnabled } from "@/hooks/useFiles";
+import { immichImageForInserting, useImmichAccount } from "@/hooks/useImmich";
+import { AttachFromFilesDialog, fileForChat } from "@/components/files/AttachFromFilesDialog";
 import { isNativeApp } from "@/lib/nativeBridge";
 import { useVoiceRecorder, voiceRecordingSupported, type VoiceClip } from "@/hooks/useVoiceRecorder";
 import {
@@ -38,6 +46,7 @@ import {
   insertLink,
   mentionAt,
   prefixLines,
+  quoteBlock,
   toMatrix,
   wrapSelection,
   type FormatKind,
@@ -45,6 +54,8 @@ import {
   type TextEdit,
 } from "@/lib/chatFormat";
 import { foldName, mentionMatches, roomTitle } from "@/lib/chat";
+import { mentionTokens } from "@/lib/autoMention";
+import { chatDraft, setChatDraft } from "@/lib/chatDrafts";
 import { formatFileSize } from "@/lib/i18n/format";
 import { useTranslations } from "@/lib/i18n";
 import { useTypingNotice } from "@/hooks/useChatTyping";
@@ -53,6 +64,7 @@ import type { ChatMember, ChatMessage, ChatRoom } from "@/types/chat";
 import { ChatAvatar } from "./ChatAvatar";
 import { pastedFiles } from "./ChatFiles";
 import { useShownLabel } from "./useShownLabel";
+import { SnippetDialog } from "./SnippetDialog";
 import { createPortal } from "react-dom";
 import { caretRect, placeAboveSelection } from "@/lib/textareaCaret";
 
@@ -64,6 +76,13 @@ export interface ComposerSend {
   files: File[];
 }
 
+/** What a room can ask of its composer. */
+export interface ComposerHandle {
+  /** Put a mention of the person at the cursor (as one picked from the @ list) and focus the field. */
+  insertMention: (userId: string, name: string) => void;
+  /** Put `text` at the cursor as a quote (`> ` lines, then an empty line) on lines of its own and focus the field below it. */
+  insertQuote: (text: string) => void;
+}
 
 const clock = (ms: number) => {
   const s = Math.floor(ms / 1000);
@@ -244,19 +263,30 @@ function MentionList({
   );
 }
 
-/** "+": the camera, a picture or video, a recording, a file. A sheet from the bottom on a phone, a menu on a computer. */
+/**
+ * "+": the camera, a picture or video, a recording, a file. A sheet from the
+ * bottom on a phone, a menu on a computer. With Files on (and an Immich
+ * account connected whose key may download), a file can come from there
+ * too (`onPickFrom`).
+ */
 function AddSheet({
   mobile,
   onClose,
   onFiles,
+  onSnippet,
   onRecordAudio,
   canRecord,
+  sources,
+  onPickFrom,
 }: {
   mobile: boolean;
   onClose: () => void;
   onFiles: (files: File[]) => void;
+  onSnippet: () => void;
   onRecordAudio: () => void;
   canRecord: boolean;
+  sources: { files: boolean; immich: boolean };
+  onPickFrom: (source: "files" | "immich") => void;
 }) {
   const t = useTranslations("chat");
   const camera = useRef<HTMLInputElement>(null);
@@ -266,7 +296,10 @@ function AddSheet({
   const recorderApp = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
 
+  // The desktop popover closes on Escape and a click elsewhere (the phone's
+  // sheet does that itself).
   useEffect(() => {
+    if (mobile) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -279,7 +312,7 @@ function AddSheet({
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", onDown);
     };
-  }, [onClose]);
+  }, [mobile, onClose]);
 
   const input = (ref: React.RefObject<HTMLInputElement | null>, testId: string, props: React.InputHTMLAttributes<HTMLInputElement>) => (
     <input
@@ -310,63 +343,71 @@ function AddSheet({
     </button>
   );
 
-  return (
+  const content = (
     <>
-      {mobile && <div className="fixed inset-0 z-40 bg-black/40" aria-hidden />}
-      <div
-        ref={root}
-        role="dialog"
-        aria-label={t("addMenu")}
-        data-testid="chat-add-sheet"
-        className={cn(
-          "z-50 border border-border bg-popover p-2 shadow-xl",
-          mobile
-            ? "fixed inset-x-0 bottom-0 rounded-t-2xl pb-[max(0.5rem,env(safe-area-inset-bottom))]"
-            : "absolute bottom-full left-2 mb-2 w-80 rounded-xl",
-        )}
-      >
-        {mobile && <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-muted-foreground/30" aria-hidden />}
-        <p className="px-3 pb-1 pt-1 text-xs font-semibold text-muted-foreground">{t("photosVideos")}</p>
-        <div className="grid grid-cols-3 gap-2 px-2 pb-2">
-          <button
-            type="button"
-            data-testid="chat-add-camera"
-            onClick={() => camera.current?.click()}
-            className="flex aspect-square flex-col items-center justify-center gap-1 rounded-lg bg-muted text-xs hover:bg-accent"
-          >
-            <Camera className="size-6" aria-hidden />
-            {t("camera")}
-          </button>
-          <button
-            type="button"
-            data-testid="chat-add-gallery"
-            onClick={() => gallery.current?.click()}
-            className="col-span-2 flex flex-col items-center justify-center gap-1 rounded-lg bg-muted text-xs hover:bg-accent"
-          >
-            <ImageIcon className="size-6" aria-hidden />
-            {t("choosePhoto")}
-          </button>
-        </div>
-        <div className="border-t border-border pt-1">
-          {row(<Mic className="size-4" />, t("recordAudio"), () => {
-            // Without recording here (the Android app), the phone's sound recorder.
-            if (!canRecord) {
-              recorderApp.current?.click();
-              return;
-            }
-            onClose();
-            onRecordAudio();
-          }, "chat-add-audio")}
-          {row(<Video className="size-4" />, t("recordVideo"), () => videoCam.current?.click(), "chat-add-video")}
-          {row(<Paperclip className="size-4" />, t("uploadFile"), () => any.current?.click(), "chat-add-file")}
-        </div>
-        {input(camera, "chat-camera-input", { accept: "image/*", capture: "environment" })}
-        {input(videoCam, "chat-video-input", { accept: "video/*", capture: "user" })}
-        {input(gallery, "chat-gallery-input", { accept: "image/*,video/*", multiple: true })}
-        {input(any, "chat-file-input", { multiple: true })}
-        {input(recorderApp, "chat-audio-input", { accept: "audio/*", capture: "user" })}
+      <p className="px-3 pb-1 pt-1 text-xs font-semibold text-muted-foreground">{t("photosVideos")}</p>
+      <div className="grid grid-cols-3 gap-2 px-2 pb-2">
+        <button
+          type="button"
+          data-testid="chat-add-camera"
+          onClick={() => camera.current?.click()}
+          className="flex aspect-square flex-col items-center justify-center gap-1 rounded-lg bg-muted text-xs hover:bg-accent"
+        >
+          <Camera className="size-6" aria-hidden />
+          {t("camera")}
+        </button>
+        <button
+          type="button"
+          data-testid="chat-add-gallery"
+          onClick={() => gallery.current?.click()}
+          className="col-span-2 flex flex-col items-center justify-center gap-1 rounded-lg bg-muted text-xs hover:bg-accent"
+        >
+          <ImageIcon className="size-6" aria-hidden />
+          {t("choosePhoto")}
+        </button>
       </div>
+      <div className="border-t border-border pt-1">
+        {row(<Mic className="size-4" />, t("recordAudio"), () => {
+          // Without recording here (the Android app), the phone's sound recorder.
+          if (!canRecord) {
+            recorderApp.current?.click();
+            return;
+          }
+          onClose();
+          onRecordAudio();
+        }, "chat-add-audio")}
+        {row(<Video className="size-4" />, t("recordVideo"), () => videoCam.current?.click(), "chat-add-video")}
+        {row(<Paperclip className="size-4" />, t("uploadFile"), () => any.current?.click(), "chat-add-file")}
+        {row(<FileCode className="size-4" />, t("textSnippet"), onSnippet, "chat-add-snippet")}
+        {sources.files && row(<FolderOpen className="size-4" />, t("fromFiles"), () => onPickFrom("files"), "chat-add-from-files")}
+        {sources.immich && row(<Images className="size-4" />, t("fromImmich"), () => onPickFrom("immich"), "chat-add-from-immich")}
+      </div>
+      {input(camera, "chat-camera-input", { accept: "image/*", capture: "environment" })}
+      {input(videoCam, "chat-video-input", { accept: "video/*", capture: "user" })}
+      {input(gallery, "chat-gallery-input", { accept: "image/*,video/*", multiple: true })}
+      {input(any, "chat-file-input", { multiple: true })}
+      {input(recorderApp, "chat-audio-input", { accept: "audio/*", capture: "user" })}
     </>
+  );
+
+  // Phones: a modal sheet from the bottom (focus kept in it, Escape, tap outside).
+  if (mobile) {
+    return (
+      <Sheet title={t("addMenu")} onClose={onClose} testId="chat-add-sheet" className="p-2 pt-0">
+        {content}
+      </Sheet>
+    );
+  }
+  return (
+    <div
+      ref={root}
+      role="dialog"
+      aria-label={t("addMenu")}
+      data-testid="chat-add-sheet"
+      className="absolute bottom-full left-2 z-50 mb-2 w-80 rounded-xl border border-border bg-popover p-2 shadow-xl"
+    >
+      {content}
+    </div>
   );
 }
 
@@ -422,10 +463,12 @@ export function Composer({
   thread,
   initialText,
   initialMentions,
+  draftKey,
   autoFocus,
   edit: editMode,
   onEditLast,
   testId = "chat-composer",
+  ref,
 }: {
   room: ChatRoom;
   placeholder: string;
@@ -442,12 +485,15 @@ export function Composer({
   initialText?: string | null;
   /** The people the initial text mentions (an edited message's). */
   initialMentions?: Mention[];
+  /** Keeps what is being written under this key (lib/chatDrafts), so it is back after switching away. */
+  draftKey?: string;
   autoFocus?: boolean;
   /** Editing a message in its place: Cancel and Save instead of files and send; Esc cancels. */
   edit?: { onCancel: () => void } | null;
   /** Up arrow in the empty field: edit the user's last message (true: it will be). */
   onEditLast?: () => boolean;
   testId?: string;
+  ref?: Ref<ComposerHandle>;
 }) {
   const t = useTranslations("chat");
   // The public demo refuses uploads (pictures, files, voice): the buttons stay, locked.
@@ -456,8 +502,13 @@ export function Composer({
   const labelOf = useShownLabel();
   const mobile = useIsMobile();
   const allowed = useMemo(() => allowedFormats(room.features), [room.features]);
-  const [text, setText] = useState(initialText ?? "");
-  const [mentions, setMentions] = useState<Mention[]>(initialMentions ?? []);
+  const [text, setText] = useState(() => initialText ?? (draftKey ? chatDraft(draftKey)?.text : undefined) ?? "");
+  const [mentions, setMentions] = useState<Mention[]>(
+    () => initialMentions ?? (draftKey && !initialText ? chatDraft(draftKey)?.mentions : undefined) ?? [],
+  );
+  useEffect(() => {
+    if (draftKey) setChatDraft(draftKey, { text, mentions });
+  }, [draftKey, text, mentions]);
   // "Typing…" for the others in the room (not while editing a message).
   const typingNotice = useTypingNotice(room.id, text, !editMode);
   const [focused, setFocused] = useState(false);
@@ -474,6 +525,17 @@ export function Composer({
     });
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  // "+" → Text snippet (or Ctrl/Cmd+Shift+Enter): written in a dialog, staged as a text file.
+  const [snippetOpen, setSnippetOpen] = useState(false);
+  // "+" → From Files / From Immich: picked there, fetched, then staged as a file from the computer.
+  const filesOn = useFilesEnabled();
+  const immichAccount = useImmichAccount();
+  const sources = useMemo(
+    () => ({ files: filesOn, immich: immichAccount.available && !!immichAccount.data?.account?.can_download }),
+    [filesOn, immichAccount.available, immichAccount.data],
+  );
+  const [pickingFrom, setPickingFrom] = useState<"files" | "immich" | null>(null);
+  const [fetching, setFetching] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState<number | null>(null);
@@ -504,7 +566,9 @@ export function Composer({
 
   const typing = mentionAt(text, cursor);
   const mentionOpen = !!typing && focused && mentionDismissed !== typing.start;
-  const members = useChatMembers(room.id, mentionOpen);
+  // Members load as soon as an @ is typed or pasted: a typed name becomes a mention on send.
+  const members = useChatMembers(room.id, mentionOpen || /(^|\s)@[^\s@]/u.test(text));
+  const resolveMentions = useResolveMentions(room.id);
   const query = typing ? foldName(typing.query) : "";
   // A room with more members than the server lists at once: it searches them too.
   const searched = useChatMemberSearch(room.id, query, mentionOpen && members.data?.truncated === true);
@@ -544,6 +608,34 @@ export function Composer({
     edit({ text: next, start: at, end: at });
   };
 
+  // A click on a sender's name: their mention where the cursor was, with a space before it when needed.
+  useImperativeHandle(ref, () => ({
+    insertMention: (userId: string, name: string) => {
+      const el = area.current;
+      const start = el?.selectionStart ?? text.length;
+      const end = el?.selectionEnd ?? text.length;
+      const before = text.slice(0, start);
+      const label = name || userId;
+      const after = text.slice(end);
+      const token = `${before !== "" && !/\s$/.test(before) ? " " : ""}@${label}${/^\s/.test(after) ? "" : " "}`;
+      setMentions((list) => (list.some((x) => x.userId === userId) ? list : [...list, { userId, name: label }]));
+      // After the space that follows it (the one typed, or the one already there).
+      const at = start + token.length + (/^\s/.test(after) ? 1 : 0);
+      edit({ text: before + token + after, start: at, end: at });
+    },
+    insertQuote: (quoted: string) => {
+      const block = quoteBlock(quoted);
+      if (!block) return;
+      const el = area.current;
+      const start = el?.selectionStart ?? text.length;
+      const end = el?.selectionEnd ?? text.length;
+      const before = text.slice(0, start);
+      const inserted = `${before === "" || before.endsWith("\n") ? "" : "\n"}${block}\n\n`;
+      const at = start + inserted.length;
+      edit({ text: before + inserted + text.slice(end).replace(/^\n+/, ""), start: at, end: at });
+    },
+  }));
+
   const format = (kind: FormatKind) => {
     const el = area.current;
     edit(applyFormat(kind, text, el?.selectionStart ?? text.length, el?.selectionEnd ?? text.length));
@@ -559,11 +651,20 @@ export function Composer({
 
   const submit = () => {
     if (!canSend) return;
-    const out = text.trim() ? toMatrix(text, { allowed, mentions }) : null;
-    onSend({
-      text: out ? { body: out.body, formatted: out.formatted, plain: out.formatted === null, mentions: out.mentions } : null,
-      files: staged,
-    });
+    const files = staged;
+    const send = (typed: string, picked: Mention[]) => {
+      const out = typed.trim() ? toMatrix(typed, { allowed, mentions: picked }) : null;
+      onSend({
+        text: out ? { body: out.body, formatted: out.formatted, plain: out.formatted === null, mentions: out.mentions } : null,
+        files,
+      });
+    };
+    // Names typed or pasted as "@Name" (not picked from the list) that name one member: mentions too.
+    if (text.trim() && mentionTokens(text, mentions).length > 0) {
+      void resolveMentions(text, mentions).then((r) => send(r.text, r.mentions));
+    } else {
+      send(text, mentions);
+    }
     reset();
   };
 
@@ -625,6 +726,12 @@ export function Composer({
       e.preventDefault();
       return;
     }
+    // Ctrl/Cmd+Shift+Enter: a text snippet, as in Slack (not while editing a message, nor in the demo).
+    if (e.key === "Enter" && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey && !editMode && !demo) {
+      e.preventDefault();
+      setSnippetOpen(true);
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && (!mobile || !!editMode)) {
       e.preventDefault();
       submit();
@@ -645,6 +752,25 @@ export function Composer({
     recorder.start().catch((err: unknown) => {
       toast.error(t("micUnavailable", { error: err instanceof Error ? err.message : String(err) }));
     });
+  };
+
+  /** What was picked in Files or Immich: fetched one by one, then staged together (a failure names the file). */
+  const stageFetched = async (loads: { name: string; load: () => Promise<File> }[]) => {
+    setPickingFrom(null);
+    setFetching(true);
+    const got: File[] = [];
+    try {
+      for (const { name, load } of loads) {
+        try {
+          got.push(await load());
+        } catch (err) {
+          toast.error(t("addFromFailed", { name, error: err instanceof Error ? err.message : String(err) }));
+        }
+      }
+    } finally {
+      setFetching(false);
+    }
+    if (got.length) onStage(got);
   };
 
   const sendRecording = async () => {
@@ -683,9 +809,9 @@ export function Composer({
     </DemoLocked>
   );
   const plusButton = demo ? lockedTool(t("addMenu"), "chat-add", <Plus className="size-4" />, cn(!expanded && "rounded-full bg-muted")) : (
-    <ToolButton label={t("addMenu")} onClick={() => setAddOpen((o) => !o)} active={addOpen} testId="chat-add" keepFocus={false}
+    <ToolButton label={t("addMenu")} onClick={() => setAddOpen((o) => !o)} active={addOpen} disabled={fetching} testId="chat-add" keepFocus={false}
       className={cn(!expanded && "rounded-full bg-muted")}>
-      <Plus className="size-4" />
+      {fetching ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
     </ToolButton>
   );
   const micButton = demo ? lockedTool(t("recordVoice"), "chat-mic", <Mic className="size-4" />) : (
@@ -705,8 +831,38 @@ export function Composer({
           mobile={mobile}
           onClose={() => setAddOpen(false)}
           onFiles={onStage}
+          onSnippet={() => {
+            setAddOpen(false);
+            setSnippetOpen(true);
+          }}
           onRecordAudio={startRecording}
           canRecord={canRecord}
+          sources={sources}
+          onPickFrom={(source) => {
+            setAddOpen(false);
+            setPickingFrom(source);
+          }}
+        />
+      )}
+      {snippetOpen && (
+        <SnippetDialog
+          onAdd={(file) => {
+            onStage([file]);
+            area.current?.focus();
+          }}
+          onClose={() => setSnippetOpen(false)}
+        />
+      )}
+      {pickingFrom && (
+        <AttachFromFilesDialog
+          mode="chat"
+          tab={pickingFrom}
+          filesTab={sources.files}
+          onAttach={(entries) => void stageFetched(entries.map((e) => ({ name: e.name, load: () => fileForChat(e) })))}
+          onAttachImmich={
+            sources.immich ? (assets) => void stageFetched(assets.map((a) => ({ name: a.filename, load: () => immichImageForInserting(a) }))) : undefined
+          }
+          onClose={() => setPickingFrom(null)}
         />
       )}
       {selBar && !formatBar && !mentionOpen && <SelectionFormatBar pos={selBar} kinds={floatKinds} onFormat={format} />}

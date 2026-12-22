@@ -97,6 +97,22 @@ fn validate_folder_name(name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// A new name for a folder of the user's own is never `shared`, at the top or
+/// as the parent of others, outside the shared mailboxes, where Rave's mail
+/// server has them: their namespace (`shared/`) would hide it.
+fn refuse_reserved(name: &str) -> Result<(), AppError> {
+    let managed = crate::shared_mailbox::global().is_some_and(|c| c.doveadm.is_some());
+    if managed && is_reserved(name) {
+        return Err(AppError::BadRequest("The name shared is kept for shared mailboxes".into()).with_code(codes::FOLDER_NAME_RESERVED));
+    }
+    Ok(())
+}
+
+fn is_reserved(name: &str) -> bool {
+    use crate::shared_mailbox as shared;
+    name.split('/').next() == Some(shared::names::PREFIX.trim_end_matches('/')) && shared::root_of(name).is_none()
+}
+
 /// Build IMAP credentials from the session and app configuration.
 fn build_creds(session: &SessionState) -> ImapCredentials {
     session.imap_creds()
@@ -114,14 +130,17 @@ pub async fn create_folder(
     Json(body): Json<CreateFolderRequest>,
 ) -> Result<Response, AppError> {
     validate_folder_name(&body.name)?;
+    refuse_reserved(&body.name)?;
 
     let creds = build_creds(&session);
 
-    // Create the folder on the IMAP server (also subscribes).
-    imap_client
-        .create_folder(&creds, &body.name)
-        .await
-        .map_err(|e| folder_error("create_folder", codes::FOLDER_CREATE_FAILED, e))?;
+    if !create_shared_top_folder(&session, &body.name).await? {
+        // Create the folder on the IMAP server (also subscribes).
+        imap_client
+            .create_folder(&creds, &body.name)
+            .await
+            .map_err(|e| folder_error("create_folder", codes::FOLDER_CREATE_FAILED, e))?;
+    }
 
     // Cache the new folder locally.
     db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
@@ -133,6 +152,49 @@ pub async fn create_folder(
     Ok(Json(MessageResponse { status: "created" }).into_response())
 }
 
+/// A folder in a shared mailbox: only for members who may send, and one at
+/// the mailbox's top is made as the mailbox (members cannot make those
+/// themselves). `true` when it was made here; `false` for any other folder,
+/// which the member's own session creates.
+async fn create_shared_top_folder(session: &SessionState, name: &str) -> Result<bool, AppError> {
+    use crate::shared_mailbox as shared;
+    let Some(root) = shared::root_of(name) else { return Ok(false) };
+    let ctx = shared::global().ok_or_else(|| AppError::NotFound("Folder not found".into()))?;
+    let role = shared::may_use(&ctx.users.server_db, &session.email, name).await.map_err(AppError::InternalError)?;
+    match role {
+        None => return Err(AppError::NotFound("Folder not found".into())),
+        Some(role) if !role.may_send() => {
+            return Err(shared::forbidden(codes::SHARED_MAILBOX_READ_ONLY, "You can only read this shared mailbox"));
+        }
+        Some(_) => {}
+    }
+    let Some(owner_folder) = root.owner_folder(name) else { return Err(AppError::BadRequest("Invalid folder name".into()).with_code(codes::FOLDER_NAME_INVALID)) };
+    if owner_folder.contains('/') || root.kind_of(name).is_some() {
+        return Ok(false);
+    }
+    let mailbox = shared::get_active(ctx, root.mailbox_id).await.map_err(|_| AppError::NotFound("Folder not found".into()))?;
+    shared::create_top_folder(ctx, &mailbox, &owner_folder)
+        .await
+        .map_err(|e| AppError::InternalError(format!("shared mailbox folder: {e}")).with_code(codes::FOLDER_CREATE_FAILED))?;
+    Ok(true)
+}
+
+/// A shared mailbox's own folders (its Inbox, Sent, ...) stay; a read-only
+/// member changes none.
+async fn check_shared_change(session: &SessionState, name: &str) -> Result<(), AppError> {
+    use crate::shared_mailbox as shared;
+    let Some(root) = shared::root_of(name) else { return Ok(()) };
+    if root.kind_of(name).is_some() {
+        return Err(AppError::BadRequest(format!("Cannot change system folder '{name}'")).with_code(codes::FOLDER_SYSTEM));
+    }
+    let ctx = shared::global().ok_or_else(|| AppError::NotFound("Folder not found".into()))?;
+    match shared::may_use(&ctx.users.server_db, &session.email, name).await.map_err(AppError::InternalError)? {
+        None => Err(AppError::NotFound("Folder not found".into())),
+        Some(role) if !role.may_send() => Err(shared::forbidden(codes::SHARED_MAILBOX_READ_ONLY, "You can only read this shared mailbox")),
+        Some(_) => Ok(()),
+    }
+}
+
 /// `PATCH /api/folders/:folder_id` -- rename an existing folder.
 pub async fn rename_folder(
     Extension(session): Extension<SessionState>,
@@ -141,7 +203,8 @@ pub async fn rename_folder(
     Path(folder_id): Path<FolderId>,
     Json(body): Json<RenameFolderRequest>,
 ) -> Result<Response, AppError> {
-    let name = crate::folder_cipher::FolderCipher::new(&session.folder_key).decrypt(&folder_id)?;
+    let name = super::messages::folder_for(&session, &folder_id)?;
+    check_shared_change(&session, &name).await?;
 
     if is_system_folder(&name) {
         return Err(AppError::BadRequest(format!(
@@ -151,6 +214,9 @@ pub async fn rename_folder(
     }
 
     validate_folder_name(&body.new_name)?;
+    refuse_reserved(&body.new_name)?;
+    // Into a shared mailbox: a change to it too.
+    check_shared_change(&session, &body.new_name).await?;
 
     let creds = build_creds(&session);
 
@@ -176,7 +242,8 @@ pub async fn delete_folder(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Path(folder_id): Path<FolderId>,
 ) -> Result<Response, AppError> {
-    let name = crate::folder_cipher::FolderCipher::new(&session.folder_key).decrypt(&folder_id)?;
+    let name = super::messages::folder_for(&session, &folder_id)?;
+    check_shared_change(&session, &name).await?;
 
     if is_system_folder(&name) {
         return Err(AppError::BadRequest(format!(
@@ -195,8 +262,10 @@ pub async fn delete_folder(
     // Remove from local cache. Fetched mail in it was deleted on purpose
     // (cleanup at the other account may then trash its copy there).
     db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
-        db::fetch_accounts::record_deleted(conn, &name, None, db::fetch_accounts::origin::USER, crate::body_cache::now())?;
-        db::folders::delete_folder_and_messages(conn, &name)
+        let tx = db::write_tx(conn).map_err(|e| e.to_string())?;
+        db::fetch_accounts::record_deleted(&tx, &name, None, db::fetch_accounts::origin::USER, crate::body_cache::now())?;
+        db::folders::delete_folder_and_messages(&tx, &name)?;
+        tx.commit().map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
@@ -211,7 +280,7 @@ pub async fn subscribe_folder(
     Path(folder_id): Path<FolderId>,
     Json(body): Json<SubscribeRequest>,
 ) -> Result<Response, AppError> {
-    let name = crate::folder_cipher::FolderCipher::new(&session.folder_key).decrypt(&folder_id)?;
+    let name = super::messages::folder_for(&session, &folder_id)?;
     let creds = build_creds(&session);
 
     imap_client
@@ -317,11 +386,13 @@ mod tests {
             smtp_host: "smtp.example.com".to_string(),
             smtp_port: 587,
             smtp_tls: true,
+            created_at: chrono::Utc::now().timestamp_millis(),
             last_accessed: std::time::Instant::now(),
             timeout_override: None,
             folder_key: [0u8; 32],
             auth_method: Default::default(),
             sid: None,
+            local_step_up: None,
         };
         crate::auth::user_data::provision_user_data(data_dir, &session.user_hash).unwrap();
         let pool = Arc::new(db::pool::DbPoolManager::new(
@@ -359,5 +430,21 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cached, (true, true));
+    }
+}
+
+#[cfg(test)]
+mod reserved_tests {
+    use super::is_reserved;
+
+    #[test]
+    fn shared_at_the_top_is_kept_for_the_shared_mailboxes() {
+        crate::shared_mailbox::names::note_owner("fm-team@example.com", 9401, "Team");
+        assert!(is_reserved("shared"));
+        assert!(is_reserved("shared/Projects"));
+        assert!(!is_reserved("shared/fm-team@example.com/Projects"), "a shared mailbox's own folder");
+        assert!(!is_reserved("Shared"));
+        assert!(!is_reserved("Work/shared"));
+        assert!(!is_reserved("sharedstuff"));
     }
 }

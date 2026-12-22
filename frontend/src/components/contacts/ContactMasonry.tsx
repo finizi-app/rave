@@ -31,6 +31,7 @@ export function ContactMasonry({
   groups,
   books,
   animationMode,
+  onMergeWith,
 }: {
   contacts: Contact[];
   start: number;
@@ -42,6 +43,8 @@ export function ContactMasonry({
   /** Address books by id, for the source icon on each card. */
   books?: Map<number, ContactBook>;
   animationMode: AnimationMode;
+  /** Merge with… on the full card. */
+  onMergeWith?: (c: Contact) => void;
 }) {
   const paneRef = useRef<HTMLDivElement>(null);
   const [capacity, setCapacity] = useState(24);
@@ -106,7 +109,7 @@ export function ContactMasonry({
               data-testid="contact-selected-card"
               className="mb-3 break-inside-avoid rounded-xl ring-2 ring-primary ring-offset-2 ring-offset-background"
             >
-              <ContactCard contact={c} onDelete={onDelete} isDeleting={isDeleting} groups={groups} />
+              <ContactCard contact={c} onDelete={onDelete} isDeleting={isDeleting} groups={groups} onMergeWith={onMergeWith} />
             </motion.div>
           ) : (
             <div key={c.id} data-testid="contact-mini-card" className="mb-3 break-inside-avoid">
@@ -166,7 +169,7 @@ function MiniCard({ contact, book, onClick }: { contact: Contact; book?: Contact
           )}
         </div>
       )}
-      {contact.notes && <p className="line-clamp-3 text-xs text-muted-foreground/80">{contact.notes}</p>}
+      {contact.notes && <p className="line-clamp-3 text-xs text-muted-foreground">{contact.notes}</p>}
     </button>
   );
 }

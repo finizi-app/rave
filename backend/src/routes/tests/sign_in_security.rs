@@ -144,19 +144,21 @@ async fn with_a_user_directory_only_listed_logins_sign_in() {
 /// administration even for an address in RAVE_ADMINS.
 #[tokio::test]
 async fn a_custom_mail_server_never_opens_the_configured_servers_data() {
-    let env = Env::with(|c| {
+    let attacker_port = fake_imap(Arc::new(Mutex::new(vec!["anything".to_string()]))).await;
+    let env = Env::with(move |c| {
         c.user_directory_command = None;
         c.allow_custom_mail_servers = true;
         c.custom_servers_allow_plain_imap = true;
+        c.fetch_allow_private_hosts = true;
+        c.fetch_allowed_ports = attacker_port.to_string();
     })
     .await;
     let victim = hash_email(USER);
     enrol_totp(&env, &victim);
-    let attacker_port = fake_imap(Arc::new(Mutex::new(vec!["anything".to_string()]))).await;
     let body = serde_json::json!({
         "email": USER, "password": "anything",
         "imap_host": "127.0.0.1", "imap_port": attacker_port, "imap_tls": false,
-        "smtp_host": "127.0.0.1", "smtp_port": 25, "smtp_tls": false,
+        "smtp_host": "127.0.0.1", "smtp_port": 587, "smtp_tls": true,
     });
     let (status, answer) = env.send("POST", "/api/auth/login", None, Some(body.clone())).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
@@ -382,7 +384,10 @@ async fn unknown_challenges_and_an_unreachable_server_are_not_counted() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut config = (*env.services.config).clone();
     config.imap_port = closed;
-    env.services.config = Arc::new(config);
+    config.imap_connect_host = Some("127.0.0.1".to_string());
+    config.tls_enabled = false;
+    env.services.config = Arc::new(config.clone());
+    env.services.transport = Arc::new(crate::mail_transport::MailTransport::from_config(&config));
     env.fresh();
     let first_body = serde_json::json!({
         "email": USER, "password": PASSWORD, "imap_host": "imap.example.com", "imap_port": closed, "imap_tls": false,
@@ -725,25 +730,55 @@ async fn parallel_wrong_codes_are_compared_at_most_five_times() {
 /// address. Now host, port and TLS must all match.
 #[tokio::test]
 async fn another_port_of_the_configured_host_is_another_server() {
-    let env = Env::with(|c| {
+    let port = fake_imap(Arc::new(Mutex::new(vec!["anything".to_string()]))).await;
+    let env = Env::with(move |c| {
         c.user_directory_command = None;
         c.allow_custom_mail_servers = true;
         c.custom_servers_allow_plain_imap = true;
+        c.fetch_allow_private_hosts = true;
+        c.fetch_allowed_ports = port.to_string();
+        // The configured host is localhost; the sign-in spells it LOCALHOST
+        // on another port, which is a different server.
+        c.imap_host = Some("localhost".to_string());
     })
     .await;
-    let port = fake_imap(Arc::new(Mutex::new(vec!["anything".to_string()]))).await;
     let body = |login: &str| {
         serde_json::json!({
-            "email": login, "password": "anything", "imap_host": "IMAP.example.com", "imap_port": port, "imap_tls": false,
+            "email": login, "password": "anything", "imap_host": "LOCALHOST", "imap_port": port, "imap_tls": false,
+            "smtp_tls": true,
         })
     };
     let (status, answer) = env.send("POST", "/api/auth/login", None, Some(body(USER))).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
     assert!(env.services.store.user_sessions(&hash_email(USER)).is_empty(), "not Erik's directory");
-    let own = crate::users::login_case::custom_host_hash(USER, &crate::users::login_case::CustomServer::new("imap.example.com", port, false));
+    let own = crate::users::login_case::custom_host_hash(USER, &crate::users::login_case::CustomServer::new("LOCALHOST", port, false));
     assert_eq!(env.services.store.user_sessions(&own).len(), 1);
     let (_, answer) = env.send("POST", "/api/auth/login", None, Some(body(ADMIN))).await;
     assert_eq!(answer["account"]["isAdmin"], false, "{answer}");
+}
+
+/// A custom server on a private address is refused unless the operator
+/// allows private hosts (and the port is allowed), on the login probe and on
+/// later IMAP/SMTP connections.
+#[tokio::test]
+async fn custom_server_private_address_is_refused_unless_allowed() {
+    let port = fake_imap(Arc::new(Mutex::new(vec!["anything".to_string()]))).await;
+    let env = Env::with(move |c| {
+        c.user_directory_command = None;
+        c.allow_custom_mail_servers = true;
+        c.custom_servers_allow_plain_imap = true;
+        c.fetch_allowed_ports = port.to_string();
+    })
+    .await;
+    let body = serde_json::json!({
+        "email": USER, "password": "anything", "imap_host": "127.0.0.1", "imap_port": port, "imap_tls": false,
+        "smtp_tls": true,
+    });
+    let (status, answer) = env.send("POST", "/api/auth/login", None, Some(body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert!(env.services.store.user_sessions(&hash_email(USER)).is_empty());
+    let custom = crate::users::login_case::custom_host_hash(USER, &crate::users::login_case::CustomServer::new("127.0.0.1", port, false));
+    assert!(env.services.store.user_sessions(&custom).is_empty());
 }
 
 /// A custom mail server over plain IMAP would get the password in the clear:
@@ -872,6 +907,99 @@ async fn a_passkey_session_steps_up_with_password_and_code() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(env.services.store.auth_method_of(&admin.1), Some(AuthMethod::PasswordTotp));
     let (status, body) = env.send("GET", "/api/admin/users", Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// --- 7b. An administrator of an untrusted SSO provider steps up locally ---------
+
+/// Before: a password + second factor re-authentication of an OIDC session
+/// replaced its auth_method with PasswordTotp while keeping the sealed SSO
+/// marker. The session was then no longer found by the Dovecot introspection
+/// check, the per-request link/provider check and SSO restrictions stopped
+/// applying, and ssoProvider disappeared from the session.
+#[tokio::test]
+async fn an_untrusted_sso_admin_steps_up_locally_without_losing_the_sso_session() {
+    let env = Env::new().await;
+    crate::auth::oidc::init(&env.services.config).unwrap();
+    let login = ADMIN;
+    let hash = hash_email(login);
+    let provider = crate::db::server::OidcProviderRecord {
+        id: "example".into(),
+        display_name: "Example".into(),
+        issuer: "https://idp.example".into(),
+        client_id: "client-id".into(),
+        client_secret_sealed: None,
+        redirect_uri: "https://mail.example.com/api/auth/oidc/example/callback".into(),
+        scopes: "openid email profile".into(),
+        enabled: true,
+        trusted_admin_two_step: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    crate::db::server::with_server_db(&env.services.server_db, move |c| crate::db::server::save_oidc_provider(c, &provider))
+        .await
+        .unwrap();
+    let link = crate::db::server::OidcLink {
+        provider_id: "example".into(),
+        issuer: "https://idp.example".into(),
+        subject: "admin-subject".into(),
+        user_hash: hash.clone(),
+        login: login.into(),
+        email: Some(login.into()),
+        refresh_sealed: None,
+        last_login_at: None,
+    };
+    crate::db::server::with_server_db(&env.services.server_db, move |c| crate::db::server::save_oidc_link(c, &link, 1))
+        .await
+        .unwrap();
+
+    let store = &env.services.store;
+    let browser_id = store.create_browser();
+    let marker = crate::auth::oidc::encode_mail_secret("example", "https://idp.example", "admin-subject").unwrap();
+    let endpoint = |host: &str, port| ServerEndpoint { host: host.to_string(), port, tls: false };
+    let (token, account_id) = store.add_account_to_browser(
+        &browser_id,
+        login.to_string(),
+        marker.clone(),
+        hash.clone(),
+        endpoint("imap.example.com", env.imap_port),
+        endpoint("smtp.example.com", 587),
+    );
+    store.set_auth_method(&account_id, AuthMethod::Oidc);
+    let session: Auth = (browser_id, account_id, token);
+    let secret = enrol_totp(&env, &hash);
+
+    let (status, body) = env.send("GET", "/api/admin/users", Some(&session), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "REAUTH_REQUIRED");
+
+    let reauth = serde_json::json!({ "password": PASSWORD, "totp_code": totp_now(&secret) });
+    let (status, body) = env.send("POST", "/api/admin/reauth", Some(&session), Some(reauth)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(env.services.store.auth_method_of(&session.1), Some(AuthMethod::Oidc), "the session stays an SSO session");
+    assert_eq!(env.services.store.local_step_up_of(&session.1), Some(AuthMethod::PasswordTotp));
+
+    let (status, body) = env.send("GET", "/api/admin/users", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = env.send("GET", "/api/auth/session", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["ssoProvider"], "example", "ssoProvider stays in the session");
+    let (status, body) = env.send(
+        "POST",
+        "/api/mfa/passkey/register/complete",
+        Some(&session),
+        Some(serde_json::json!({ "nonce": "x", "credential": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "SSO_SESSION", "SSO restrictions still apply");
+
+    let marker_ref = crate::auth::oidc::session_marker_ref(&marker);
+    assert!(
+        env.services.store.has_active_oidc_session_ref(&marker_ref),
+        "the session still opens its mailbox in Dovecot introspection"
+    );
+    let (status, body) = env.send("GET", "/api/folders", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 

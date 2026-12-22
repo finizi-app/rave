@@ -91,6 +91,9 @@
  *
  * Light palette: warm neutrals with copper accent hsl(20, 70%, 50%)
  * Dark palette: deep warm charcoal with lighter copper accent
+ *
+ * Kept equal to RAVE_VARS in lib/palette.ts (a test checks it), which also
+ * holds the contrast each text colour must reach on these surfaces.
  */
 
 :root {
@@ -106,7 +109,7 @@
   --secondary: hsl(30 10% 96%);
   --secondary-foreground: hsl(20 15% 10%);
   --muted: hsl(30 10% 96%);
-  --muted-foreground: hsl(20 5% 46%);
+  --muted-foreground: hsl(20 5% 37%);
   --accent: hsl(25 30% 88%);
   --accent-foreground: hsl(20 15% 10%);
   --destructive: hsl(0 84% 60%);
@@ -141,7 +144,7 @@
   --secondary: hsl(20 8% 12%);
   --secondary-foreground: hsl(30 15% 95%);
   --muted: hsl(20 8% 12%);
-  --muted-foreground: hsl(20 5% 63%);
+  --muted-foreground: hsl(20 5% 66%);
   --accent: hsl(25 15% 22%);
   --accent-foreground: hsl(30 15% 95%);
   --destructive: hsl(0 84% 60%);
@@ -162,6 +165,29 @@
   --sidebar-accent-foreground: hsl(30 15% 95%);
   --sidebar-border: hsl(20 6% 20%);
   --sidebar-ring: hsl(20 75% 55%);
+}
+
+/*
+ * Text contrast: High (issue #153). The palette variables are already moved to
+ * AAA (lib/palette.ts); here text faded with an opacity modifier reads at its
+ * full colour. /30 and /40 are left: disabled items, icons and decoration.
+ * Outside any layer, so it wins over the utilities.
+ */
+html[data-contrast="high"] :is(
+    .text-muted-foreground\/50, .text-muted-foreground\/60, .text-muted-foreground\/70, .text-muted-foreground\/80, .text-muted-foreground\/90
+  ) {
+  color: var(--muted-foreground);
+}
+html[data-contrast="high"] :is(
+    .text-foreground\/50, .text-foreground\/60, .text-foreground\/70, .text-foreground\/80, .text-foreground\/85, .text-foreground\/90
+  ) {
+  color: var(--foreground);
+}
+html[data-contrast="high"] :is(.text-sidebar-foreground\/50, .text-sidebar-foreground\/60, .text-sidebar-foreground\/70, .text-sidebar-foreground\/80) {
+  color: var(--sidebar-foreground);
+}
+html[data-contrast="high"] :is(.placeholder\:text-muted-foreground\/50, .placeholder\:text-muted-foreground\/60)::placeholder {
+  color: var(--muted-foreground);
 }
 
 @layer base {
@@ -270,7 +296,9 @@
 
 /* Expand tap area for small icon buttons on touch devices without affecting layout */
 @media (pointer: coarse) {
-  .touch-expand {
+  /* Only a control that is not positioned already: an absolute one (a search field's clear ✕)
+     keeps its place, and its ::before still has it to hang on. */
+  .touch-expand:not(.absolute):not(.fixed):not(.sticky) {
     position: relative;
   }
   .touch-expand::before {
@@ -293,10 +321,13 @@ select option {
   color: var(--popover-foreground);
 }
 
-/* Thin, quiet scrollbars that only show a thumb, no track or arrows. */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in oklab, var(--muted-foreground) 35%, transparent) transparent;
+/* Thin, quiet scrollbars that only show a thumb, no track or arrows. In the base layer, so a
+   component's own [scrollbar-width:none] (a utility) still hides its bar. */
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 35%, transparent) transparent;
+  }
 }
 
 /* Composer: show which image is selected (click it, then Delete removes it). */
@@ -307,6 +338,330 @@ select option {
 .ProseMirror img.ProseMirror-selectednode {
   outline: 3px solid var(--primary);
   outline-offset: 2px;
+}
+
+/* Task notes (Markdown): blocks a line apart, as the plain text had them; lists,
+   checklists, quotes and code as other apps show them. */
+.task-notes > * + *,
+.task-notes li > * + * {
+  margin-top: 1lh;
+}
+.task-notes li > ul,
+.task-notes li > ol {
+  margin-top: 0;
+}
+.task-notes h1,
+.task-notes h2,
+.task-notes h3 {
+  font-weight: 600;
+}
+.task-notes h1 {
+  font-size: 1.2em;
+}
+.task-notes h2 {
+  font-size: 1.1em;
+}
+/* Mail's rich text (the composer, a reply's quote, a signature's preview): the
+   "prose" classes these carry have no plugin behind them, so Tailwind's reset
+   left lists without bullets or numbers. */
+.mail-rich ul {
+  list-style: disc;
+  padding-left: 1.5rem;
+}
+.mail-rich ol {
+  list-style: decimal;
+  padding-left: 1.5rem;
+}
+.mail-rich ul ul {
+  list-style: circle;
+}
+.mail-rich blockquote {
+  border-left: 2px solid var(--border);
+  padding-left: 0.75rem;
+  color: var(--muted-foreground);
+}
+/* A signature keeps its own layout (tables, images in a row) as mail clients
+   show it, not Tailwind's reset (block images, collapsed table borders). In
+   the composer it is one block: selected, it is outlined. */
+.email-signature img {
+  display: inline;
+}
+.email-signature table {
+  border-collapse: separate;
+}
+/* In dark mode a signature with colours of its own (dark text, made for a
+   white page) is shown on white, as most recipients will see it. */
+.dark .email-signature:has([style*="color"], font[color], [bgcolor]) {
+  background: #ffffff;
+  color: #1f1f1f;
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+.ProseMirror .email-signature.ProseMirror-selectednode {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.task-notes ul {
+  list-style: disc;
+  padding-left: 1.25rem;
+}
+.task-notes ol {
+  list-style: decimal;
+  padding-left: 1.5rem;
+}
+.task-notes ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0.125rem;
+}
+.task-notes ul[data-type="taskList"] > li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+.task-notes ul[data-type="taskList"] > li > label {
+  display: flex;
+  align-items: center;
+  height: 1lh;
+  user-select: none;
+}
+.task-notes ul[data-type="taskList"] > li > div {
+  flex: 1;
+  min-width: 0;
+  /* Beside its box, not a line below it (li > * + * spaces other list items). */
+  margin-top: 0;
+}
+.task-notes ul[data-type="taskList"] > li[data-checked="true"] > div {
+  color: var(--muted-foreground);
+  text-decoration: line-through;
+}
+.task-notes blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 0.75rem;
+  color: var(--muted-foreground);
+}
+.task-notes code {
+  border-radius: 3px;
+  background: var(--muted);
+  padding: 0 0.25em;
+  font-size: 0.9em;
+}
+.task-notes pre {
+  overflow-x: auto;
+  border-radius: 4px;
+  background: var(--muted);
+  padding: 0.5rem;
+}
+.task-notes pre code {
+  background: none;
+  padding: 0;
+}
+.task-notes hr {
+  border-color: var(--border);
+}
+
+/* Notes: a note shown and in its editor (headings, lists, checklists,
+   tables, code, pictures). */
+.note-body {
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+/* A link to an attachment or to a file of My files: a chip with a clip
+   (the editor keeps `attachment:`/`files:`, the shown note the app's address). */
+.note-body a[href^="attachment:"],
+.note-body a[href^="files:"],
+.note-body a[data-file-link],
+.note-body a[href*="/api/notebook/attachments/"]:not(:has(img)) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25em;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  padding: 0 0.5em;
+  text-decoration: none;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.note-body a[href^="attachment:"]::before,
+.note-body a[href^="files:"]::before,
+.note-body a[data-file-link]::before,
+.note-body a[href*="/api/notebook/attachments/"]:not(:has(img))::before {
+  content: "";
+  width: 0.9em;
+  height: 0.9em;
+  flex-shrink: 0;
+  background-color: currentColor;
+  -webkit-mask: var(--note-clip) center / contain no-repeat;
+  mask: var(--note-clip) center / contain no-repeat;
+}
+.note-body {
+  /* lucide's paperclip. */
+  --note-clip: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48'/%3E%3C/svg%3E");
+}
+.note-body > * + *,
+.note-body > div > * + *,
+.note-body li > * + * {
+  margin-top: 0.75em;
+}
+.note-body li > ul,
+.note-body li > ol {
+  margin-top: 0;
+}
+.note-body h1,
+.note-body h2,
+.note-body h3,
+.note-body h4,
+.note-body h5,
+.note-body h6 {
+  font-weight: 600;
+  line-height: 1.3;
+}
+.note-body h1 {
+  font-size: 1.6em;
+}
+.note-body h2 {
+  font-size: 1.35em;
+}
+.note-body h3 {
+  font-size: 1.15em;
+}
+.note-body ul {
+  list-style: disc;
+  padding-left: 1.5rem;
+}
+.note-body ol {
+  list-style: decimal;
+  padding-left: 1.5rem;
+}
+.note-body ul[data-type="taskList"],
+.note-body ul:has(> li > input[type="checkbox"]) {
+  list-style: none;
+  padding-left: 0.125rem;
+}
+.note-body ul[data-type="taskList"] > li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+.note-body ul[data-type="taskList"] > li > div {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0;
+}
+.note-body li > input[type="checkbox"] {
+  margin-right: 0.5rem;
+}
+.note-body a[href] {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.note-body blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 0.75rem;
+  color: var(--muted-foreground);
+}
+.note-body code {
+  border-radius: 3px;
+  background: var(--muted);
+  padding: 0 0.25em;
+  font-size: 0.9em;
+}
+.note-body pre {
+  overflow-x: auto;
+  border-radius: 4px;
+  background: var(--muted);
+  padding: 0.5rem 0.75rem;
+}
+.note-body pre code {
+  background: none;
+  padding: 0;
+}
+.note-body hr {
+  border-color: var(--border);
+}
+.note-body img {
+  max-width: 100%;
+  height: auto;
+}
+.note-body img:not([src]) {
+  display: none;
+}
+.note-body table {
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+}
+.note-body th,
+.note-body td {
+  border: 1px solid var(--border);
+  padding: 0.25rem 0.5rem;
+  vertical-align: top;
+}
+.note-body th {
+  background: var(--muted);
+  font-weight: 600;
+}
+/* A highlight with a light background keeps dark text in the dark theme too. */
+.note-body mark {
+  background-color: hsl(48 96% 76%);
+  color: hsl(20 15% 10%);
+  border-radius: 2px;
+}
+.note-body mark[style*="background-color"] {
+  color: hsl(20 15% 10%);
+}
+/* The editor's tables: cells selected for merging, and the last cell's paragraph. */
+.note-body .ProseMirror table,
+.ProseMirror.note-body table {
+  display: table;
+  table-layout: auto;
+}
+.note-body .selectedCell {
+  position: relative;
+}
+.note-body .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in oklab, var(--primary) 18%, transparent);
+  pointer-events: none;
+}
+.note-body td > p,
+.note-body th > p {
+  margin: 0;
+}
+/* [[Title]] links in the editor (Ctrl/Cmd+click opens them). */
+.note-body .note-wiki-link {
+  color: var(--primary);
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+/* A Mermaid block in the editor: its diagram, its source when asked for. */
+.note-body .note-mermaid > figure {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.5rem;
+  background: var(--background);
+}
+.note-body .note-mermaid[data-source="hidden"] > pre {
+  display: none;
+}
+.note-body .note-mermaid > .note-mermaid-bar {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.note-body .note-mermaid > .note-mermaid-bar button {
+  border-radius: 4px;
+  padding: 0 0.375rem;
+}
+.note-body .note-mermaid > .note-mermaid-bar button:hover {
+  background: var(--accent);
+  color: var(--foreground);
 }
 
 /* While a window is moved or resized: no text selection, and message frames
@@ -350,4 +705,138 @@ mark.search-hit {
   color: var(--search-hit-foreground);
   border-radius: 2px;
   padding: 0 1px;
+}
+/* Find in a note (Ctrl+F). */
+.note-find-hit {
+  background-color: var(--search-hit);
+  color: var(--search-hit-foreground);
+}
+.note-find-current {
+  outline: 2px solid var(--primary);
+  border-radius: 2px;
+}
+
+/*
+ * Syntax colours for code (lib/syntax.ts: highlight.js classes as hl-*),
+ * in Notes, chat snippets and chat code blocks. Close to GitHub's, light and dark.
+ */
+.hl-comment,
+.hl-quote,
+.hl-meta {
+  color: #6e7781;
+  font-style: italic;
+}
+.hl-keyword,
+.hl-selector-tag,
+.hl-doctag,
+.hl-template-tag,
+.hl-type {
+  color: #cf222e;
+}
+.hl-string,
+.hl-regexp,
+.hl-addition,
+.hl-meta .hl-string {
+  color: #0a3069;
+}
+.hl-number,
+.hl-literal,
+.hl-variable,
+.hl-template-variable,
+.hl-attr,
+.hl-attribute,
+.hl-selector-attr,
+.hl-selector-class,
+.hl-selector-id,
+.hl-built_in,
+.hl-symbol,
+.hl-link {
+  color: #0550ae;
+}
+.hl-title,
+.hl-section,
+.hl-name,
+.hl-selector-pseudo {
+  color: #8250df;
+}
+.hl-tag,
+.hl-bullet,
+.hl-params,
+.hl-subst {
+  color: #116329;
+}
+.hl-deletion {
+  color: #82071e;
+  background: #ffebe9;
+}
+.hl-addition {
+  background: #dafbe1;
+}
+.hl-emphasis {
+  font-style: italic;
+}
+.hl-strong {
+  font-weight: 600;
+}
+.dark .hl-comment,
+.dark .hl-quote,
+.dark .hl-meta {
+  color: #8b949e;
+}
+.dark .hl-keyword,
+.dark .hl-selector-tag,
+.dark .hl-doctag,
+.dark .hl-template-tag,
+.dark .hl-type {
+  color: #ff7b72;
+}
+.dark .hl-string,
+.dark .hl-regexp,
+.dark .hl-addition,
+.dark .hl-meta .hl-string {
+  color: #a5d6ff;
+}
+.dark .hl-number,
+.dark .hl-literal,
+.dark .hl-variable,
+.dark .hl-template-variable,
+.dark .hl-attr,
+.dark .hl-attribute,
+.dark .hl-selector-attr,
+.dark .hl-selector-class,
+.dark .hl-selector-id,
+.dark .hl-built_in,
+.dark .hl-symbol,
+.dark .hl-link {
+  color: #79c0ff;
+}
+.dark .hl-title,
+.dark .hl-section,
+.dark .hl-name,
+.dark .hl-selector-pseudo {
+  color: #d2a8ff;
+}
+.dark .hl-tag,
+.dark .hl-bullet,
+.dark .hl-params,
+.dark .hl-subst {
+  color: #7ee787;
+}
+.dark .hl-deletion {
+  color: #ffdcd7;
+  background: #67060c;
+}
+.dark .hl-addition {
+  background: #033a16;
+}
+
+/* A busy block of a calendar shared "Free/busy only" (calendar/calendarUtils BUSY_CLASSES):
+   neutral diagonal hatching, the same in every event colour scheme. */
+.calendar-busy-hatch {
+  background-color: color-mix(in oklab, var(--muted-foreground) 18%, transparent);
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--muted-foreground) 14%, transparent) 0 3px,
+    transparent 3px 9px
+  );
 }

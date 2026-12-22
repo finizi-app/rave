@@ -6,6 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { translate } from "@/lib/i18n";
 import { ensureMessage, useDeleteMessage, useMoveMessage, useUpdateFlags } from "@/hooks/useMessages";
+import { useUiStore } from "@/stores/useUiStore";
 import { useFolders } from "@/hooks/useFolders";
 import { useReportHam, useReportSpam } from "@/hooks/useSpamReport";
 import { useSnoozedFolder } from "@/hooks/useSnooze";
@@ -67,15 +68,17 @@ export function useSwipeActions(): {
   const reportSpam = useReportSpam();
   const reportHam = useReportHam();
 
+  // The open folder's (a shared mailbox has its own Archive, Trash and Junk).
+  const activeFolder = useUiStore((s) => s.activeFolder);
   const folders = useMemo<SwipeFolders>(() => {
     const list = foldersData?.folders ?? [];
     return {
-      archive: findSpecialFolder(list, "archive"),
-      trash: findSpecialFolder(list, "trash"),
-      spam: findSpecialFolder(list, "spam"),
+      archive: findSpecialFolder(list, "archive", activeFolder),
+      trash: findSpecialFolder(list, "trash", activeFolder),
+      spam: findSpecialFolder(list, "spam", activeFolder),
       snoozed,
     };
-  }, [foldersData, snoozed]);
+  }, [foldersData, snoozed, activeFolder]);
 
   const { mutate: setFlags } = updateFlags;
   const { mutateAsync: move } = moveMessage;

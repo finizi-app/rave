@@ -1,17 +1,19 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { CalendarPlus, Download, Plus } from "lucide-react";
+import { CalendarPlus, Download, Images, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useExportNotice } from "@/hooks/useAdmin";
 import { useCalDavAccounts, useCalDavDialog } from "@/hooks/useCalDavAccounts";
-import { useFetchAccounts } from "@/hooks/useFetchAccounts";
+import { SHARED_OAUTH_KEY, useFetchAccounts } from "@/hooks/useFetchAccounts";
+import { useUiStore } from "@/stores/useUiStore";
 import { useGoogleCalendars } from "@/hooks/useGoogleCalendars";
 import { useIdentities } from "@/hooks/useIdentities";
+import { useImmichAccount } from "@/hooks/useImmich";
 import { useServerCapability } from "@/hooks/usePgp";
 import { DemoLocked, LOCKED_CLASS, useDemo } from "@/components/shared/DemoLocked";
-import { translate, useTranslations } from "@/lib/i18n";
+import { getLocale, translate, useTranslations } from "@/lib/i18n";
 import { useSettingsTarget } from "@/lib/settingsTarget";
 import { formatDate } from "../format";
 import { SettingsLoading, SettingsPage, SettingsSection } from "../SettingsUi";
@@ -22,6 +24,7 @@ import { OVERVIEW_ID } from "./AddressSummary";
 import { CalDavAccountCard } from "./CalDavAccountCard";
 import { CalDavDialog } from "./CalDavDialog";
 import { CalendarSubscriptions } from "./CalendarSubscriptions";
+import { ImmichCard, ImmichDialog, useImmichDialog } from "./ImmichCard";
 import { MailboxCard } from "./MailboxCard";
 import { connectedAccounts, withAddress, MAILBOX_KEY, outgoingServers, ownerKey, type AccountsContext } from "./model";
 import { OutgoingServerCard } from "./OutgoingServerCard";
@@ -46,15 +49,50 @@ const CALENDAR_OUTCOMES = {
   unavailable: ["outcomeUnavailable", "error"],
 } as const;
 
+/** What a Google connect turned on (`&connected=calendar,contacts,tasks,drive`) → its name's key. */
+const GOOGLE_FEATURES = { calendar: "featureCalendars", contacts: "featureContacts", tasks: "featureTasks", drive: "featureDrive" } as const;
+
+/**
+ * The message for a Google connect that went through: the account and what
+ * it turned on ("anna@gmail.com connected: calendars and Google Drive"), or
+ * the general one from servers that do not say.
+ */
+function googleConnectedText(q: URLSearchParams): string {
+  const t = translate("settings.calendars");
+  const account = q.get("account");
+  const names = (q.get("connected") ?? "")
+    .split(",")
+    .filter((f): f is keyof typeof GOOGLE_FEATURES => f in GOOGLE_FEATURES)
+    .map((f) => t(GOOGLE_FEATURES[f]));
+  if (!account || names.length === 0) return t("outcomeConnected");
+  let what: string;
+  try {
+    what = new Intl.ListFormat(getLocale(), { type: "conjunction" }).format(names);
+  } catch {
+    what = names.join(", ");
+  }
+  return t("outcomeConnectedWhat", { account, what });
+}
+
 /** Say how a sign-in went, then drop the note from the URL. Returns which sign-in it was. */
 function announceOutcome(): "mail" | "calendar" | null {
+  const q = new URLSearchParams(window.location.search);
+  // A Drive connect started in Files goes back there (FilesImport takeDriveConnectReturn).
+  if (q.has("google_for")) return null;
   const mail = window.location.search.match(/[?&]fetch_oauth=(\w+)/);
   const calendar = window.location.search.match(/[?&]google=(\w+)/);
   if (!mail && !calendar) return null;
-  const [key, kind] = mail
-    ? (MAIL_OUTCOMES[mail[1] as keyof typeof MAIL_OUTCOMES] ?? MAIL_OUTCOMES.failed)
-    : (CALENDAR_OUTCOMES[calendar![1] as keyof typeof CALENDAR_OUTCOMES] ?? CALENDAR_OUTCOMES.failed);
-  const text = translate(mail ? "settings.otherAccounts" : "settings.calendars")(key);
+  let text: string;
+  let kind: "success" | "error";
+  if (mail) {
+    const [key, k] = MAIL_OUTCOMES[mail[1] as keyof typeof MAIL_OUTCOMES] ?? MAIL_OUTCOMES.failed;
+    text = translate("settings.otherAccounts")(key);
+    kind = k;
+  } else {
+    const [key, k] = CALENDAR_OUTCOMES[calendar![1] as keyof typeof CALENDAR_OUTCOMES] ?? CALENDAR_OUTCOMES.failed;
+    text = key === "outcomeConnected" ? googleConnectedText(q) : translate("settings.calendars")(key);
+    kind = k;
+  }
   if (kind === "success") toast.success(text);
   else toast.error(text);
   history.replaceState(null, "", window.location.pathname + window.location.hash);
@@ -86,6 +124,10 @@ export function AccountsSettings() {
   const caldav = useCalDavAccounts();
   const caldavAccounts = caldav.data?.available ? caldav.data.accounts : [];
   const openCalDav = useCalDavDialog((d) => d.openNew);
+  // Immich (#99): with Files on the server; one server per user.
+  const immich = useImmichAccount(true);
+  const immichAccount = immich.data?.account ?? null;
+  const openImmich = useImmichDialog((d) => d.openNew);
   // An administrator exported this mailbox: told here until dismissed.
   const exportNotice = useExportNotice();
   const [adding, setAdding] = useState(false);
@@ -97,6 +139,12 @@ export function AccountsSettings() {
   useEffect(() => {
     const outcome = announceOutcome();
     if (!outcome) return;
+    // A shared mailbox's sign-in (Administration → Shared mailboxes): back there.
+    if (outcome === "mail" && sessionStorage.getItem(SHARED_OAUTH_KEY)) {
+      sessionStorage.removeItem(SHARED_OAUTH_KEY);
+      useUiStore.getState().setSettingsTab("users");
+      return;
+    }
     oauthReturn.current = outcome;
     // A first calendar sync runs in the background; show its calendars when they arrive.
     const t1 = setTimeout(() => void refetchCalendars(), 3000);
@@ -118,6 +166,7 @@ export function AccountsSettings() {
     ...accounts.map((a) => ({ key: a.key, error: accountProblem(a) })),
     ...servers.map((s) => ({ key: s.key, error: null })),
     ...caldavAccounts.map((a) => ({ key: `caldav-${a.id}`, error: a.status === "error" || a.status === "needs_auth" ? (a.error ?? a.status) : null })),
+    ...(immichAccount ? [{ key: "immich", error: immich.data?.problem && immich.data.problem !== "unreachable" ? immich.data.problem : null }] : []),
   ];
   const cardsOpen = useCardsOpen(cards, !loading);
   const { openCard } = cardsOpen;
@@ -137,9 +186,10 @@ export function AccountsSettings() {
   const target = useSettingsTarget((s) => s.id);
   const targetSeq = useSettingsTarget((s) => s.seq);
   const claims: Record<string, string[]> = {
-    [MAILBOX_KEY]: ["setting-mailbox"],
+    [MAILBOX_KEY]: ["setting-mailbox", "setting-auto-empty"],
     ...Object.fromEntries(accounts.map((a) => [a.key, [`account-card-${a.key}`]])),
     ...Object.fromEntries(servers.map((s) => [s.key, ["setting-outgoing-servers", `account-card-${s.key}`]])),
+    ...Object.fromEntries(caldavAccounts.map((a) => [`caldav-${a.id}`, [`account-card-caldav-${a.id}`]])),
   };
   const claimed = target ? Object.keys(claims).filter((k) => claims[k].includes(target)) : [];
   const claimedKey = claimed.join(",");
@@ -169,14 +219,17 @@ export function AccountsSettings() {
     return {
       identity,
       // A switched-off account still owns the address: named, marked off.
+      // The demo's example accounts are never fetched, but their mail is there.
       receivesIn: !owner
         ? t("receivesMailbox")
         : owner.mail
           ? owner.mail.enabled
             ? owner.name
-            : t("receivesOff", { name: owner.name })
+            : demo
+              ? td("receivesDemo", { name: owner.name })
+              : t("receivesOff", { name: owner.name })
           : null,
-      fetched: !owner || !!owner.mail?.enabled,
+      fetched: !owner || !!owner.mail?.enabled || (demo && !!owner.mail),
       fixedEmail: owner != null && identity.email.toLowerCase() === owner.email.toLowerCase(),
     };
   });
@@ -192,25 +245,50 @@ export function AccountsSettings() {
       title={t("title")}
       description={t("description")}
       actions={
-        canAdd ? (
-          !adding && (
-            <Button type="button" onClick={() => setAdding(true)}>
-              <Plus className="size-4" />
-              {t("addAccount")}
-            </Button>
-          )
-        ) : (
-          demo && (
-            <DemoLocked reason="lockedServers">
-              {(locked) => (
-                <Button type="button" className={LOCKED_CLASS} {...locked}>
+        <div className="flex flex-wrap justify-end gap-2">
+          {canAdd
+            ? !adding && (
+                <Button type="button" onClick={() => setAdding(true)}>
                   <Plus className="size-4" />
                   {t("addAccount")}
                 </Button>
+              )
+            : demo && (
+                <DemoLocked reason="lockedServers">
+                  {(locked) => (
+                    <Button type="button" className={LOCKED_CLASS} {...locked}>
+                      <Plus className="size-4" />
+                      {t("addAccount")}
+                    </Button>
+                  )}
+                </DemoLocked>
               )}
-            </DemoLocked>
-          )
-        )
+          {caldav.data?.available ? (
+            <>
+              <Button type="button" variant="outline" onClick={openCalDav}>
+                <CalendarPlus className="size-4" />
+                {t("addCalDav")}
+              </Button>
+              {immich.available && immich.data && !immichAccount && (
+                <Button type="button" variant="outline" onClick={openImmich}>
+                  <Images className="size-4" />
+                  {t("addImmich")}
+                </Button>
+              )}
+            </>
+          ) : (
+            demo && (
+              <DemoLocked reason="lockedServers">
+                {(locked) => (
+                  <Button type="button" variant="outline" className={LOCKED_CLASS} {...locked}>
+                    <CalendarPlus className="size-4" />
+                    {t("addCalDav")}
+                  </Button>
+                )}
+              </DemoLocked>
+            )
+          )}
+        </div>
       }
     >
       {demo && (
@@ -260,27 +338,8 @@ export function AccountsSettings() {
         id="setting-connected-accounts"
         title={t("connected")}
         card={false}
-        actions={
-          caldav.data?.available ? (
-            <Button variant="outline" size="sm" onClick={openCalDav}>
-              <CalendarPlus className="size-4" />
-              {t("addCalDav")}
-            </Button>
-          ) : (
-            demo && (
-              <DemoLocked reason="lockedServers">
-                {(locked) => (
-                  <Button variant="outline" size="sm" className={LOCKED_CLASS} {...locked}>
-                    <CalendarPlus className="size-4" />
-                    {t("addCalDav")}
-                  </Button>
-                )}
-              </DemoLocked>
-            )
-          )
-        }
       >
-        {accounts.length === 0 && caldavAccounts.length === 0 ? (
+        {accounts.length === 0 && caldavAccounts.length === 0 && !immichAccount ? (
           <div className="rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">{t("none")}</div>
         ) : (
           <div className="space-y-4">
@@ -295,11 +354,13 @@ export function AccountsSettings() {
                 onToggle={() => cardsOpen.toggle(`caldav-${a.id}`)}
               />
             ))}
+            {immichAccount && <ImmichCard account={immichAccount} problem={immich.data?.problem ?? null} open={cardsOpen.isOpen("immich")} onToggle={() => cardsOpen.toggle("immich")} />}
           </div>
         )}
       </SettingsSection>
 
       <CalDavDialog />
+      <ImmichDialog allowsPrivate={immich.data?.allows_private ?? false} />
       <CalendarSubscriptions />
 
       {identitySmtp && (

@@ -44,6 +44,12 @@ pub struct ExportPlan {
     pub rave_dirs: Vec<(String, PathBuf)>,
     /// DATA_DIR: where the database snapshot is made for a moment.
     pub data_dir: PathBuf,
+    /// FILES_DIR, when set: a data directory's files are exported from
+    /// `FILES_DIR/<its name>` (when there) into its `files/`, as without.
+    pub files_dir: Option<PathBuf>,
+    /// Calendars other users share with this one (`calendar::sharing`):
+    /// listed in the manifest only; their events are their owners' data.
+    pub calendar_memberships: Vec<crate::calendar::sharing::Membership>,
 }
 
 /// `manifest.json`, the archive's last entry.
@@ -60,6 +66,16 @@ pub struct Manifest {
     pub sieve_scripts: Vec<String>,
     pub active_sieve_script: Option<String>,
     pub rave_data_files: u64,
+    /// Files and folders of My files (`crate::files`), listed with their
+    /// paths and versions in `rave-data/files/manifest.json`; their bytes
+    /// are the blobs in `rave-data/files/blobs/`.
+    pub files: u64,
+    /// Notes (`crate::notebook`), also as Markdown files in
+    /// `rave-data/notes/Notes.zip` (as Notes → Export makes it).
+    pub notes: u64,
+    /// Calendars other users share with the user (owner, calendar uid,
+    /// role); their events are not in this archive (they are the owners').
+    pub calendar_memberships: Vec<crate::calendar::sharing::Membership>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -76,6 +92,7 @@ impl ExportPlan {
         doveadm: &Doveadm,
         login: &str,
         data_dir: &str,
+        files_dir: Option<&str>,
         hashes: &[String],
     ) -> Result<Self, DoveadmError> {
         let mailboxes = doveadm.mailboxes(login).await?;
@@ -101,6 +118,8 @@ impl ExportPlan {
             sieve,
             rave_dirs,
             data_dir: PathBuf::from(data_dir),
+            files_dir: files_dir.map(PathBuf::from),
+            calendar_memberships: Vec::new(),
         })
     }
 
@@ -288,11 +307,74 @@ impl<W: Write> Archive<W> {
         Ok((count, skipped))
     }
 
-    /// A data directory of the user's; returns the number of files.
-    fn rave_dir(&mut self, name: &str, dir: &Path, data_dir: &Path) -> io::Result<u64> {
+    /// The Files manifest of a data directory (see [`Manifest::files`]);
+    /// returns the number of entries.
+    fn files_manifest(&mut self, name: &str, dir: &Path) -> io::Result<u64> {
+        let Some(m) = crate::files::export_manifest(&dir.join("db.sqlite")) else { return Ok(0) };
+        let count = m["entries"].as_array().map_or(0, |e| e.len() as u64);
+        let json = serde_json::to_vec_pretty(&m).map_err(io::Error::other)?;
+        self.bytes(&format!("{name}/{}/manifest.json", crate::files::store::DIR), &json)?;
+        Ok(count)
+    }
+
+    /// The data directory's notes (`crate::notebook`) as the Markdown zip
+    /// Notes itself exports, `<name>/notes/Notes.zip`: readable without
+    /// Rave, beside the database that holds them. Returns the number of
+    /// notes; a notebook that cannot be written is left to the database.
+    fn notes_zip(&mut self, name: &str, dir: &Path, files: Option<&Path>, data_dir: &Path) -> io::Result<u64> {
+        let db = dir.join("db.sqlite");
+        if !db.is_file() {
+            return Ok(0);
+        }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+            return Ok(0);
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+        if !crate::notebook::db::has_notebook(&conn) {
+            return Ok(0);
+        }
+        let hash = dir.file_name().map(|h| h.to_string_lossy().to_string()).unwrap_or_default();
+        let store = crate::files::store::Store::for_user(
+            &data_dir.to_string_lossy(),
+            files.and_then(|f| f.parent()).map(|f| f.to_string_lossy().to_string()).as_deref(),
+            &hash,
+        );
+        // One read transaction: the notes as they were at one moment.
+        let tmp = Snapshot(data_dir.join(format!(".export-notes-{}.zip", uuid::Uuid::new_v4())));
+        let written = conn.execute_batch("BEGIN").map_err(|e| e.to_string()).and_then(|()| {
+            let file = File::create(&tmp.0).map_err(|e| e.to_string())?;
+            let blob = |sha: &str| store.as_ref().map(|s| s.blob_path(sha));
+            crate::notebook::export::write_zip(&conn, None, &blob, file).map_err(|e| format!("{e:?}"))
+        });
+        let _ = conn.execute_batch("ROLLBACK");
+        let exported = match written {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!(error = %e, "Export: the notes could not be written as Markdown");
+                return Ok(0);
+            }
+        };
+        let f = File::open(&tmp.0)?;
+        let meta = f.metadata()?;
+        self.dir(&format!("{name}/notes"))?;
+        let now = self.now;
+        self.file(&format!("{name}/notes/Notes.zip"), meta.len(), now, f)?;
+        Ok(exported.notes as u64)
+    }
+
+    /// A data directory of the user's; returns the number of files. Its
+    /// Files store is `files/` in it, or `files` (`FILES_DIR/<user>`) when
+    /// given: exported as `files/` either way.
+    fn rave_dir(&mut self, name: &str, dir: &Path, files: Option<&Path>, data_dir: &Path) -> io::Result<u64> {
         self.dir(name)?;
-        let mut files = 0;
+        let mut count = 0;
         let mut stack = vec![(dir.to_path_buf(), name.to_string())];
+        if let Some(f) = files {
+            let dst = format!("{name}/{}", crate::files::store::DIR);
+            self.dir(&dst)?;
+            stack.push((f.to_path_buf(), dst));
+        }
+        let store_root = files.map(Path::to_path_buf).unwrap_or_else(|| dir.join(crate::files::store::DIR));
         while let Some((src, dst)) = stack.pop() {
             let mut entries: Vec<_> = std::fs::read_dir(&src).into_iter().flatten().flatten().collect();
             entries.sort_by_key(|e| e.file_name());
@@ -301,8 +383,18 @@ impl<W: Write> Archive<W> {
                 let path = format!("{dst}/{file_name}");
                 // Symlinks are not followed (nothing outside the directory).
                 let Ok(t) = e.file_type() else { continue };
-                // Converted office previews: derived data, made again on view.
-                if t.is_dir() && src == dir && file_name == crate::office_preview::CACHE_DIR {
+                // Converted office previews, mail attachments' thumbnails and
+                // videos converted for the browser: derived data, made again on view.
+                if t.is_dir() && src == dir && (file_name == crate::office_preview::CACHE_DIR || file_name == crate::files::mail_thumbs::DIR || file_name == crate::video_transcode::DIR) {
+                    continue;
+                }
+                // The store is exported from FILES_DIR (an old `files/` left in
+                // DATA_DIR would clash with it).
+                if t.is_dir() && src == dir && files.is_some() && file_name == crate::files::store::DIR {
+                    continue;
+                }
+                // Uploads that never finished, and thumbnails (made again on view).
+                if t.is_dir() && src == store_root && (file_name == "tmp" || file_name == crate::files::store::THUMBS) {
                     continue;
                 }
                 if t.is_dir() {
@@ -333,10 +425,10 @@ impl<W: Write> Archive<W> {
                 let Ok(f) = File::open(&source) else { continue };
                 let meta = f.metadata()?;
                 self.file(&path, meta.len(), mtime(&meta), f)?;
-                files += 1;
+                count += 1;
             }
         }
-        Ok(files)
+        Ok(count)
     }
 }
 
@@ -366,9 +458,22 @@ pub fn write_archive<W: Write>(plan: &ExportPlan, out: W) -> io::Result<(Manifes
         sieve_names.push(s.name.clone());
     }
 
-    let mut rave_files = 0;
+    let (mut rave_files, mut files, mut notes) = (0, 0, 0);
     for (name, dir) in &plan.rave_dirs {
-        rave_files += a.rave_dir(name, dir, &plan.data_dir)?;
+        // FILES_DIR/<user>, when set and there (else what DATA_DIR has:
+        // files not moved yet). A FILES_DIR that cannot be reached, or is not
+        // this DATA_DIR's, fails the export rather than leave the files out
+        // while the manifest lists them.
+        let store = plan.files_dir.as_ref().and_then(|f| dir.file_name().map(|h| f.join(h))).filter(|d| d.is_dir());
+        if store.is_none()
+            && let Some(f) = &plan.files_dir
+            && let Err(p) = crate::files::marker::status(&plan.data_dir, Some(f))
+        {
+            return Err(io::Error::other(p.log_message()));
+        }
+        rave_files += a.rave_dir(name, dir, store.as_deref(), &plan.data_dir)?;
+        files += a.files_manifest(name, dir)?;
+        notes += a.notes_zip(name, dir, store.as_deref(), &plan.data_dir)?;
     }
 
     let manifest = Manifest {
@@ -382,6 +487,9 @@ pub fn write_archive<W: Write>(plan: &ExportPlan, out: W) -> io::Result<(Manifes
         sieve_scripts: sieve_names,
         active_sieve_script: plan.sieve.iter().find(|s| s.active).map(|s| s.name.clone()),
         rave_data_files: rave_files,
+        files,
+        notes,
+        calendar_memberships: plan.calendar_memberships.clone(),
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
     a.bytes("manifest.json", &json)?;
@@ -510,6 +618,8 @@ mod tests {
         // Converted office previews: derived, left out of the export.
         std::fs::create_dir_all(user_dir.join(crate::office_preview::CACHE_DIR)).unwrap();
         std::fs::write(user_dir.join(crate::office_preview::CACHE_DIR).join("ab.pdf"), "%PDF-").unwrap();
+        std::fs::create_dir_all(user_dir.join(crate::files::mail_thumbs::DIR)).unwrap();
+        std::fs::write(user_dir.join(crate::files::mail_thumbs::DIR).join("m01"), "jpeg").unwrap();
         let conn = rusqlite::Connection::open(user_dir.join("db.sqlite")).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('kept');").unwrap();
         // Left open, as Rave's pool would: the row may be only in the WAL.
@@ -519,7 +629,7 @@ mod tests {
 
     async fn plan(f: &Fixture) -> ExportPlan {
         let api = Doveadm::with_key(&f.url, KEY);
-        ExportPlan::gather(&api, "anna@example.com", f.data_dir.to_str().unwrap(), &["aa11".into(), "nope".into()])
+        ExportPlan::gather(&api, "anna@example.com", f.data_dir.to_str().unwrap(), None, &["aa11".into(), "nope".into()])
             .await
             .unwrap()
     }
@@ -546,6 +656,7 @@ mod tests {
         assert_eq!(get("rave-data/search/meta.json"), b"{}");
         assert!(!e.keys().any(|k| k.ends_with("-wal") || k.ends_with("-shm")));
         assert!(!e.keys().any(|k| k.contains(crate::office_preview::CACHE_DIR)));
+        assert!(!e.keys().any(|k| k.contains(crate::files::mail_thumbs::DIR)));
 
         // The database is a consistent copy with the row, and no snapshot is left behind.
         let db = tempfile::NamedTempFile::new().unwrap();
@@ -565,6 +676,142 @@ mod tests {
             manifest.folders.iter().map(|f| (f.name.as_str(), f.messages)).collect::<Vec<_>>(),
             [("INBOX", 2), ("Archive/2024", 1), ("Köp", 1), ("Sent", 0)]
         );
+    }
+
+    #[test]
+    fn files_are_exported_as_blobs_with_a_manifest_without_unfinished_uploads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let user_dir = data_dir.join("bb22");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let store = crate::files::store::Store::for_user(data_dir.to_str().unwrap(), None, "bb22").unwrap();
+        let sha = "ab".repeat(32);
+        std::fs::create_dir_all(store.blob_path(&sha).parent().unwrap()).unwrap();
+        std::fs::write(store.blob_path(&sha), b"hello").unwrap();
+        std::fs::create_dir_all(store.root().join("tmp")).unwrap();
+        std::fs::write(store.root().join("tmp/partial"), b"half").unwrap();
+        {
+            let mut conn = rusqlite::Connection::open(user_dir.join("db.sqlite")).unwrap();
+            crate::auth::user_data::run_user_migrations(&mut conn).unwrap();
+            let d = crate::files::db::create_folder(&conn, None, "Projects", 1).unwrap();
+            let c = crate::files::db::NewContent { sha256: sha.clone(), size: 5, mime: "text/plain".into(), created_by: "web".into(), note: None, source: "upload".into() };
+            crate::files::db::add_file(&conn, Some(d.id), "a.txt", &c, crate::files::db::OnExisting::Rename, None, 1).unwrap();
+        }
+        let plan = ExportPlan {
+            login: "bob@example.com".into(),
+            at: chrono::Utc::now(),
+            mailboxes: Vec::new(),
+            sieve: Vec::new(),
+            rave_dirs: vec![("rave-data".into(), user_dir)],
+            data_dir: data_dir.clone(),
+            files_dir: None,
+            calendar_memberships: Vec::new(),
+        };
+        let root = plan.root();
+        let (manifest, gz) = write_archive(&plan, Vec::new()).unwrap();
+        let e = entries(&gz);
+        assert_eq!(manifest.files, 2);
+        assert_eq!(e[&format!("{root}/rave-data/files/blobs/ab/{sha}")], b"hello");
+        assert!(!e.keys().any(|k| k.contains("files/tmp")), "{:?}", e.keys());
+        let m: serde_json::Value = serde_json::from_slice(&e[&format!("{root}/rave-data/files/manifest.json")]).unwrap();
+        assert_eq!(m["entries"][1]["path"], "Projects/a.txt");
+        assert_eq!(m["entries"][1]["versions"][0]["blob"], format!("files/blobs/ab/{sha}"));
+    }
+
+    #[test]
+    fn notes_are_exported_as_markdown_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let user_dir = data_dir.join("cc33");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let store = crate::files::store::Store::for_user(data_dir.to_str().unwrap(), None, "cc33").unwrap();
+        let sha = "cd".repeat(32);
+        std::fs::create_dir_all(store.blob_path(&sha).parent().unwrap()).unwrap();
+        std::fs::write(store.blob_path(&sha), b"picture").unwrap();
+        {
+            use crate::notebook::db as ndb;
+            let mut conn = rusqlite::Connection::open(user_dir.join("db.sqlite")).unwrap();
+            crate::auth::user_data::run_user_migrations(&mut conn).unwrap();
+            let p = ndb::create(&conn, &ndb::NewNote { title: "Trips".into(), body: "Plans".into(), by: "web".into(), ..Default::default() }, 1).unwrap();
+            let n = ndb::create(&conn, &ndb::NewNote { parent: Some(p.id.clone()), title: "Oslo".into(), by: "web".into(), ..Default::default() }, 1).unwrap();
+            let a = ndb::add_attachment(&conn, ndb::NewAttachment { note: &n.id, id: None, name: "map.png", mime: "image/png", sha256: &sha, size: 7, by: "web" }, None, 1).unwrap();
+            ndb::update(&conn, &n.id, &ndb::NoteChange { body: Some(format!("![map](attachment:{})", a.id)), by: "web".into(), ..Default::default() }, 2).unwrap();
+        }
+        let plan = ExportPlan {
+            login: "cy@example.com".into(),
+            at: chrono::Utc::now(),
+            mailboxes: Vec::new(),
+            sieve: Vec::new(),
+            rave_dirs: vec![("rave-data".into(), user_dir)],
+            data_dir: data_dir.clone(),
+            files_dir: None,
+            calendar_memberships: Vec::new(),
+        };
+        let root = plan.root();
+        let (manifest, gz) = write_archive(&plan, Vec::new()).unwrap();
+        assert_eq!(manifest.notes, 2);
+        let e = entries(&gz);
+        let zip_bytes = e[&format!("{root}/rave-data/notes/Notes.zip")].clone();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+        let mut text = String::new();
+        zip.by_name("Trips/Oslo.md").unwrap().read_to_string(&mut text).unwrap();
+        assert!(text.contains("](<Oslo.assets/map.png>)"), "{text}");
+        let mut pic = Vec::new();
+        zip.by_name("Trips/Oslo.assets/map.png").unwrap().read_to_end(&mut pic).unwrap();
+        assert_eq!(pic, b"picture");
+        assert!(!std::fs::read_dir(&data_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".export-")));
+    }
+
+    /// With FILES_DIR the blobs come from there, into the same place in the
+    /// archive as without (`rave-data/files/`).
+    #[test]
+    fn files_in_files_dir_are_exported_as_without() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data_dir, share) = (tmp.path().join("data"), tmp.path().join("share"));
+        let user_dir = data_dir.join("bb22");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let store = crate::files::store::Store::for_user(data_dir.to_str().unwrap(), share.to_str(), "bb22").unwrap();
+        let sha = "cd".repeat(32);
+        std::fs::create_dir_all(store.blob_path(&sha).parent().unwrap()).unwrap();
+        std::fs::write(store.blob_path(&sha), b"on the share").unwrap();
+        std::fs::create_dir_all(store.root().join("tmp")).unwrap();
+        std::fs::write(store.root().join("tmp/partial"), b"half").unwrap();
+        std::fs::create_dir_all(store.root().join("thumbs/cd")).unwrap();
+        std::fs::write(store.root().join("thumbs/cd").join(&sha), b"thumb").unwrap();
+        // An old store left in DATA_DIR is not mixed in.
+        std::fs::create_dir_all(user_dir.join("files/blobs/ee")).unwrap();
+        std::fs::write(user_dir.join("files/blobs/ee").join("ee".repeat(32)), b"old").unwrap();
+        std::fs::write(user_dir.join("settings.json"), b"{}").unwrap();
+        let plan = ExportPlan {
+            login: "bob@example.com".into(),
+            at: chrono::Utc::now(),
+            mailboxes: Vec::new(),
+            sieve: Vec::new(),
+            rave_dirs: vec![("rave-data".into(), user_dir.clone())],
+            data_dir: data_dir.clone(),
+            files_dir: Some(share.clone()),
+            calendar_memberships: Vec::new(),
+        };
+        let root = plan.root();
+        let (manifest, gz) = write_archive(&plan, Vec::new()).unwrap();
+        let e = entries(&gz);
+        assert_eq!(e[&format!("{root}/rave-data/files/blobs/cd/{sha}")], b"on the share");
+        assert_eq!(e[&format!("{root}/rave-data/settings.json")], b"{}");
+        assert!(!e.keys().any(|k| k.contains("files/tmp") || k.contains("files/thumbs") || k.contains(&"ee".repeat(32))), "{:?}", e.keys());
+        assert_eq!(manifest.rave_data_files, 2);
+        // FILES_DIR set but nothing there for the user (not moved yet): what
+        // DATA_DIR has is exported.
+        std::fs::remove_dir_all(store.root()).unwrap();
+        let plan = ExportPlan { files_dir: Some(share.clone()), rave_dirs: vec![("rave-data".into(), user_dir.clone())], ..plan };
+        let (_, gz) = write_archive(&plan, Vec::new()).unwrap();
+        let e = entries(&gz);
+        assert_eq!(e[&format!("{root}/rave-data/files/blobs/ee/{}", "ee".repeat(32))], b"old");
+        // This DATA_DIR keeps its files in a FILES_DIR that is not there now
+        // (the share not mounted): the export fails, it never leaves them out.
+        crate::files::marker::adopt(&data_dir, &share).unwrap();
+        std::fs::remove_file(share.join(crate::files::marker::IN_FILES_DIR)).unwrap();
+        let err = write_archive(&plan, Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("FILES_DIR"), "{err}");
     }
 
     #[tokio::test]

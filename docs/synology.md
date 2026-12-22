@@ -11,8 +11,10 @@ You need:
   and FS models with an Intel or AMD processor, and on a few ARM models (DS124, DS223, DS223j,
   DS423, DS120j, DS220j, DS420j); the image is published for both. Synology's
   [package page](https://www.synology.com/dsm/packages/ContainerManager) lists the models.
-- **About 600–800 MB of free memory** (Resource Monitor shows what is free). Attachment search
-  with Apache Tika needs 1.5 GB more and is off by default ([below](#attachment-search)).
+- **About 600–800 MB of free memory** (Resource Monitor shows what is free). Rave's built-in OCR
+  can take up to 1 GB more for a moment while it reads a scanned PDF or a photo
+  (`OCR_MEMORY_MB`, one file at a time); with many scans in your mail, raise `mem_limit` to `1g`
+  or set `OCR_MEMORY_MB=512`.
 - An administrator account in DSM, and for the alternative without the project wizard, SSH
   (Control Panel → Terminal & SNMP).
 
@@ -28,7 +30,14 @@ You need:
    and put it in `docker/rave` (File Station → *Upload*). If the `docker` shared folder is not on
    volume 1, change `/volume1` in its one path (File Station → the folder → *Properties* shows the
    location). Look at `MAIL_UID` while you are there ([below](#settings)).
-4. **The project.** Container Manager → *Project* → *Create*:
+4. **Settings, if you need any.** Download
+   [.env.example](https://raw.githubusercontent.com/henrikekblad/rave/main/deploy/aio/.env.example),
+   rename it `.env` and put it in `docker/rave` next to `compose.yaml`, then remove the `#` in
+   front of what you need and fill it in (DSM's *Text Editor* package opens it in File Station,
+   or edit it on your computer before uploading). Every line explains its setting: *Sign in with
+   Google* or *Microsoft*, your host name for passkeys, the chat, and so on. Nothing in it is
+   needed for a first start, and without the file Rave runs with the defaults.
+5. **The project.** Container Manager → *Project* → *Create*:
    - *Project name*: `rave`
    - *Path*: *Set Path* → `docker/rave`. The wizard finds `compose.yaml` there and shows it, ready
      to edit (without the file there, pick *Upload docker-compose.yml* under *Source* instead).
@@ -47,6 +56,7 @@ administrator in the browser.
 ```bash
 cd /volume1/docker/rave
 sudo wget -O compose.yaml https://raw.githubusercontent.com/henrikekblad/rave/main/deploy/synology/compose.yaml
+sudo wget -O .env https://raw.githubusercontent.com/henrikekblad/rave/main/deploy/aio/.env.example   # optional; edit it
 sudo /var/packages/ContainerManager/target/usr/bin/docker compose up -d
 ```
 
@@ -66,42 +76,61 @@ project, not both.
    password, and press *Create administrator*. Then sign in. The code changes on every start and
    works only while Rave has no users; the page is gone for good once the administrator exists.
 3. Add your mail accounts: Settings → My account → Accounts → *Add account*. A Gmail
-   [app password](https://myaccount.google.com/apppasswords) works straight away.
+   [app password](https://myaccount.google.com/apppasswords) works once the
+   Google account has [2-Step Verification](https://myaccount.google.com/signinoptions/twosv) on (the
+   normal Google password does not work).
 4. More people: Settings → Administration → Users. An administrator needs two-step verification
    (an authenticator app, under Settings → My account → Security) before that page opens. On a home
-   network you can set `RAVE_ADMIN_REQUIRE_2FA: "false"` instead.
+   network you can set `RAVE_ADMIN_REQUIRE_2FA=false` in `.env` instead.
 
 If DSM's firewall is on (Control Panel → Security → Firewall), allow port 3011 from your LAN.
 
 ## Settings
 
-All settings are environment variables in the file. To change one: *Project* → *rave* →
-*Action* → *Stop*, edit the YAML (the project's *YAML Configurations*, or `compose.yaml` in
-`docker/rave` with a text editor), *Save*, and *Action* → *Build*. The container is recreated with
-the new settings; the data folder stays. Over SSH: edit the file, then `sudo /var/packages/ContainerManager/target/usr/bin/docker compose up -d`.
-An empty value (`""`) means the default. The file has:
+Settings are environment variables, kept in `.env` in `docker/rave` next to `compose.yaml`
+([.env.example](../deploy/aio/.env.example) lists them, each with a line on what it does; install
+step 4). `compose.yaml` passes each of them to Rave as `VAR: ${VAR:-default}`: the value from
+`.env`, or the default after `:-` when `.env` does not set it (or there is no `.env`). An empty
+value means Rave's own default. To change one: *Project* → *rave* → *Action* → *Stop*, edit
+`.env` (File Station with the *Text Editor* package, or over SSH), and *Action* → *Build*. The
+container is recreated with the new settings; the data folder stays. Over SSH: edit the file,
+then `sudo /var/packages/ContainerManager/target/usr/bin/docker compose up -d`.
+
+You can also type a value into the YAML (the project's *YAML Configurations*) in place of its
+`${...}`, as before: a value written there wins over `.env`. Keep each setting in one place.
+Settings that are not in `compose.yaml` do not reach Rave from `.env`: for another of Rave's
+[settings](configuration.md), add a line like the others under `environment:`, or add
+`env_file: .env` under the `rave` service so every variable in `.env` is passed on (the `.env`
+must then exist, even empty, or the project won't start; see
+[the AIO README](../deploy/aio/README.md#with-a-compose-file)). The file sets
+these defaults:
 
 | Variable | |
 |---|---|
-| `TIKA_URL` | Empty: no attachment search ([below](#attachment-search)) |
 | `RAVE_ADMINS` | Empty: the login made on the first-run page is the administrator |
 | `TRUSTED_PROXIES` | Empty, unless DSM's reverse proxy is in front ([below](#https-with-dsms-reverse-proxy)) |
 | `COOKIE_SECURE` | `auto`: `Secure` cookies over https, plain ones over http on the LAN ([details](configuration.md#cookies-over-http-and-https)) |
 | `RAVE_BUILTIN_IMAP`, `IMAP_HOST` | `auto` and empty: Rave keeps the mailboxes itself. See [Your own mail server](#your-own-mail-server) |
 | `RAVE_ADMIN_REQUIRE_2FA` | `"true"`: administrators set up two-step verification before Administration opens |
 | `MAIL_UID`, `MAIL_GID` | `1026` and `100`: the owner of the mail files. DSM numbers its users from 1024 up (the first one you make is usually 1026) and its `users` group is 100; `id` over SSH shows yours. Use an account that has read/write on the `docker` shared folder. Only a new mail folder is handed to them; an existing one keeps its owner |
+| `FILES_ENABLED`, `FILES_QUOTA_MB`, `FILES_MAX_UPLOAD_MB` | Empty: Files on, 5 GB per user, 2 GB per upload ([below](#files)). `FILES_ENABLED=false` hides Files |
+| `RAVE_OFFICE_PREVIEWS` | Empty (on): Word, Excel, PowerPoint, OpenDocument text and spreadsheet, and RTF attachments open in the preview as a PDF, converted inside the container ([below](#office-previews)). `off`: they download |
 | `FETCH_MAX_PARALLEL_DOWNLOADS` | Empty (4): messages fetched at once from your other accounts. `"2"` lowers the memory a first import takes |
 | `WEBAUTHN_RP_ID`, `WEBAUTHN_RP_ORIGIN` | Passkeys behind HTTPS |
-| `MATRIX_EXTERNAL` | `"on"`: chat (beta), users can connect their own Matrix account (matrix.org or another homeserver) under Settings → Chat. `"off"`: no one can. The internal homeserver and bridges (WhatsApp, Signal, ...) need the Docker stack or the LXC install ([docs/chat.md](chat.md)) |
+| `MATRIX_EXTERNAL` | `"on"`: chat, users can connect their own Matrix account (matrix.org or another homeserver) under Settings → Chat. `"off"`: no one can |
+| `RAVE_CHAT`, `CHAT_BRIDGES` | `"off"`, `whatsapp,signal`. `"on"` runs the chat's homeserver and the bridges named in `CHAT_BRIDGES` inside the container (about 110 MB more memory with two; raise `mem_limit` to `1g`), for WhatsApp, Signal and other networks in Rave ([docs/chat.md](chat.md#in-the-all-in-one-image-unraid-truenas-synology-docker-run)). `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` for Telegram |
 
-Any other of Rave's [settings](configuration.md) can be added the same way, for example
-`GOOGLE_CLIENT_ID` for *Sign in with Google* ([other accounts](other-accounts.md)). The image's own
-ones are listed in [deploy/aio/README.md](../deploy/aio/README.md#settings).
+It also passes on, empty unless `.env` sets them, the sign-in clients (`GOOGLE_*` and
+`MICROSOFT_*` for *Sign in with Google / Microsoft*, [other accounts](other-accounts.md)),
+`SMTP_HOST` and the rest for your own mail server, `MCP_ENABLED`, `MCP_OAUTH_ENABLED`,
+`WEBHOOKS_ENABLED`, the Office settings and the `FETCH_*` limits: everything in
+`.env.example`. The image's own settings are listed in
+[deploy/aio/README.md](../deploy/aio/README.md#settings).
 
 **Memory.** `mem_limit: 768m` caps the container (Rave and Dovecot together). One or two people
 with ordinary mailboxes get by with `600m` (a fresh install with one user peaks at about 200 MB); the peak is the first import of a large mailbox. If
 the container goes over, the kernel stops it and it starts again: raise the limit, or set
-`FETCH_MAX_PARALLEL_DOWNLOADS: "2"`.
+`FETCH_MAX_PARALLEL_DOWNLOADS=2` in `.env`.
 
 ## Updating
 
@@ -114,8 +143,23 @@ first, then:
   new image and recreates the container; database migrations run at start.
 - **Over SSH:** `cd /volume1/docker/rave && sudo /var/packages/ContainerManager/target/usr/bin/docker compose pull && sudo /var/packages/ContainerManager/target/usr/bin/docker compose up -d`.
 
-To stay on one release, put a version in the image tag (`rave-aio:0.10`) and build the project
+To stay on one release, put a version in the image tag (`rave-aio:0.18`) and build the project
 again. Afterwards *Image* → *Action* → *Remove unused images* frees the old one's space.
+
+## Files
+
+Files, your own files and folders next to the mail with versions, a trash, thumbnails, search
+inside the files and every mail attachment in one place ([Files](files.md)), is on
+in the all-in-one image (since 0.19). To hide it, set `FILES_ENABLED=false` in `.env` ([Settings](#settings); a
+`compose.yaml` from before 0.19 needs the line `FILES_ENABLED: ${FILES_ENABLED:-}` under the
+`rave` service's `environment:` too), then *Action* → *Build*; the files kept stay in the data
+folder.
+Each user's files are kept under `docker/rave/data/rave/<user>/files/`, so they are in the backup of that
+folder and nowhere else. Each user may store 5 GB (`FILES_QUOTA_MB`, or a quota per user under
+Administration → Users), and one upload may be up to `FILES_MAX_UPLOAD_MB` (2 GB); a reverse
+proxy in front must accept bodies that large ([reverse proxy](reverse-proxy.md)). The document
+editors are not available here: they need a host name of their own, which only the
+[Docker stack](../deploy/stack/README.md#document-editors-beta) sets up.
 
 ## HTTPS with DSM's reverse proxy
 
@@ -139,19 +183,23 @@ certificates do it without another container:
    - *Save*.
 4. **The certificate for the rule.** Control Panel → Security → *Certificate* → *Settings*: pick
    the new certificate for `mail.example.com`.
-5. **Rave behind it.** In the YAML, publish the port on the NAS alone and trust the proxy:
+5. **Rave behind it.** In the YAML, publish the port on the NAS alone:
 
    ```yaml
        ports:
          - "127.0.0.1:3011:3001"
-   ...
-         TRUSTED_PROXIES: "172.31.211.1"
-         COOKIE_SECURE: "true"
-         WEBAUTHN_RP_ID: mail.example.com
-         WEBAUTHN_RP_ORIGIN: https://mail.example.com
    ```
 
-   and build the project again. DSM's proxy reaches Rave from the gateway of the project's
+   and in `.env`, trust the proxy:
+
+   ```bash
+   TRUSTED_PROXIES=172.31.211.1
+   COOKIE_SECURE=true
+   WEBAUTHN_RP_ID=mail.example.com
+   WEBAUTHN_RP_ORIGIN=https://mail.example.com
+   ```
+
+   then build the project again. DSM's proxy reaches Rave from the gateway of the project's
    `rave-edge` network, which the file fixes at `172.31.211.1`; Rave then reads the clients'
    addresses from the proxy's `X-Forwarded-For` (each sign-in in Rave's log shows the address it
    saw). With the port on `127.0.0.1`, nothing on your LAN reaches Rave past the proxy, so no one
@@ -164,18 +212,33 @@ machine of its own) see [Running Rave behind a reverse proxy](reverse-proxy.md).
 
 ## Attachment search
 
-Rave reads the text inside PDF and Office attachments through Apache Tika (Java, a few hundred
-MB idle and up to 1.5 GB while it reads a file). The file has it as a second service, off by
-default. On a NAS with the memory to spare:
+Rave reads the text inside PDF, Word, Excel, PowerPoint, OpenDocument and RTF attachments itself
+([attachment search](search.md)), with OCR for scans and photos: nothing to set up. A few rare
+formats are not read ([which](search.md#formats-rave-doesnt-read)); they still download and their
+names are searched.
 
-1. In the YAML, delete the line `profiles: ["tika"]` under `tika`, and set
-   `TIKA_URL: http://tika:9998` under `rave`.
-2. Build the project again. It pulls `apache/tika` (about 450 MB).
+Rave 0.22 and later no longer use Apache Tika (it is ignored; updating the image does not remove
+it). If you turned on the `tika` service of an older
+project file: replace the YAML with the new
+[compose.yaml](https://raw.githubusercontent.com/henrikekblad/rave/main/deploy/synology/compose.yaml)
+(or delete the `tika` service from it), delete `TIKA_URL` from
+`.env`, and build the project again. Then *Image* → `apache/tika` → *Delete*.
 
-Tika is on an internal network with Rave only: no port, no internet. Settings → Server → Status
-shows *Tika: connected*. The mail you already have is read in the background, newest first
-([how it works](attachment-search.md#how-it-works)); new mail is read as it arrives. Without Tika
-everything else works, and attachment names are searchable.
+## Office previews
+
+Word, Excel, PowerPoint, OpenDocument text and spreadsheet, and RTF attachments open in the
+preview as a PDF, converted inside the container by a process of its own; nothing to set up, and
+about 100 MB more memory while it converts. `RAVE_OFFICE_PREVIEWS=off` in `.env` turns it off.
+Old Excel files (xls) and OpenDocument presentations (odp) download
+([below](#optional-older-formats)). What one container can and cannot isolate is in
+[the AIO README](../deploy/aio/README.md#office-previews).
+
+## Optional: older formats
+
+Up to 0.18 `rave-aio:full` had LibreOffice inside; since 0.19 neither image has. **Gotenberg**
+beside the container (`OFFICE_CONVERTER_URL`,
+[the AIO README](../deploy/aio/README.md#optional-older-formats); [configuration](configuration.md)
+has the setting) is the only way to preview xls and odp files.
 
 ## Other mail apps (IMAPS)
 
@@ -247,7 +310,7 @@ place of its services.
 1. Container Manager → *Project* → *rave* → *Action* → *Stop*, then *Action* → *Delete*. That
    removes the container, the project's networks and its image, not the folder (despite the
    warning that the data will be lost).
-2. If `ghcr.io/henrikekblad/rave-aio` (or `apache/tika`) is still under *Image*: *Delete*.
+2. If `ghcr.io/henrikekblad/rave-aio` is still under *Image*: *Delete*.
 3. File Station → `docker` → delete `rave`. This deletes all mail and settings.
 4. If you made them: the reverse proxy rule (Login Portal → *Advanced* → *Reverse Proxy*), its
    certificate (Security → *Certificate*), and the firewall rule.
@@ -266,7 +329,7 @@ Over SSH: `cd /volume1/docker/rave && sudo /var/packages/ContainerManager/target
   colon, for example `- "3012:3001"` or `- "9993:993"`.
 - **Rave stops and starts again, or *Container* shows it exited with code 137.** The memory limit
   was hit, or the NAS ran out of memory. Raise `mem_limit`, set
-  `FETCH_MAX_PARALLEL_DOWNLOADS: "2"`, stop other packages, or add memory. Resource Monitor shows
+  `FETCH_MAX_PARALLEL_DOWNLOADS=2` in `.env`, stop other packages, or add memory. Resource Monitor shows
   what the NAS has free.
 - **The log says "Operation not permitted" or "Permission denied" for `/data`.** DSM's folder
   permissions (ACLs) on the `docker` shared folder stand in the way. Check that `MAIL_UID` and
@@ -277,6 +340,12 @@ Over SSH: `cd /volume1/docker/rave && sudo /var/packages/ContainerManager/target
   developer tools show `/api/ws` with status 101 when it works.
 - **The sign-in is not kept over `http://`.** `COOKIE_SECURE` is `"true"` or `WEBAUTHN_RP_ORIGIN`
   is set: then sign in through the https address.
+- **A setting in `.env` has no effect.** `.env` must be in the same folder as `compose.yaml`
+  (`docker/rave`), named exactly `.env` (not `.env.txt` or `env.example`), with the `#` removed in
+  front of the line, `VAR=value` without spaces around `=`. The variable must be one that
+  `compose.yaml` lists under `environment:`, and not typed in there in place of its `${...}`.
+  Build the project again after a change; over SSH, `docker compose config` in that folder
+  shows what Rave gets.
 - **Healthy takes a minute.** The image's health check gives Rave 60 seconds to start; *starting*
   before that is normal.
 

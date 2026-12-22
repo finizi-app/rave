@@ -62,6 +62,9 @@ pub struct WebPush {
     last_sent: std::sync::Mutex<std::collections::HashMap<String, i64>>,
     /// Badge-only pushes to app devices, per user.
     badges: std::sync::Mutex<std::collections::HashMap<String, crate::native_push::BadgeState>>,
+    /// Tests send to a local plain-HTTP listener; production always validates.
+    #[cfg(test)]
+    allow_test_endpoints: bool,
 }
 
 static GLOBAL: OnceLock<Arc<WebPush>> = OnceLock::new();
@@ -77,6 +80,7 @@ pub async fn init(
     let secret = crate::link_proxy::load_or_create_key_file(data_dir, "vapid.key")?;
     let secret = SecretKey::from_slice(&secret).map_err(|_| "vapid.key is not a valid P-256 key".to_string())?;
     let client = crate::net_guard::guarded_client()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
         .https_only(true)
         .build()
@@ -99,6 +103,34 @@ pub fn global() -> Option<&'static Arc<WebPush>> {
     GLOBAL.get()
 }
 
+/// Validate a push subscription endpoint supplied by a browser: HTTPS, a
+/// plain DNS hostname (never an IP literal in any spelling), no credentials,
+/// the default HTTPS port and no fragment. Hostnames are resolved through the
+/// private-IP filter when sending.
+fn validate_push_endpoint(endpoint: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "push endpoint is not a valid URL".to_string())?;
+    if url.scheme() != "https" {
+        return Err("push endpoint must be https".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("push endpoint must not contain credentials".into());
+    }
+    if url.port().is_some() {
+        return Err("push endpoint must use the default https port".into());
+    }
+    if url.fragment().is_some() {
+        return Err("push endpoint must not have a fragment".into());
+    }
+    match url.host() {
+        Some(url::Host::Domain(host))
+            if host.contains('.') && !host.starts_with('.') && !host.ends_with('.') =>
+        {
+            Ok(())
+        }
+        _ => Err("push endpoint must name a host, not an IP address".into()),
+    }
+}
+
 /// A browser's push subscription, as `PushSubscription.toJSON()` gives it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Subscription {
@@ -113,7 +145,7 @@ pub struct SubscriptionKeys {
 }
 
 /// What the service worker (or the app) gets (encrypted) and shows.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 struct Payload {
     title: String,
     body: String,
@@ -138,10 +170,45 @@ struct Payload {
     /// badge: on mail pushes and `badge` pushes.
     #[serde(skip_serializing_if = "Option::is_none")]
     unread: Option<u32>,
+    /// How many new mails this push announces (mail pushes): the service
+    /// worker and the app add it up while the notification is showing ("3 new
+    /// emails"), apart from `unread`, which counts all unread for the badge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<u32>,
     /// Browsers show it without a sound (the user's notification sound is
     /// off). Never sent to the app: it follows the phone's channel settings.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     silent: bool,
+    /// The sender's picture (`crate::push_images`, a signed path on this
+    /// server, about 96 px), when pictures in notifications are on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar: Option<String>,
+    /// A chat picture's thumbnail (signed path, about 320 px), when pictures
+    /// are on and the message could be previewed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
+    /// Chat: who wrote, as the app's conversation shows them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender: Option<String>,
+    /// Chat: a short key for the sender (see [`short_key`]), so the app tells
+    /// two people of the same name apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_key: Option<String>,
+    /// Chat: the room's name (the conversation's title in a group).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room: Option<String>,
+    /// Chat: a short key for the room ([`short_key`]); badge pushes list
+    /// the keys of rooms still unread in `rooms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room_key: Option<String>,
+    /// Chat: a group conversation (not one person).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    group: bool,
+    /// Badge pushes: the keys of the chat rooms that still count as unread,
+    /// so the app can remove the notifications of rooms read elsewhere.
+    /// Left out when not known (or too many to list): nothing is removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rooms: Option<Vec<String>>,
 }
 
 /// Where subscriptions are kept: each user's database, plus the set of users
@@ -418,6 +485,8 @@ impl WebPush {
             db_pool_manager,
             last_sent: std::sync::Mutex::new(std::collections::HashMap::new()),
             badges: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            allow_test_endpoints: false,
         }
     }
 
@@ -479,9 +548,7 @@ impl WebPush {
 
     /// Add or refresh a subscription (the same endpoint replaces the old keys).
     pub async fn subscribe(&self, user_hash: &str, sub: Subscription) -> Result<(), String> {
-        if !sub.endpoint.starts_with("https://") {
-            return Err("push endpoint must be https".into());
-        }
+        validate_push_endpoint(&sub.endpoint)?;
         decode_key(&sub.keys.p256dh, 65)?;
         decode_key(&sub.keys.auth, 16)?;
         self.store.add(user_hash, sub).await
@@ -500,22 +567,41 @@ impl WebPush {
     /// Decide whether an event is mail to tell the user about, and if so push
     /// it to all their subscriptions in the background.
     pub fn on_event(self: &Arc<Self>, user_hash: &str, event: &MailEvent) {
-        // A bridge login step, a chat list update, a reaction or typing changes no count.
+        // A room read here or on another device: the app's badge follows,
+        // and its notification for the room goes (the badge push lists the
+        // rooms still unread).
         #[cfg(feature = "matrix")]
-        if matches!(event, MailEvent::ChatBridgeLogin { .. } | MailEvent::ChatRoomUpdate { .. } | MailEvent::ChatTimelineChange { .. } | MailEvent::ChatTyping { .. }) {
+        if let MailEvent::ChatRoomUpdate { room } = event {
+            if room_read(room) {
+                self.schedule_badge(user_hash);
+            }
+            return;
+        }
+        // A bridge login step, a reaction or typing changes no count.
+        #[cfg(feature = "matrix")]
+        if matches!(event, MailEvent::ChatBridgeLogin { .. } | MailEvent::ChatTimelineChange { .. } | MailEvent::ChatTimelineFresh { .. } | MailEvent::ChatTyping { .. }) {
+            return;
+        }
+        // A board's notice is pushed on its own (push_task).
+        if matches!(event, MailEvent::TaskNotify { .. }) {
             return;
         }
         // Anything that may change the unread count: the app's badge follows.
-        if !matches!(event, MailEvent::OutboxStateChanged { .. }) {
+        if !matches!(event, MailEvent::OutboxStateChanged { .. } | MailEvent::JobProgress { .. } | MailEvent::FilesChanged { .. } | MailEvent::NotebookChanged { .. } | MailEvent::CalendarChanged { .. }) {
             self.schedule_badge(user_hash);
         }
-        let (folder, count, sender, subject, uid) = match event {
-            MailEvent::NewMail { folder, count, latest_sender, latest_subject, latest_from_name, latest_uid } => {
-                (folder.clone(), *count, latest_from_name.clone().or_else(|| latest_sender.clone()), latest_subject.clone(), *latest_uid)
-            }
+        let (folder, count, sender, subject, uid, email) = match event {
+            MailEvent::NewMail { folder, count, latest_sender, latest_subject, latest_from_name, latest_uid } => (
+                folder.clone(),
+                *count,
+                latest_from_name.clone().or_else(|| latest_sender.clone()),
+                latest_subject.clone(),
+                *latest_uid,
+                latest_sender.clone(),
+            ),
             // INBOX is announced by NewMail, after filtering.
             MailEvent::FolderStateChanged { folder, count, latest_sender, latest_subject, latest_uid } if folder != "INBOX" => {
-                (folder.clone(), *count, latest_sender.clone(), latest_subject.clone(), *latest_uid)
+                (folder.clone(), *count, latest_sender.clone(), latest_subject.clone(), *latest_uid, latest_sender.clone())
             }
             _ => return,
         };
@@ -525,21 +611,14 @@ impl WebPush {
         let this = Arc::clone(self);
         let user_hash = user_hash.to_string();
         tokio::spawn(async move {
-            if let Err(e) = this.notify(&user_hash, folder, count, sender, subject, uid).await {
+            if let Err(e) = this.notify(&user_hash, MailNews { folder, count, sender, subject, uid, email }).await {
                 tracing::warn!(error = %e, "Web Push failed");
             }
         });
     }
 
-    async fn notify(
-        &self,
-        user_hash: &str,
-        folder: String,
-        count: u32,
-        sender: Option<String>,
-        subject: Option<String>,
-        uid: Option<u32>,
-    ) -> Result<(), String> {
+    async fn notify(&self, user_hash: &str, news: MailNews) -> Result<(), String> {
+        let MailNews { folder, count, sender, subject, uid, email } = news;
         let subs = self.store.list(user_hash).await;
         if subs.is_empty() {
             return Ok(());
@@ -556,30 +635,38 @@ impl WebPush {
         let mut payload = build_payload(&folder, count, sender.as_deref(), subject.as_deref(), uid);
         payload.unread = self.unread(user_hash).await;
         payload.silent = !prefs.sound;
+        if prefs.pictures && let Some(email) = email.as_deref().and_then(crate::avatars::normalize_email) {
+            payload.avatar = self.mail_avatar(user_hash, email).await;
+        }
         self.deliver(user_hash, &subs, &payload).await
+    }
+
+    /// The signed path of a mail sender's picture, when sender images are on
+    /// (server and user) and the cache already has one or the delivery
+    /// lookup finds one in time (new mail's senders are looked up as it
+    /// syncs, so it usually is cached by now).
+    async fn mail_avatar(&self, user_hash: &str, email: String) -> Option<String> {
+        let service = crate::avatars::global()?;
+        let list = db::pool::with_user_db(&self.db_pool_manager, user_hash, db::display_preferences::sender_images).await.ok()?;
+        let sources = crate::avatars::Sources::from_list(&list);
+        if !sources.any() {
+            return None;
+        }
+        let answer = tokio::time::timeout(MAIL_AVATAR_WAIT, service.lookup(user_hash, &email, sources, crate::avatars::When::Delivery)).await.ok()?;
+        match answer {
+            crate::avatars::Answer::Image { .. } => crate::push_images::sign(user_hash, &crate::push_images::Target::MailAvatar { email }),
+            _ => None,
+        }
     }
 
     /// The app badge's count: unread mail, and with chat unread chat
     /// messages too (one number, as the web app's tab title and app badge).
     async fn unread(&self, user_hash: &str) -> Option<u32> {
-        let mail = crate::unread_badge::count(&self.db_pool_manager, user_hash)
+        crate::unread_badge::unread(&self.db_pool_manager, user_hash)
             .await
             .inspect_err(|e| tracing::debug!(error = %e, "Push: could not count unread mail"))
-            .ok()?;
-        #[cfg(feature = "matrix")]
-        let mail = mail.saturating_add(self.chat_unread(user_hash).await);
-        Some(mail)
-    }
-
-    /// Unread chat messages as the Chat icon counts them (0 without chat).
-    #[cfg(feature = "matrix")]
-    async fn chat_unread(&self, user_hash: &str) -> u32 {
-        let Some(manager) = crate::matrix::global() else { return 0 };
-        let (networks, logins) = db::pool::with_user_db(&self.db_pool_manager, user_hash, db::notification_preferences::get_preferences)
-            .await
-            .map(|p| (p.chat_muted_networks, p.chat_muted_logins))
-            .unwrap_or_default();
-        u32::try_from(manager.badge_unread(user_hash, &networks, &logins).await).unwrap_or(u32::MAX)
+            .ok()
+            .map(crate::unread_badge::Unread::total)
     }
 
     /// The unread count may have changed: unless one is already waiting,
@@ -627,7 +714,7 @@ impl WebPush {
         if !enabled {
             return Ok(());
         }
-        let Some(n) = self.unread(user_hash).await else { return Ok(()) };
+        let Some((n, rooms)) = self.unread_and_rooms(user_hash).await else { return Ok(()) };
         {
             let mut badges = self.badges.lock().unwrap();
             let state = badges.entry(user_hash.to_string()).or_default();
@@ -642,7 +729,18 @@ impl WebPush {
             }
             state.attempted(now);
         }
-        self.deliver(user_hash, &devices, &badge_payload(n)).await
+        self.deliver(user_hash, &devices, &badge_payload(n, rooms)).await
+    }
+
+    /// [`Self::unread`], and the keys of the chat rooms that count in it
+    /// (None without chat, or when there are too many to list).
+    async fn unread_and_rooms(&self, user_hash: &str) -> Option<(u32, Option<Vec<String>>)> {
+        let (unread, rooms) = crate::unread_badge::unread_with_rooms(&self.db_pool_manager, user_hash)
+            .await
+            .inspect_err(|e| tracing::debug!(error = %e, "Push: could not count unread mail"))
+            .ok()?;
+        let keys = rooms.filter(|r| r.len() <= MAX_BADGE_ROOMS).map(|r| r.iter().map(|id| short_key(id)).collect());
+        Some((unread.total(), keys))
     }
 
     /// Whether the user's notifications are on and make a sound. Unreadable
@@ -702,14 +800,32 @@ impl WebPush {
         self.deliver(user_hash, &subs, &payload).await
     }
 
+    /// A sent message without a reply is back (follow-up reminder, when
+    /// notifications are on): "No reply: <subject>", opening it in the inbox.
+    pub async fn push_follow_up(&self, user_hash: &str, id: &str, uid: Option<u32>, subject: &str, days: i64) -> Result<(), String> {
+        let subs = self.store.list(user_hash).await;
+        if subs.is_empty() {
+            return Ok(());
+        }
+        let (enabled, sound) = self.enabled_and_sound(user_hash).await;
+        if !enabled {
+            return Ok(());
+        }
+        let mut payload = follow_up_payload(id, uid, subject, days);
+        payload.unread = self.unread(user_hash).await;
+        payload.silent = !sound;
+        self.deliver(user_hash, &subs, &payload).await
+    }
+
     /// A chat message the user's push rules say to notify about (feature
     /// `matrix`): "<sender> in <room>", a short preview of the text when it
-    /// was decrypted, one notification per room, kind `chat`. Not when
-    /// notifications, chat notifications or those of the room's network
-    /// (`None`: a Matrix room not bridged) or of all its network `logins`
-    /// are off. (A room that is off or snoozed never gets here.)
+    /// was decrypted, one notification per room, kind `chat`; with pictures
+    /// on, the sender's avatar and a picture's thumbnail ([`chat_payload`]).
+    /// Not when notifications, chat notifications or those of the room's
+    /// network (`None`: a Matrix room not bridged) or of all its network
+    /// `logins` are off. (A room that is off or snoozed never gets here.)
     #[cfg(feature = "matrix")]
-    pub async fn push_chat(&self, user_hash: &str, room_id: &str, room: &str, sender: &str, body: Option<&str>, source: ChatSource<'_>) -> Result<(), String> {
+    pub async fn push_chat(&self, user_hash: &str, msg: &ChatPush<'_>, source: ChatSource<'_>) -> Result<(), String> {
         let subs = self.store.list(user_hash).await;
         if subs.is_empty() {
             tracing::debug!("Chat push: no devices");
@@ -722,21 +838,76 @@ impl WebPush {
             tracing::debug!(network = source.network.unwrap_or("matrix"), "Chat push: off in the settings");
             return Ok(());
         }
-        let sound = prefs.sound;
-        let title = chat_title(sender, room);
-        let body = clip_chars(body.filter(|b| !b.trim().is_empty()).unwrap_or("New message"), CHAT_PREVIEW_CHARS);
+        if source.status_broadcast
+            && !db::pool::with_user_db(&self.db_pool_manager, user_hash, db::display_preferences::chat_status_updates).await.unwrap_or(false)
+        {
+            tracing::debug!("Chat push: status updates hidden");
+            return Ok(());
+        }
+        let sign = |t: &crate::push_images::Target| crate::push_images::sign(user_hash, t);
+        let mut payload = chat_payload(msg, prefs.pictures, &sign);
+        payload.unread = self.unread(user_hash).await;
+        payload.silent = !prefs.sound;
+        self.deliver(user_hash, &subs, &payload).await
+    }
+
+    /// Something on a shared board that concerns the user (an assignment, a
+    /// comment on their card, a mention): kind `task`, one notification per
+    /// card, opening it. Not when notifications are off.
+    #[cfg_attr(not(feature = "matrix"), allow(dead_code))]
+    pub async fn push_task(&self, user_hash: &str, list_id: i64, task_id: &str, title: &str, body: &str) -> Result<(), String> {
+        let subs = self.store.list(user_hash).await;
+        if subs.is_empty() {
+            return Ok(());
+        }
+        let (enabled, sound) = self.enabled_and_sound(user_hash).await;
+        if !enabled {
+            return Ok(());
+        }
         let payload = Payload {
-            title,
-            body,
-            tag: format!("rav-chat-{room_id}"),
-            hash: format!("#/chat/{}", urlencoding_component(room_id)),
+            title: clip_chars(title, 120),
+            body: clip_chars(body, 200),
+            tag: format!("rav-task-{task_id}"),
+            hash: format!("#/tasks/{list_id}/{}", urlencoding_component(task_id)),
             icon: None,
             badge: None,
-            kind: Some("chat".to_string()),
+            kind: Some("task".to_string()),
             start: None,
             location: None,
-            unread: self.unread(user_hash).await,
+            unread: None,
+            count: None,
             silent: !sound,
+            ..Default::default()
+        };
+        self.deliver(user_hash, &subs, &payload).await
+    }
+
+    /// A bundle of changes on a shared board (`crate::tasks::digest`): opens
+    /// the board.
+    #[cfg_attr(not(feature = "matrix"), allow(dead_code))]
+    pub async fn push_board(&self, user_hash: &str, list_id: i64, title: &str, body: &str) -> Result<(), String> {
+        let subs = self.store.list(user_hash).await;
+        if subs.is_empty() {
+            return Ok(());
+        }
+        let (enabled, sound) = self.enabled_and_sound(user_hash).await;
+        if !enabled {
+            return Ok(());
+        }
+        let payload = Payload {
+            title: clip_chars(title, 120),
+            body: clip_chars(body, 200),
+            tag: format!("rav-board-{list_id}"),
+            hash: format!("#/tasks/{list_id}"),
+            icon: None,
+            badge: None,
+            kind: Some("task".to_string()),
+            start: None,
+            location: None,
+            unread: None,
+            count: None,
+            silent: !sound,
+            ..Default::default()
         };
         self.deliver(user_hash, &subs, &payload).await
     }
@@ -764,7 +935,9 @@ impl WebPush {
             start: None,
             location: None,
             unread: None,
+            count: None,
             silent: !sound,
+            ..Default::default()
         };
         self.deliver(user_hash, &subs, &payload).await
     }
@@ -786,7 +959,9 @@ impl WebPush {
             start: None,
             location: None,
             unread: None,
+            count: None,
             silent: !sound,
+            ..Default::default()
         };
         self.deliver(user_hash, &subs, &payload).await?;
         tracing::info!(devices = subs.len(), sent = %sent.to_rfc3339(), "Test push sent");
@@ -796,7 +971,7 @@ impl WebPush {
     /// Push to every device at once (one slow push service or relay does not
     /// hold up the others), then drop the ones reported gone.
     async fn deliver(&self, user_hash: &str, devices: &Devices, payload: &Payload) -> Result<(), String> {
-        let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        let body = fit_web(payload).map_err(|e| e.to_string())?;
         let native_plain = match &self.native {
             Some(_) if !devices.native.is_empty() => fit_native(payload).ok_or("push payload does not fit")?,
             _ => Vec::new(),
@@ -904,6 +1079,16 @@ impl WebPush {
     }
 
     async fn send(&self, sub: &Subscription, payload: &[u8]) -> Result<(), SendError> {
+        // Again at send time: subscriptions stored before validation existed
+        // must not reach a non-hostname endpoint either.
+        #[cfg(test)]
+        let skip_validation = self.allow_test_endpoints;
+        #[cfg(not(test))]
+        let skip_validation = false;
+        if !skip_validation {
+            // A stored endpoint that fails validation is gone, not a transient error.
+            validate_push_endpoint(&sub.endpoint).map_err(|_| SendError::Gone)?;
+        }
         let ua_public = decode_key(&sub.keys.p256dh, 65).map_err(SendError::Other)?;
         let auth = decode_key(&sub.keys.auth, 16).map_err(SendError::Other)?;
         let body = encrypt(&ua_public, &auth, payload).map_err(SendError::Other)?;
@@ -919,7 +1104,7 @@ impl WebPush {
             .body(body)
             .send()
             .await
-            .map_err(|e| SendError::Other(format!("push request: {e}")))?;
+            .map_err(|e| SendError::Other(format!("push request: {}", e.without_url())))?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => Ok(()),
@@ -933,7 +1118,7 @@ impl WebPush {
 
     /// A VAPID JWT for the push service that `endpoint` belongs to.
     fn vapid_jwt(&self, endpoint: &str) -> Result<String, String> {
-        let url = reqwest::Url::parse(endpoint).map_err(|e| format!("push endpoint: {e}"))?;
+        let url = reqwest::Url::parse(endpoint).map_err(|_| "push endpoint is not a valid URL".to_string())?;
         let aud = url.origin().ascii_serialization();
         let exp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -954,7 +1139,38 @@ enum SendError {
     Other(String),
 }
 
-/// Spam and trash never notify, even when picked under Notifications.
+/// New mail to push ([`WebPush::on_event`]): the folder, how many, and the
+/// latest one's sender (name, else address), subject, UID and address.
+struct MailNews {
+    folder: String,
+    count: u32,
+    sender: Option<String>,
+    subject: Option<String>,
+    uid: Option<u32>,
+    email: Option<String>,
+}
+
+/// A chat message to push ([`WebPush::push_chat`]).
+#[cfg(feature = "matrix")]
+#[derive(Debug, Default)]
+pub struct ChatPush<'a> {
+    pub room_id: &'a str,
+    pub room: &'a str,
+    /// The sender's name and Matrix id.
+    pub sender: &'a str,
+    pub sender_id: &'a str,
+    /// The text to preview: None when the message could not be decrypted
+    /// (then nothing of it is shown, pictures included).
+    pub body: Option<&'a str>,
+    /// A group conversation, not one person.
+    pub group: bool,
+    /// The sender's avatar: their account (`main`, `external`) and `mxc://`.
+    pub avatar: Option<(&'a str, String)>,
+    /// The message's event id, when it is a picture or video with a
+    /// thumbnail to show.
+    pub picture: Option<&'a str>,
+}
+
 /// Where a chat message comes from, for the per-network and per-login
 /// notification settings: the room's network (`None`: a Matrix room not
 /// bridged) and the user's network logins it is in.
@@ -962,6 +1178,9 @@ enum SendError {
 pub struct ChatSource<'a> {
     pub network: Option<&'a str>,
     pub logins: &'a [String],
+    /// A status update room (WhatsApp's status broadcast, #152): only
+    /// while the user shows status updates.
+    pub status_broadcast: bool,
 }
 
 /// Longest sender or room name in a chat notification's title: names come
@@ -969,6 +1188,55 @@ pub struct ChatSource<'a> {
 /// services' size limit (and the notification would be dropped).
 #[cfg(feature = "matrix")]
 const CHAT_NAME_CHARS: usize = 60;
+
+/// A chat push's payload. With `pictures` on, the sender's avatar and, for
+/// a picture that could be previewed (`body` known: decrypted, in an
+/// encrypted room too), its thumbnail, as paths `sign` makes; with them off,
+/// or for a message that could not be read, no picture at all.
+#[cfg(feature = "matrix")]
+fn chat_payload(msg: &ChatPush<'_>, pictures: bool, sign: &dyn Fn(&crate::push_images::Target) -> Option<String>) -> Payload {
+    use crate::push_images::Target;
+    let body = clip_chars(msg.body.filter(|b| !b.trim().is_empty()).unwrap_or("New message"), CHAT_PREVIEW_CHARS);
+    let avatar = msg
+        .avatar
+        .as_ref()
+        .filter(|_| pictures)
+        .and_then(|(account, mxc)| sign(&Target::ChatAvatar { account: account.to_string(), mxc: mxc.clone() }));
+    let image = msg
+        .picture
+        .filter(|_| pictures && msg.body.is_some())
+        .and_then(|event| sign(&Target::ChatThumb { room: msg.room_id.to_string(), event: event.to_string() }));
+    Payload {
+        title: chat_title(msg.sender, msg.room),
+        body,
+        tag: format!("rav-chat-{}", msg.room_id),
+        hash: format!("#/chat/{}", urlencoding_component(msg.room_id)),
+        kind: Some("chat".to_string()),
+        avatar,
+        image,
+        sender: Some(clip_chars(msg.sender, CHAT_NAME_CHARS)),
+        sender_key: Some(short_key(msg.sender_id)),
+        room: Some(clip_chars(msg.room, CHAT_NAME_CHARS)),
+        room_key: Some(short_key(msg.room_id)),
+        group: msg.group,
+        ..Default::default()
+    }
+}
+
+/// A room summary (`ChatRoomUpdate`) with nothing unread: read here or on
+/// another device.
+#[cfg(feature = "matrix")]
+fn room_read(summary: &serde_json::Value) -> bool {
+    let zero = |k: &str| summary[k].as_u64() == Some(0);
+    zero("unread") && zero("notifications") && summary["marked_unread"].as_bool() != Some(true)
+}
+
+/// A short, stable key for a room or person (10 hex characters of SHA-256):
+/// how the app matches a chat notification to the badge push's `rooms`.
+fn short_key(id: &str) -> String {
+    use sha2_10::Digest;
+    Sha256::digest(id.as_bytes())[..5].iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// "<sender> in <room>", each name clipped.
 #[cfg(feature = "matrix")]
@@ -1019,12 +1287,15 @@ fn build_payload(folder: &str, count: u32, sender: Option<&str>, subject: Option
         start: None,
         location: None,
         unread: None,
+        count: Some(count),
         silent: false,
+        ..Default::default()
     }
 }
 
-/// A count-only push for the app's icon badge: shows nothing.
-fn badge_payload(unread: u32) -> Payload {
+/// A count-only push for the app's icon badge: shows nothing. `rooms`: the
+/// keys of the chat rooms still unread ([`short_key`]), when known.
+fn badge_payload(unread: u32, rooms: Option<Vec<String>>) -> Payload {
     Payload {
         title: String::new(),
         body: String::new(),
@@ -1036,9 +1307,19 @@ fn badge_payload(unread: u32) -> Payload {
         start: None,
         location: None,
         unread: Some(unread),
+        count: None,
         silent: false,
+        rooms,
+        ..Default::default()
     }
 }
+
+/// Most chat rooms a badge push lists (11 bytes each in the payload); with
+/// more, it lists none and the app removes nothing.
+const MAX_BADGE_ROOMS: usize = 100;
+
+/// How long a mail push waits for the sender's picture to be found.
+const MAIL_AVATAR_WAIT: Duration = Duration::from_secs(2);
 
 /// Longest chat message preview in a push.
 #[cfg(feature = "matrix")]
@@ -1073,7 +1354,9 @@ fn reminder_payload(r: &crate::calendar::reminders::DueReminder, sound: bool) ->
         start: Some(r.start.clone()),
         location: Some(clip_chars(&r.location, REMINDER_TEXT_CHARS)).filter(|l| !l.is_empty()),
         unread: None,
+        count: None,
         silent: !sound,
+        ..Default::default()
     }
 }
 
@@ -1089,7 +1372,9 @@ fn more_reminders_payload(more: usize, now: i64, sound: bool) -> Payload {
         start: None,
         location: None,
         unread: None,
+        count: None,
         silent: !sound,
+        ..Default::default()
     }
 }
 
@@ -1115,8 +1400,58 @@ fn snoozed_payload(group_id: &str, folder: &str, uid: Option<u32>, subject: &str
         start: None,
         location: None,
         unread: None,
+        count: None,
         silent: false,
+        ..Default::default()
     }
+}
+
+fn follow_up_payload(id: &str, uid: Option<u32>, subject: &str, days: i64) -> Payload {
+    let subject = if subject.is_empty() { "(no subject)" } else { subject };
+    let body = if days == 1 { "No reply in 1 day; back in Inbox".to_string() } else { format!("No reply in {days} days; back in Inbox") };
+    Payload {
+        title: format!("No reply: {subject}"),
+        body,
+        tag: format!("rav-follow-up-{id}"),
+        hash: match uid {
+            Some(uid) => format!("#/mail/INBOX/{uid}"),
+            None => "#/mail/INBOX".to_string(),
+        },
+        icon: None,
+        badge: None,
+        kind: None,
+        start: None,
+        location: None,
+        unread: None,
+        count: None,
+        silent: false,
+        ..Default::default()
+    }
+}
+
+/// The most JSON bytes of a Web Push payload that keeps its pictures. Push
+/// services take 4096 bytes of encrypted body (about 3990 of JSON after the
+/// header, tag and delimiter); the pictures' paths go first, so a push with
+/// long ids still arrives.
+const WEB_MAX_WITH_PICTURES: usize = 3800;
+
+/// The payload as JSON for a browser: the thumbnail's path left out when it
+/// is over [`WEB_MAX_WITH_PICTURES`], then the avatar's.
+fn fit_web(payload: &Payload) -> serde_json::Result<Vec<u8>> {
+    let mut json = serde_json::to_vec(payload)?;
+    if json.len() <= WEB_MAX_WITH_PICTURES || (payload.image.is_none() && payload.avatar.is_none()) {
+        return Ok(json);
+    }
+    let mut p = payload.clone();
+    let shed: [fn(&mut Payload); 2] = [|p| p.image = None, |p| p.avatar = None];
+    for strip in shed {
+        strip(&mut p);
+        json = serde_json::to_vec(&p)?;
+        if json.len() <= WEB_MAX_WITH_PICTURES {
+            break;
+        }
+    }
+    Ok(json)
 }
 
 /// The payload as JSON of at most [`crate::native_push::MAX_PLAINTEXT`]
@@ -1129,6 +1464,14 @@ fn fit_native(payload: &Payload) -> Option<Vec<u8>> {
     let mut p = payload.clone();
     // The app's sound follows the phone's notification channels.
     p.silent = false;
+    // Pictures go first: the text matters more.
+    let shed: [fn(&mut Payload); 2] = [|p| p.image = None, |p| p.avatar = None];
+    for strip in shed {
+        if serde_json::to_vec(&p).ok()?.len() <= max {
+            break;
+        }
+        strip(&mut p);
+    }
     for field in 0..3 {
         loop {
             let json = serde_json::to_vec(&p).ok()?;
@@ -1351,6 +1694,122 @@ mod tests {
         assert_eq!(v["hash"], "#/mail/INBOX/7");
     }
 
+    #[test]
+    fn pictures_are_dropped_before_text_when_the_payload_is_too_long() {
+        let max = crate::native_push::MAX_PLAINTEXT;
+        let mut p = build_payload("INBOX", 1, Some("Ann"), Some(&"x".repeat(1900)), Some(1));
+        p.avatar = Some(format!("/api/push/img/{}", "a".repeat(300)));
+        p.image = Some(format!("/api/push/img/{}", "t".repeat(300)));
+        let v: serde_json::Value = serde_json::from_slice(&fit_native(&p).unwrap()).unwrap();
+        assert!(v.get("image").is_none() && v.get("avatar").is_none());
+        assert!(v["title"].as_str().unwrap().len() > 1000, "the text is kept");
+        // Short text: pictures stay.
+        let mut p = build_payload("INBOX", 1, Some("Ann"), Some("Hi"), Some(1));
+        p.avatar = Some("/api/push/img/x".into());
+        let json = fit_native(&p).unwrap();
+        assert!(json.len() <= max);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&json).unwrap()["avatar"], "/api/push/img/x");
+    }
+
+    #[test]
+    fn web_pushes_drop_pictures_before_they_get_too_long() {
+        let mut p = build_payload("INBOX", 1, Some("Ann"), Some(&"x".repeat(3000)), Some(1));
+        p.avatar = Some(format!("/api/push/img/{}", "a".repeat(400)));
+        p.image = Some(format!("/api/push/img/{}", "t".repeat(400)));
+        let v: serde_json::Value = serde_json::from_slice(&fit_web(&p).unwrap()).unwrap();
+        assert!(v.get("image").is_none(), "the thumbnail goes first");
+        assert!(v["avatar"].is_string(), "the avatar fits without it");
+        p.body = "y".repeat(500);
+        let json = fit_web(&p).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(v.get("image").is_none() && v.get("avatar").is_none());
+        assert!(v["title"].as_str().unwrap().len() >= 3000, "the text is kept");
+        // Short: as it is.
+        let mut p = build_payload("INBOX", 1, Some("Ann"), Some("Hi"), Some(1));
+        p.avatar = Some("/api/push/img/x".into());
+        p.image = Some("/api/push/img/y".into());
+        assert_eq!(fit_web(&p).unwrap(), serde_json::to_vec(&p).unwrap());
+    }
+
+    #[test]
+    fn badge_pushes_list_unread_rooms_by_short_key() {
+        let key = short_key("!room:example.org");
+        assert_eq!(key.len(), 10);
+        assert_eq!(key, short_key("!room:example.org"));
+        assert_ne!(key, short_key("!other:example.org"));
+        let b = serde_json::to_value(badge_payload(3, Some(vec![key.clone()]))).unwrap();
+        assert_eq!(b["rooms"], serde_json::json!([key]));
+        assert!(serde_json::to_value(badge_payload(3, None)).unwrap().get("rooms").is_none(), "unknown: not listed");
+        // The most rooms a badge lists still fit the app's limit.
+        let many: Vec<String> = (0..MAX_BADGE_ROOMS).map(|i| short_key(&i.to_string())).collect();
+        assert!(fit_native(&badge_payload(u32::MAX, Some(many.clone()))).is_some_and(|j| j.len() <= crate::native_push::MAX_PLAINTEXT));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fit_native(&badge_payload(1, Some(many))).unwrap()).unwrap()["rooms"].as_array().unwrap().len(), MAX_BADGE_ROOMS);
+    }
+
+    #[cfg(feature = "matrix")]
+    fn chat_msg<'a>(body: Option<&'a str>, picture: Option<&'a str>) -> ChatPush<'a> {
+        ChatPush {
+            room_id: "!fam:example.org",
+            room: "Family",
+            sender: "Anna",
+            sender_id: "@anna:example.org",
+            body,
+            group: true,
+            avatar: Some(("main", "mxc://example.org/anna".to_string())),
+            picture,
+        }
+    }
+
+    #[cfg(feature = "matrix")]
+    fn test_sign(t: &crate::push_images::Target) -> Option<String> {
+        // A real token, tagged with its kind so the tests can tell them apart.
+        let sealer = crate::secret_box::SecretBox::derive(b"test key", "push-img", false);
+        crate::push_images::sign_with(&sealer, "user", t, 1_800_000_000).map(|p| format!("{p}{}", t.kind()))
+    }
+
+    #[cfg(feature = "matrix")]
+    #[test]
+    fn chat_payloads_carry_the_conversation_and_pictures() {
+        let p = serde_json::to_value(chat_payload(&chat_msg(Some("Look!"), Some("$pic:example.org")), true, &test_sign)).unwrap();
+        assert_eq!(p["kind"], "chat");
+        assert_eq!(p["tag"], "rav-chat-!fam:example.org");
+        assert_eq!((p["sender"].as_str(), p["room"].as_str(), p["group"].as_bool()), (Some("Anna"), Some("Family"), Some(true)));
+        assert_eq!(p["room_key"], short_key("!fam:example.org"));
+        assert_eq!(p["sender_key"], short_key("@anna:example.org"));
+        assert!(p["avatar"].as_str().unwrap().starts_with("/api/push/img/") && p["avatar"].as_str().unwrap().ends_with('a'));
+        assert!(p["image"].as_str().unwrap().ends_with('t'));
+        assert!(p.get("count").is_none() && p.get("unread").is_none());
+        // One person: no `group`.
+        let mut m = chat_msg(Some("Hi"), None);
+        m.group = false;
+        let p = serde_json::to_value(chat_payload(&m, true, &test_sign)).unwrap();
+        assert!(p.get("group").is_none() && p.get("image").is_none());
+    }
+
+    #[cfg(feature = "matrix")]
+    #[test]
+    fn no_pictures_when_they_are_off_or_the_message_could_not_be_read() {
+        // Pictures off: none at all.
+        let p = serde_json::to_value(chat_payload(&chat_msg(Some("Look!"), Some("$pic:example.org")), false, &test_sign)).unwrap();
+        assert!(p.get("avatar").is_none() && p.get("image").is_none());
+        // Not decrypted (no preview): no thumbnail, and the text says nothing.
+        let p = serde_json::to_value(chat_payload(&chat_msg(None, Some("$pic:example.org")), true, &test_sign)).unwrap();
+        assert!(p.get("image").is_none());
+        assert_eq!(p["body"], "New message");
+        // No signing key (not set up): no pictures, the push still goes.
+        let p = serde_json::to_value(chat_payload(&chat_msg(Some("x"), Some("$pic:example.org")), true, &|_| None)).unwrap();
+        assert!(p.get("avatar").is_none() && p.get("image").is_none());
+    }
+
+    #[cfg(feature = "matrix")]
+    #[test]
+    fn a_room_with_nothing_unread_counts_as_read() {
+        assert!(room_read(&serde_json::json!({"unread": 0, "notifications": 0})));
+        assert!(!room_read(&serde_json::json!({"unread": 2, "notifications": 0})));
+        assert!(!room_read(&serde_json::json!({"unread": 0, "notifications": 0, "marked_unread": true})));
+        assert!(!room_read(&serde_json::json!({"name": "x"})));
+    }
+
     /// A relay: `gone-…` refs are unknown, `slow-…` answer after 2 s, others
     /// are taken and recorded. Its check route rejects `stale-…` refs.
     async fn fake_relay() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
@@ -1477,7 +1936,7 @@ mod tests {
         assert!(serde_json::to_value(&p).unwrap().get("unread").is_none());
         p.unread = Some(7);
         assert_eq!(serde_json::to_value(&p).unwrap()["unread"], 7);
-        let b = serde_json::to_value(badge_payload(0)).unwrap();
+        let b = serde_json::to_value(badge_payload(0, None)).unwrap();
         assert_eq!((b["kind"].as_str(), b["unread"].as_u64()), (Some("badge"), Some(0)));
         assert_eq!(crate::native_push::kind_for(Some("badge")), "badge");
     }
@@ -1502,7 +1961,9 @@ mod tests {
         let relay = crate::native_push::Relay::new(&url, Duration::from_secs(5)).unwrap();
         let store = PushStore::new(&dir, Arc::clone(&pool));
         let vapid = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
-        let push = Arc::new(WebPush::with_parts(store, vapid, String::new(), reqwest::Client::new(), Some(relay), Arc::clone(&pool)));
+        let mut push = WebPush::with_parts(store, vapid, String::new(), reqwest::Client::new(), Some(relay), Arc::clone(&pool));
+        push.allow_test_endpoints = true;
+        let push = Arc::new(push);
         let (secret, public, auth, auth_b64) = test_keys();
         let (_, bpublic, _, bauth) = test_keys();
         push.store.add(USER, Subscription { endpoint: browser, keys: SubscriptionKeys { p256dh: bpublic, auth: bauth } }).await.unwrap();
@@ -1582,7 +2043,8 @@ mod tests {
         let relay = crate::native_push::Relay::new(&url, Duration::from_secs(5)).unwrap();
         let store = PushStore::new(&dir, Arc::clone(&pool));
         let vapid = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
-        let push = WebPush::with_parts(store, vapid, String::new(), reqwest::Client::new(), Some(relay), Arc::clone(&pool));
+        let mut push = WebPush::with_parts(store, vapid, String::new(), reqwest::Client::new(), Some(relay), Arc::clone(&pool));
+        push.allow_test_endpoints = true;
         let (secret, public, auth, auth_b64) = test_keys();
         let (bsecret, bpublic, bauth, bauth_b64) = test_keys();
         push.store.add(USER, Subscription { endpoint: browser, keys: SubscriptionKeys { p256dh: bpublic, auth: bauth_b64 } }).await.unwrap();
@@ -1608,14 +2070,14 @@ mod tests {
         };
 
         set_sound(false).await.unwrap();
-        push.notify(USER, "INBOX".into(), 1, Some("Ann".into()), Some("Hi".into()), Some(3)).await.unwrap();
+        push.notify(USER, MailNews { folder: "INBOX".into(), count: 1, sender: Some("Ann".into()), subject: Some("Hi".into()), uid: Some(3), email: None }).await.unwrap();
         assert_eq!(last_browser()["silent"], true);
         assert!(last_app().get("silent").is_none());
         push.push_test(USER).await.unwrap();
         assert_eq!(last_browser()["silent"], true);
 
         set_sound(true).await.unwrap();
-        push.notify(USER, "INBOX".into(), 1, Some("Ann".into()), Some("Hi".into()), Some(4)).await.unwrap();
+        push.notify(USER, MailNews { folder: "INBOX".into(), count: 1, sender: Some("Ann".into()), subject: Some("Hi".into()), uid: Some(4), email: None }).await.unwrap();
         assert!(last_browser().get("silent").is_none());
         assert!(last_app().get("silent").is_none());
         assert_eq!(browser_bodies.lock().unwrap().len(), 3);
@@ -1666,6 +2128,16 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_payload_says_why_the_message_is_back() {
+        let p = follow_up_payload("f1", Some(7), "Offer", 3);
+        assert_eq!(p.title, "No reply: Offer");
+        assert_eq!(p.body, "No reply in 3 days; back in Inbox");
+        assert_eq!(p.hash, "#/mail/INBOX/7");
+        assert_eq!(p.tag, "rav-follow-up-f1");
+        assert_eq!(follow_up_payload("f2", None, "", 1).body, "No reply in 1 day; back in Inbox");
+    }
+
+    #[test]
     fn spam_and_trash_never_notify() {
         assert!(is_junk_or_trash("Spam"));
         assert!(is_junk_or_trash("[Gmail]/Trash"));
@@ -1682,6 +2154,20 @@ mod tests {
         assert_eq!(p.title, "3 new emails in Köp");
         assert_eq!(p.body, "A – S");
         assert_eq!(p.hash, "#/mail/K%26APY-p");
+    }
+
+    /// Mail pushes say how many new mails they announce (the notification
+    /// adds them up), apart from the unread count for the badge.
+    #[test]
+    fn mail_pushes_carry_their_new_count() {
+        let mut p = build_payload("INBOX", 3, Some("A"), Some("S"), Some(1));
+        p.unread = Some(347);
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!((v["count"].as_u64(), v["unread"].as_u64()), (Some(3), Some(347)));
+        let app: serde_json::Value = serde_json::from_slice(&fit_native(&p).unwrap()).unwrap();
+        assert_eq!(app["count"], 3);
+        assert!(serde_json::to_value(badge_payload(5, None)).unwrap().get("count").is_none());
+        assert!(serde_json::to_value(follow_up_payload("x", Some(1), "S", 2)).unwrap().get("count").is_none());
     }
 
     const USER: &str = "ab12";
@@ -1774,5 +2260,84 @@ mod tests {
         let fresh = PushStore::new(&dir, Arc::clone(&store.db));
         fresh.load_all().await;
         assert_eq!(fresh.users(), vec![USER.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_stored_ip_literal_endpoint_is_refused_and_pruned_at_send_time() {
+        let (_tmp, dir, pool) = setup();
+        let store = PushStore::new(&dir, Arc::clone(&pool));
+        let vapid = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let push = WebPush::with_parts(store, vapid, String::new(), reqwest::Client::new(), None, Arc::clone(&pool));
+        let (_, public, _, auth_b64) = test_keys();
+        let bad = Subscription {
+            endpoint: "https://127.0.0.1/push/abc".into(),
+            keys: SubscriptionKeys { p256dh: public, auth: auth_b64 },
+        };
+        push.store.add(USER, bad).await.unwrap();
+        let payload = build_payload("INBOX", 1, Some("Ann"), Some("Hi"), Some(1));
+        push.deliver(USER, &push.store.list(USER).await, &payload).await.unwrap();
+        assert!(push.store.list(USER).await.web.is_empty(), "the invalid subscription is pruned");
+    }
+
+    #[tokio::test]
+    async fn push_redirects_are_not_followed() {
+        use axum::response::Redirect;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_tmp, dir, pool) = setup();
+        let next_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&next_hits);
+        let app = axum::Router::new()
+            .route("/start", axum::routing::get(|| async { Redirect::to("/next") }))
+            .route("/next", axum::routing::get(move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::CREATED
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let store = PushStore::new(&dir, Arc::clone(&pool));
+        let vapid = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let mut push = WebPush::with_parts(store, vapid, String::new(), client, None, Arc::clone(&pool));
+        push.allow_test_endpoints = true;
+        let (_, public, _, auth_b64) = test_keys();
+        let sub = Subscription {
+            endpoint: format!("http://{addr}/start"),
+            keys: SubscriptionKeys { p256dh: public, auth: auth_b64 },
+        };
+        let result = push.send(&sub, b"hello").await;
+        assert!(matches!(result, Err(SendError::Other(_))), "the redirect is an error, not followed");
+        assert_eq!(next_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn push_endpoint_accepts_https_hostnames() {
+        for e in [
+            "https://fcm.googleapis.com/fcm/send/abc",
+            "https://updates.push.services.mozilla.com/wpush/v2/token",
+            "https://web.push.apple.com/QH123",
+        ] {
+            assert!(validate_push_endpoint(e).is_ok(), "{e} must be accepted");
+        }
+    }
+
+    #[test]
+    fn push_endpoint_rejects_ip_literals_and_bad_urls() {
+        for e in [
+            "http://fcm.googleapis.com/fcm/send/abc",
+            "https://127.0.0.1/x",
+            "https://127.1/x",
+            "https://0x7f000001/x",
+            "https://2130706433/x",
+            "https://[::1]/x",
+            "https://localhost/x",
+            "https://user:pass@fcm.googleapis.com/x",
+            "https://fcm.googleapis.com:8443/x",
+            "https://fcm.googleapis.com/x#frag",
+            "not a url",
+            "",
+        ] {
+            assert!(validate_push_endpoint(e).is_err(), "{e} must be rejected");
+        }
     }
 }

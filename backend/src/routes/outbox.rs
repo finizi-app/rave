@@ -99,6 +99,7 @@ pub async fn enqueue_handler(
 ) -> Result<Response, AppError> {
     send::clean_recipients(&mut req);
     send::validate_send_request(&req)?;
+    send::refuse_shared_for_agent(&session, &db_pool_manager, req.from_identity_id).await?;
     let draft_id = send::normalize_optional_draft_id(req.draft_id.as_deref())?;
 
     // Without SMTP_HOST (e.g. a stack where all mail leaves through connected
@@ -121,6 +122,7 @@ pub async fn enqueue_handler(
 
     // Checked up front so a bad time is a 400, not an internal error.
     resolve_send_after(Utc::now(), 0, req.send_at.as_deref())?;
+    let follow_up_days = send::follow_up_days(req.follow_up_days)?;
 
     let (entry, replaced) = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
         let replaced = match &draft_id {
@@ -150,14 +152,24 @@ pub async fn enqueue_handler(
             pgp_json: pgp_json.as_deref(),
             send_after: &send_after,
             scheduled,
+            calendar: None,
         })
-        .map(|entry| Ok((entry, replaced)))
+        .and_then(|entry| {
+            // "Remind me if no reply in N days": starts when the message goes.
+            if let Some(days) = follow_up_days {
+                db::follow_up::add_queued(conn, &entry.id, &req.subject, days, Utc::now().timestamp())?;
+            }
+            Ok(Ok((entry, replaced)))
+        })
     })
     .await
     .map_err(AppError::InternalError)?
     .map_err(|()| AppError::BadRequest(DRAFT_IN_FLIGHT.to_string()))?;
 
     publish_cancelled(&event_bus, &session.user_hash, &replaced).await;
+    if follow_up_days.is_some() {
+        db_pool_manager.stats().bump(&session.user_hash, crate::internal_stats::Key::FollowUps);
+    }
 
     tracing::debug!(
         id = %entry.id, user_hash = %session.user_hash, state = %entry.state, send_after = %entry.send_after,
@@ -317,6 +329,30 @@ pub async fn send_now_handler(
         .await;
 
     Ok(Json(StatusResponse { status: "scheduled".to_string() }).into_response())
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, delete};
+
+    Routes::new()
+        .route(
+            "/outbox",
+            get(list_handler)
+                .post(enqueue_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(super::send::PGP_REQUEST_LIMIT)),
+        )
+        .demo(Method::POST, Demo::Send)
+        .route("/outbox/{id}", delete(delete_handler))
+        .demo(Method::DELETE, Demo::Write)
+        .route("/outbox/{id}/retry", post(retry_handler))
+        .demo(Method::POST, Demo::Send)
+        .route("/outbox/{id}/send-now", post(send_now_handler))
+        .demo(Method::POST, Demo::Send)
+        .authed()
 }
 
 #[cfg(test)]

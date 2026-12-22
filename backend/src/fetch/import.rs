@@ -1,10 +1,13 @@
-//! "Import the whole account" (v1: Gmail only): every message of the
-//! account, once, in the background, alongside the ongoing fetch.
+//! "Import the whole account": every message of the account, once, in the
+//! background, alongside the ongoing fetch. This is Gmail's import; other
+//! IMAP servers are imported folder by folder (`import_imap`, #97), with the
+//! same ledger rules, budget, backoff and quiet marks.
 //!
 //! - Gmail (`X-GM-EXT-1`): All Mail (found by `\All`, its name is localised)
 //!   holds every message once, whatever its labels; Spam and Trash are not in
 //!   it. Without `\All` (hidden in Gmail's IMAP settings) the import stops
-//!   with a clear error. Other servers are not offered the import (imapsync).
+//!   with a clear error. A job started for the folders of another server
+//!   (`kind` folders) that turns out to be Gmail uses All Mail too.
 //! - Where a message goes and its tags: see `gmail`. Drafts are skipped and
 //!   counted.
 //! - Written here with IMAP APPEND and the user's own login (not LMTP: no
@@ -66,11 +69,11 @@ use crate::imap::client::ImapCredentials;
 
 /// FETCH_IMPORT_DAILY_MB's default: 2 GB in 24 hours.
 pub const DEFAULT_DAILY_BYTES: u64 = 2048 * 1024 * 1024;
-const DAY: i64 = 86_400;
+pub(super) const DAY: i64 = 86_400;
 /// Messages whose headers are read at once.
 pub const BATCH: usize = 200;
 /// UIDs one search covers.
-const WINDOW: u32 = 5000;
+pub(super) const WINDOW: u32 = 5000;
 /// Tries of one message before it is recorded as failed.
 pub const MAX_TRIES: u32 = 3;
 /// OAuth access tokens last an hour: a new session before that.
@@ -81,16 +84,19 @@ const LOCKOUT_MAX: i64 = 12 * 3600;
 /// Other failures: 1 minute, doubling up to 30.
 pub const BACKOFF_FIRST: i64 = 60;
 const BACKOFF_MAX: i64 = 30 * 60;
+/// Other servers' throttling and connection limits: 5 minutes, doubling up to 2 hours.
+pub const THROTTLE_FIRST: i64 = 5 * 60;
+const THROTTLE_MAX: i64 = 2 * 3600;
 const SIGN_IN_RETRY: i64 = 30 * 60;
 const LOGIN_RETRY: i64 = 5 * 60;
 /// Unindexed messages here above which the import waits for the indexer.
 pub const INDEX_BACKLOG: u32 = 5000;
-const INDEX_WAIT: i64 = 120;
+pub(super) const INDEX_WAIT: i64 = 120;
 /// Waits for the indexer before going on anyway (one batch), so an indexer
 /// that never catches up does not stop the import.
-const INDEX_MAX_WAITS: u32 = 15;
+pub(super) const INDEX_MAX_WAITS: u32 = 15;
 /// How long quiet marks are kept.
-const QUIET_KEEP: i64 = 30 * DAY;
+pub(super) const QUIET_KEEP: i64 = 30 * DAY;
 /// Failure reasons in the summary.
 const FAILURES_LISTED: u32 = 5;
 
@@ -126,6 +132,18 @@ pub struct RunState {
     pub failures: u32,
     pub lockouts: u32,
     pub index_waits: u32,
+    /// Throttling answers and connection limits of a folders import in a row.
+    pub throttles: u32,
+    /// The last run was a folders import (not Gmail's): its server's limits
+    /// are waited out in minutes, not Gmail's hours.
+    pub folders: bool,
+    /// Folders import: source folders the server refused to open with an
+    /// answer that does not say why, and how often in a row.
+    pub refusals: HashMap<String, u32>,
+    /// Folders import: throttling answers in a row to one read (headers of
+    /// a batch, or a message's body, in a source folder), to tell a damaged
+    /// item that always answers so from a server that limits us.
+    pub poison: HashMap<String, u32>,
 }
 
 /// Whether an answer of the source means Gmail limits the account for now.
@@ -134,6 +152,19 @@ pub fn is_lockout(e: &FetchError) -> bool {
     ["[ALERT]", "[THROTTLED]", "[UNAVAILABLE]", "OVERQUOTA", "BANDWIDTH", "TOO MANY SIMULTANEOUS"]
         .iter()
         .any(|k| text.contains(k))
+}
+
+/// Whether an answer of another server means it limits us for now: too many
+/// connections (Dovecot's `mail_max_userip_connections`, Yahoo, iCloud),
+/// throttling (Outlook, Microsoft 365), `[LIMIT]` / `[INUSE]` (RFC 5530).
+pub fn is_throttled(e: &FetchError) -> bool {
+    let text = format!("{} {}", e.message, e.detail.as_deref().unwrap_or("")).to_ascii_uppercase();
+    [
+        "[LIMIT]", "[INUSE]", "[UNAVAILABLE]", "THROTTL", "TOO MANY", "MAXIMUM NUMBER OF CONNECTIONS", "CONNECTION LIMIT",
+        "MAX_USERIP_CONNECTIONS", "SERVER UNAVAILABLE", "TRY AGAIN LATER", "RATE LIMIT", "LIMITS THIS ACCOUNT",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
 }
 
 /// Errors after which the import cannot go on by itself.
@@ -161,12 +192,12 @@ pub fn budget_free_at(log: &[(i64, u64)], budget: u64, need: u64, now: i64) -> O
 }
 
 /// The account's downloads of the last 24 hours, and when `need` more fit.
-async fn budget_wait(svc: &FetchService, user: &str, id: i64, now: i64, need: u64) -> Result<Option<i64>, FetchError> {
+pub(super) async fn budget_wait(svc: &FetchService, user: &str, id: i64, now: i64, need: u64) -> Result<Option<i64>, FetchError> {
     let log = dbq(svc, user, move |c| fi::bytes_log(c, id, now - DAY)).await?;
     Ok(budget_free_at(&log, svc.import_daily_bytes, need, now))
 }
 
-async fn dbq<T: Send + 'static>(
+pub(super) async fn dbq<T: Send + 'static>(
     svc: &FetchService,
     user: &str,
     f: impl FnOnce(&rusqlite::Connection) -> Result<T, String> + Send + 'static,
@@ -206,10 +237,13 @@ async fn open_gmail(svc: &FetchService, user: &str, account: &FetchAccount) -> R
 /// What the import would take, shown before it starts.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Estimate {
-    /// The All Mail folder (its localised name).
+    /// `gmail` (All Mail) or `folders` (any IMAP server: `folders` lists them).
+    pub kind: &'static str,
+    /// The All Mail folder (its localised name); empty for `folders`.
     pub folder: String,
     pub messages: u32,
-    /// Estimated from the latest messages' sizes.
+    /// The messages' sizes added up (see [`folder_bytes`]); for Gmail at
+    /// most `storage_used`.
     pub bytes: u64,
     /// What Gmail says the account uses (Drive and Photos included).
     pub storage_used: Option<u64>,
@@ -221,29 +255,75 @@ pub struct Estimate {
     /// Bodies and the search index take about twice the mail's size here at
     /// first: more than the free space.
     pub disk_warning: bool,
+    /// Folders import: the source's folders, where each goes here, their
+    /// messages and whether each is chosen (`messages` and `bytes` count the
+    /// chosen ones).
+    pub folders: Vec<super::import_plan::PlanFolder>,
+    /// Folders import: where the source's own folders go here (none: at the top).
+    pub prefix: Option<String>,
 }
 
-/// Messages whose sizes the estimate averages.
-const SAMPLE: usize = 500;
+/// Messages whose sizes the estimate adds up one by one (a FETCH of
+/// RFC822.SIZE alone, some 30 bytes an answer: 200 000 are about 6 MB).
+/// Above that, a sample spread over the whole folder.
+pub(super) const EXACT_SIZES: u32 = 200_000;
+/// Messages one size FETCH asks for.
+const SIZE_CHUNK: u32 = 10_000;
+/// Messages the spread sample looks at (All Mail).
+const SAMPLE: u32 = 500;
+
+/// The size of the selected folder's `exists` messages. With `exact`, every
+/// message's RFC822.SIZE added up; otherwise, or when the server refuses
+/// that, `sample` messages spread evenly over the whole folder (not just the
+/// newest, which with their attachments say little about years of mail),
+/// their average times `exists`.
+pub(super) async fn folder_bytes(s: &mut dyn RemoteSession, exists: u32, exact: bool, sample: u32) -> Result<u64, FetchError> {
+    if exists == 0 {
+        return Ok(0);
+    }
+    if exact {
+        let added = async {
+            let mut total = 0u64;
+            for from in (1..=exists).step_by(SIZE_CHUNK as usize) {
+                let seqs: Vec<u32> = (from..=exists.min(from.saturating_add(SIZE_CHUNK - 1))).collect();
+                total += s.fetch_sizes(&seqs).await?.into_iter().map(u64::from).sum::<u64>();
+            }
+            Ok::<_, FetchError>(total)
+        }
+        .await;
+        match added {
+            Ok(total) => return Ok(total),
+            Err(e) => tracing::info!(error = %e, "import estimate: sizes not fetched, sampling instead"),
+        }
+    }
+    let n = sample.clamp(1, exists);
+    let seqs: Vec<u32> = (0..n).map(|i| 1 + (u64::from(i) * u64::from(exists) / u64::from(n)) as u32).collect();
+    let sizes = s.fetch_sizes(&seqs).await?;
+    if sizes.is_empty() {
+        return Ok(0);
+    }
+    let average = sizes.iter().map(|&b| u64::from(b)).sum::<u64>() / sizes.len() as u64;
+    Ok(average * u64::from(exists))
+}
 
 /// Look at the account and estimate the import (kept on the job).
 pub async fn estimate(svc: &FetchService, user: &str, id: i64) -> Result<Estimate, FetchError> {
     let account = svc.load_fetchable(user, id).await?;
-    let (mut s, folder, sel) = open_gmail(svc, user, &account).await?;
-    let sizes = async {
-        let latest = s.uids_latest(SAMPLE).await?;
-        let mut sizes = Vec::new();
-        for chunk in latest.chunks(BATCH) {
-            sizes.extend(s.fetch_meta(chunk).await?.into_iter().map(|m| m.size as u64));
-        }
+    let (mut s, folder, sel) = match open_gmail(svc, user, &account).await {
+        // Any other IMAP server: its folders.
+        Err(e) if e.code == codes::IMPORT_NOT_GMAIL => return super::import_imap::estimate(svc, user, id, &account).await,
+        other => other?,
+    };
+    let looked = async {
+        let bytes = folder_bytes(s.as_mut(), sel.exists, sel.exists <= EXACT_SIZES, SAMPLE).await?;
         let used = s.storage_used().await.unwrap_or(None);
-        Ok::<_, FetchError>((sizes, used))
+        Ok::<_, FetchError>((bytes, used))
     }
     .await;
     s.logout().await;
-    let (sizes, storage_used) = sizes?;
-    let average = if sizes.is_empty() { 0 } else { sizes.iter().sum::<u64>() / sizes.len() as u64 };
-    let bytes = average * sel.exists as u64;
+    let (bytes, storage_used) = looked?;
+    // The account's whole storage (Drive and Photos too): never more than that.
+    let bytes = storage_used.map_or(bytes, |used| bytes.min(used));
     let daily = svc.import_daily_bytes.max(1);
     let days = bytes.div_ceil(daily).max(1) as u32;
     let local_free = match svc.local_login(user) {
@@ -256,6 +336,7 @@ pub async fn estimate(svc: &FetchService, user: &str, id: i64) -> Result<Estimat
     let (messages, now) = (sel.exists, super::now());
     dbq(svc, user, move |c| fi::set_estimate(c, id, messages, bytes, now)).await?;
     Ok(Estimate {
+        kind: "gmail",
         folder,
         messages,
         bytes,
@@ -264,7 +345,18 @@ pub async fn estimate(svc: &FetchService, user: &str, id: i64) -> Result<Estimat
         daily_bytes: daily,
         local_free,
         disk_warning: local_free.is_some_and(|free| bytes.saturating_mul(2) > free),
+        folders: Vec::new(),
+        prefix: None,
     })
+}
+
+/// Free space in the mailbox here, when it has a quota.
+pub(super) async fn local_free(svc: &FetchService, user: &str) -> Option<u64> {
+    let creds = svc.local_login(user)?;
+    match svc.local_imap.get_quota(&creds).await {
+        Ok(Some(q)) if q.limit_bytes > 0 => Some(q.limit_bytes.saturating_sub(q.usage_bytes)),
+        _ => None,
+    }
 }
 
 /// One run: connect, import until done, stopped or told to wait.
@@ -275,7 +367,7 @@ pub async fn run_once(svc: &FetchService, user: &str, id: i64, clock: &dyn Clock
     }
 }
 
-async fn after_error(svc: &FetchService, user: &str, id: i64, clock: &dyn Clock, rs: &mut RunState, e: FetchError) -> Outcome {
+pub(super) async fn after_error(svc: &FetchService, user: &str, id: i64, clock: &dyn Clock, rs: &mut RunState, e: FetchError) -> Outcome {
     let now = clock.now();
     let (code, text) = (e.code, e.to_string());
     let _ = dbq(svc, user, move |c| fi::set_error(c, id, Some((code, &text)), now)).await;
@@ -284,7 +376,10 @@ async fn after_error(svc: &FetchService, user: &str, id: i64, clock: &dyn Clock,
         let _ = dbq(svc, user, move |c| fi::set_state(c, id, state::ERROR, now)).await;
         return Outcome::Failed(e);
     }
-    let (wait, reason) = if is_lockout(&e) {
+    let (wait, reason) = if rs.folders && (is_lockout(&e) || is_throttled(&e)) {
+        rs.throttles += 1;
+        ((THROTTLE_FIRST << (rs.throttles - 1).min(5)).min(THROTTLE_MAX), "throttled")
+    } else if is_lockout(&e) {
         rs.lockouts += 1;
         ((LOCKOUT_FIRST << (rs.lockouts - 1).min(4)).min(LOCKOUT_MAX), "lockout")
     } else if e.is_auth() {
@@ -301,7 +396,7 @@ async fn after_error(svc: &FetchService, user: &str, id: i64, clock: &dyn Clock,
 
 async fn run(svc: &FetchService, user: &str, id: i64, clock: &dyn Clock, rs: &mut RunState, stop: &AtomicBool) -> Result<Outcome, FetchError> {
     let job = dbq(svc, user, move |c| fi::get_job(c, id)).await?;
-    if job.is_none_or(|j| j.state != state::RUNNING) || stop.load(Ordering::Relaxed) {
+    if job.as_ref().is_none_or(|j| j.state != state::RUNNING) || stop.load(Ordering::Relaxed) {
         return Ok(Outcome::Stopped);
     }
     let account = svc.load_fetchable(user, id).await?;
@@ -312,6 +407,14 @@ async fn run(svc: &FetchService, user: &str, id: i64, clock: &dyn Clock, rs: &mu
     let creds = svc.local_login(user).ok_or_else(|| {
         FetchError::new(codes::NEEDS_LOGIN, "The import stores mail with your login, which this server keeps only while you are signed in")
     })?;
+    rs.folders = job.as_ref().and_then(|j| j.kind.as_deref()) == Some(fi::kind::FOLDERS);
+    if rs.folders {
+        // Any IMAP server folder by folder; Gmail goes on with All Mail below.
+        if let Some(o) = super::import_imap::run(svc, user, clock, rs, stop, account.clone(), creds.clone()).await? {
+            return Ok(o);
+        }
+        rs.folders = false;
+    }
     let (session, folder, sel) = open_gmail(svc, user, &account).await?;
     rs.failures = 0;
     let mut cx = Ctx {
@@ -897,6 +1000,7 @@ impl<'a> Ctx<'a> {
             match self.svc.local_imap.append_import(&self.creds, &target, &message, &flag_refs, date.as_deref()).await {
                 Ok(here) => {
                     drop(permit);
+                    self.svc.db.stats().messages(self.user, crate::internal_stats::Key::MailImported, crate::internal_stats::Key::MailImportedBytes, 1, bytes);
                     return self.stored(settle(result::IMPORT), &target, here).await.map(|()| None);
                 }
                 Err(crate::imap::error::ImapError::AuthenticationFailed) => {
@@ -996,12 +1100,12 @@ enum Download {
     Failed(String),
 }
 
-fn too_large(size: u32) -> String {
+pub(super) fn too_large(size: u32) -> String {
     format!("skipped: too large ({:.1} MB)", size as f64 / (1024.0 * 1024.0))
 }
 
 /// A reason short enough for the ledger and the summary.
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     let t: String = text.chars().filter(|c| !c.is_control()).take(160).collect();
     t.trim().to_string()
 }
@@ -1027,9 +1131,14 @@ pub struct ImportView {
     pub counts: fi::Counts,
     /// The latest reasons messages failed.
     pub failures: Vec<String>,
+    /// Folders import: source folders left out so far (the import is not
+    /// complete while there are any, also once it is done).
+    pub left_out: Vec<fi::LeftOut>,
     /// Downloaded from the account in the last 24 hours, and the budget.
     pub bytes_today: u64,
     pub daily_bytes: u64,
+    /// `None`: Gmail's import; `folders`: any IMAP server, folder by folder.
+    pub kind: Option<String>,
 }
 
 /// The import of an account (`None`: never asked for).
@@ -1038,6 +1147,7 @@ pub fn view(conn: &rusqlite::Connection, account_id: i64, daily_bytes: u64, now:
     Ok(Some(ImportView {
         counts: fi::counts(conn, account_id)?,
         failures: fi::failures(conn, account_id, FAILURES_LISTED)?,
+        left_out: fi::left_out_list(conn, account_id)?,
         bytes_today: fi::bytes_log(conn, account_id, now - DAY)?.iter().map(|(_, b)| b).sum(),
         daily_bytes,
         state: j.state,
@@ -1050,5 +1160,6 @@ pub fn view(conn: &rusqlite::Connection, account_id: i64, daily_bytes: u64, now:
         wait_reason: j.wait_reason,
         last_error: j.last_error,
         last_error_code: j.last_error_code,
+        kind: j.kind,
     }))
 }

@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TagsSettings } from "../TagsSettings";
 import { useArchiveTagsStore } from "@/stores/useArchiveTagsStore";
 import { renderWithIntl } from "@/test/intl";
+import { answerConfirm } from "@/test/confirm";
 
 const { update, sidebar, merge, restore, cancel, jobs, demo } = vi.hoisted(() => ({
   demo: { current: false },
@@ -100,29 +101,38 @@ describe("Settings → Tags", () => {
     expect(sidebar).toHaveBeenCalledWith({ ids: ["t3"], show: true });
   });
 
-  it("renames a parent with its branch when asked", () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("renaming a parent asks whether its branch goes along: both answers rename, Cancel does not", async () => {
     render(<TagsSettings />);
     const row = screen.getAllByTestId("tag-row")[0];
     fireEvent.click(within(row).getByRole("button", { name: "More actions" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     fireEvent.change(screen.getByLabelText("New name"), { target: { value: "Auto" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Also rename the tag below “Car”"));
-    expect(update).toHaveBeenCalledWith({ id: "t1", name: "Auto", color: "#3b82f6", branch: true }, expect.anything());
-    confirm.mockRestore();
+    const save = screen.getByRole("button", { name: "Save" });
+
+    fireEvent.click(save);
+    expect(await answerConfirm("Cancel")).toContain("Also rename the tag below “Car”");
+    expect(update).not.toHaveBeenCalled();
+    // The form stays open to change the name.
+    expect(screen.getByLabelText("New name")).toBeTruthy();
+
+    fireEvent.click(save);
+    await answerConfirm("Only this tag");
+    expect(update).toHaveBeenLastCalledWith({ id: "t1", name: "Auto", color: "#3b82f6", branch: false }, expect.anything());
+
+    fireEvent.click(save);
+    await answerConfirm("Rename it too");
+    expect(update).toHaveBeenLastCalledWith({ id: "t1", name: "Auto", color: "#3b82f6", branch: true }, expect.anything());
   });
 
-  it("merges a tag into another", () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("merges a tag into another", async () => {
     render(<TagsSettings />);
     const row = screen.getAllByTestId("tag-row").find((r) => r.textContent?.startsWith("Receipts"))!;
     fireEvent.click(within(row).getByRole("button", { name: "More actions" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Merge into…" }));
     fireEvent.change(screen.getByLabelText("Merge “Receipts” into"), { target: { value: "t3" } });
     fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+    expect(await answerConfirm("Merge")).toMatch(/^Give the \d+ messages tagged “Receipts” the tag/);
     expect(merge).toHaveBeenCalledWith({ id: "t4", into: "t3" }, expect.anything());
-    confirm.mockRestore();
   });
 
   it("offers only folders that can be archived as tags, and opens the dialog", () => {

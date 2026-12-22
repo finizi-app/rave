@@ -2,7 +2,9 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiPost } from "@/lib/api";
+import { timeZoneQuery } from "@/lib/timeZoneQuery";
 import { useAuthStore } from "@/stores/useAuthStore";
+import type { FilesUsage } from "@/types/files";
 
 /** GET /api/status (backend routes/status.rs). Times are Unix seconds. */
 export interface ServerStatus {
@@ -11,6 +13,8 @@ export interface ServerStatus {
     idle: "connected" | "connecting" | "error" | "off";
     idle_since: number | null;
     idle_error: string | null;
+    /** Failing since (Unix seconds): the first failure after the last connection. */
+    idle_failing_since?: number | null;
     worker_running: boolean;
     last_sync: number | null;
     last_error: string | null;
@@ -37,6 +41,8 @@ export interface ServerStatus {
     /** Message bodies kept on the server (backend body_cache.rs). */
     body_cache?: BodyCacheStatus;
   };
+  /** Files (FILES_ENABLED): what the user's files take and their quota; null when Files are off. */
+  files?: FilesUsage | null;
   /** Other accounts mail is fetched from; null when the server has the feature off. */
   other_accounts?: {
     id: number;
@@ -50,10 +56,11 @@ export interface ServerStatus {
     not_delivered: number;
     last_not_delivered: string | null;
   }[] | null;
-  /** Attachment text (Tika) and whether search still asks the mail server. */
+  /** Attachment text (Rave's own readers, built-in OCR) and whether search still asks the mail server. */
   search?: {
-    tika: "off" | "connected" | "unreachable";
-    /** null when Tika is off. */
+    /** Rave reads PDF, Office, OpenDocument, RTF and text attachments itself. */
+    builtin_text?: boolean;
+    /** null when nothing reads attachments. */
     attachments: {
       messages: number;
       done: number;
@@ -61,9 +68,15 @@ export interface ServerStatus {
       retrying: number;
       attachments: number;
     } | null;
-    /** Tika reads scanned pages and images (TIKA_OCR). */
+    /** Files: the user's files and those whose text is still to be read for search; null without Files or before the first file. */
+    files_text?: { files: number; pending: number; with_text: number } | null;
+    /** Scanned pages and images are read (built-in OCR). */
     ocr?: boolean;
-    /** After the Tika setup changed: the look for attachments to read again, while it runs. */
+    /** Always equal to `ocr` (kept for older clients). */
+    builtin_ocr?: boolean;
+    /** The built-in OCR's languages (Tesseract codes, "eng+swe"). */
+    ocr_langs?: string | null;
+    /** After the way attachments are read changed: the look for attachments to read again, while it runs. */
     recheck?: { checked: number; requeued: number } | null;
     server_search: "auto" | "always" | "off";
     index_complete: boolean;
@@ -73,6 +86,21 @@ export interface ServerStatus {
    * handed on to (rave-admin mail-backup); null when there is none for it.
    */
   mail_backup?: MailBackupStatus | null;
+  /**
+   * Sign in with Google / Microsoft as set up on the server (backend
+   * fetch/oauth.rs sign_in_setup); only for administrators, else null.
+   */
+  sign_in?: SignInSetup[] | null;
+}
+
+export interface SignInSetup {
+  provider: "google" | "microsoft";
+  /** off: none of its variables set; incomplete: some missing or a bad redirect URI. */
+  state: "offered" | "off" | "incomplete";
+  /** Names of the variables not set (only when some others are). */
+  missing: string[];
+  redirect_var: string;
+  redirect_problem: "not_https" | "no_host" | null;
 }
 
 export interface MailBackupStatus {
@@ -110,7 +138,8 @@ export function useServerStatus() {
   const account = useAuthStore((s) => s.activeAccountId);
   return useQuery({
     queryKey: ["server-status", account],
-    queryFn: () => apiGet<ServerStatus>("/status"),
+    // The browser's zone: "fetched today" counts from local midnight.
+    queryFn: () => apiGet<ServerStatus>(`/status${timeZoneQuery()}`),
     enabled: !!account,
     // Faster while the search index is being rebuilt.
     refetchInterval: (q) =>
@@ -131,5 +160,61 @@ export function useRebuildSearchIndex() {
   return useMutation({
     mutationFn: () => apiPost<{ status: string }>("/search/rebuild", {}),
     onSettled: () => qc.invalidateQueries({ queryKey: ["server-status"] }),
+  });
+}
+
+/** The mail connection's state alone (`GET /api/status/connection`), cheap to ask. */
+export interface MailConnection {
+  idle: "connected" | "connecting" | "error" | "off";
+  since: number | null;
+  error: string | null;
+  failing_since: number | null;
+}
+
+/** The mail connection's state, every `pollMs` (the mail view's warning). */
+export function useMailConnection(pollMs: number) {
+  const account = useAuthStore((s) => s.activeAccountId);
+  return useQuery({
+    queryKey: ["mail-connection", account],
+    queryFn: () => apiGet<MailConnection>("/status/connection"),
+    enabled: !!account,
+    refetchInterval: pollMs,
+    staleTime: pollMs,
+  });
+}
+
+/** How long the mail connection may fail before the mail view says so. */
+export const MAILBOX_DOWN_AFTER_SECONDS = 5 * 60;
+
+/** Whether the mail connection has been failing for over MAILBOX_DOWN_AFTER_SECONDS. */
+export function mailboxDown(c: MailConnection | undefined, now: number): boolean {
+  return c?.idle === "error" && !!c.failing_since && now - c.failing_since > MAILBOX_DOWN_AFTER_SECONDS;
+}
+
+/** GET /api/status/sync-problems (backend db/sync_problems.rs). */
+export interface SyncProblem {
+  area: "calendar" | "contacts" | "tasks";
+  source: "ics" | "caldav" | "microsoft" | "google";
+  id: number;
+  name: string;
+  /** sign_in: sign in again or grant access (the sync has stopped); failing: nothing has worked for hours. */
+  reason: "sign_in" | "failing";
+  error: string | null;
+  /** The last time it worked (Unix seconds); null: never. */
+  last_ok_at: number | null;
+  /** The element in Settings → Accounts that fixes it (focusSettingsTarget). */
+  settings_target: string;
+}
+
+/** Calendar, contacts and tasks syncs that keep failing; asked now and then by those views. */
+export function useSyncProblems(pollMs: number) {
+  const account = useAuthStore((s) => s.activeAccountId);
+  return useQuery({
+    queryKey: ["sync-problems", account],
+    queryFn: () => apiGet<{ problems: SyncProblem[] }>("/status/sync-problems"),
+    enabled: !!account,
+    refetchInterval: pollMs,
+    staleTime: 60_000,
+    select: (d) => d.problems,
   });
 }

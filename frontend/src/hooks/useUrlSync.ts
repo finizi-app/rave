@@ -15,9 +15,13 @@ function currentView(s: UiState): UrlView {
     uid: s.selectedMessageUid,
     query: s.searchActive && s.searchQuery ? s.searchQuery : null,
     settingsTab: s.settingsTab,
+    settingsQuery: s.settingsTab ? s.settingsQuery || null : null,
     taskListId: s.taskListId,
     taskId: s.taskId,
     chatRoomId: s.chatRoomId,
+    contactId: s.contactId,
+    filesPlace: s.filesPlace,
+    notesPlace: s.notesPlace,
   };
 }
 
@@ -38,11 +42,24 @@ function applyView(v: UrlView) {
   if (v.viewMode === "settings") {
     // No tab: the list of tabs (phones), or the first tab.
     const tab = v.settingsTab ?? "";
-    if (tab !== s.settingsTab) s.setSettingsTab(tab);
+    const query = v.settingsQuery ?? "";
+    if (tab !== s.settingsTab || query !== s.settingsQuery) s.setSettingsTabQuery(tab, query);
     return;
   }
   if (v.viewMode === "tasks") {
     if (v.taskListId !== s.taskListId || v.taskId !== s.taskId) s.setTaskSelection(v.taskListId, v.taskId);
+    return;
+  }
+  if (v.viewMode === "files") {
+    if (v.filesPlace !== s.filesPlace) s.setFilesPlace(v.filesPlace);
+    return;
+  }
+  if (v.viewMode === "notes") {
+    if (v.notesPlace !== s.notesPlace) s.setNotesPlace(v.notesPlace);
+    return;
+  }
+  if (v.viewMode === "contacts") {
+    if (v.contactId !== s.contactId) s.setContact(v.contactId);
     return;
   }
   if (v.viewMode === "chat") {
@@ -120,9 +137,30 @@ export function useUrlSync() {
         before.taskListId === after.taskListId &&
         before.taskId === after.taskId &&
         before.chatRoomId === after.chatRoomId &&
+        before.contactId === after.contactId &&
+        before.filesPlace === after.filesPlace &&
+        before.notesPlace === after.notesPlace &&
         before.query !== null &&
         after.query !== null;
-      if (onlySearch) {
+      // Typing a Files search likewise.
+      const filesSearch =
+        before.viewMode === "files" &&
+        after.viewMode === "files" &&
+        !!before.filesPlace?.startsWith("search:") &&
+        !!after.filesPlace?.startsWith("search:");
+      // And a Notes search.
+      const notesSearch =
+        before.viewMode === "notes" &&
+        after.viewMode === "notes" &&
+        !!before.notesPlace?.startsWith("search:") &&
+        !!after.notesPlace?.startsWith("search:");
+      // Changing a settings tab's own state (the Activity log's filters) refines the entry too.
+      const settingsState =
+        before.viewMode === "settings" &&
+        after.viewMode === "settings" &&
+        before.settingsTab === after.settingsTab &&
+        before.settingsQuery !== after.settingsQuery;
+      if (onlySearch || filesSearch || notesSearch || settingsState) {
         window.history.replaceState(window.history.state, "", next);
       } else {
         window.history.pushState(window.history.state, "", next);

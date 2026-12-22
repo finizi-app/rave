@@ -464,6 +464,20 @@ pub fn count_messages_in(conn: &Connection, folder: &str, filter: impl Into<List
     .map_err(|e| format!("Failed to count messages: {e}"))
 }
 
+/// The UIDs of a folder's cached messages that `filter` lets through,
+/// newest first, at most `limit` ("Select all N matching").
+pub fn uids_in(conn: &Connection, folder: &str, filter: impl Into<ListFilter>, limit: usize) -> Result<Vec<u32>, String> {
+    let (cond, mut args) = filter.into().args(folder);
+    args.push(rusqlite::types::Value::from(limit as i64));
+    let mut stmt = conn
+        .prepare(&format!("SELECT uid FROM messages WHERE folder = ?{cond} ORDER BY date_epoch DESC, uid DESC LIMIT ?"))
+        .map_err(|e| format!("Failed to prepare uids_in: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), |row| row.get::<_, u32>(0))
+        .map_err(|e| format!("Failed to query messages: {e}"))?;
+    rows.collect::<Result<_, _>>().map_err(|e| format!("Failed to read message row: {e}"))
+}
+
 /// Messages and unread messages of one year of a folder (archive by year).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
@@ -522,6 +536,18 @@ pub fn set_fetched_from(conn: &Connection, folder: &str, uid: u32, fetched_from:
         params![value, folder, uid],
     )
     .map_err(|e| format!("Failed to set message source: {e}"))?;
+    Ok(())
+}
+
+/// When a cached message arrived on the server (INTERNALDATE, Unix seconds).
+/// Nothing happens without one.
+pub fn set_arrived(conn: &Connection, folder: &str, uid: u32, arrived: Option<i64>) -> Result<(), String> {
+    let Some(at) = arrived.filter(|a| *a > 0) else {
+        return Ok(());
+    };
+    conn.prepare_cached("UPDATE messages SET arrived_epoch = ?1 WHERE folder = ?2 AND uid = ?3")
+        .and_then(|mut stmt| stmt.execute(params![at, folder, uid]))
+        .map_err(|e| format!("Failed to set the arrival time: {e}"))?;
     Ok(())
 }
 
@@ -590,7 +616,7 @@ pub fn unknown_source_batch(conn: &Connection, folder: &str, before: u32, limit:
 /// unknown change (a sync may have stored the source meanwhile). Returns how
 /// many changed.
 pub fn set_fetched_from_batch(conn: &Connection, folder: &str, sources: &[(u32, String)]) -> Result<usize, String> {
-    let tx = conn.unchecked_transaction().map_err(|e| format!("Failed to begin: {e}"))?;
+    let tx = crate::db::write_tx(conn).map_err(|e| format!("Failed to begin: {e}"))?;
     let mut changed = 0;
     {
         let mut stmt = tx
@@ -827,7 +853,7 @@ pub fn cache_message_body(
     p: CacheMessageBodyParams,
 ) -> Result<(), String> {
     let snippet = crate::snippet::make_snippet(p.text, p.html);
-    let tx = conn.unchecked_transaction().map_err(|e| format!("Failed to begin: {e}"))?;
+    let tx = crate::db::write_tx(conn).map_err(|e| format!("Failed to begin: {e}"))?;
     if let Some(key) = p.inline_key {
         crate::db::inline_parts::store(&tx, key, p.inline_parts)?;
     }
@@ -894,7 +920,7 @@ pub fn date_rechecks(conn: &Connection, limit: u32) -> Result<Vec<(String, Vec<u
 /// their rechecks (`uids`, all of them) are done.
 pub fn correct_dates(conn: &Connection, folder: &str, uids: &[u32], dates: &[(u32, &str, i64)]) -> Result<Vec<u32>, String> {
     let err = |e: rusqlite::Error| format!("Failed to correct dates: {e}");
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+    let tx = crate::db::write_tx(conn).map_err(err)?;
     let mut changed = Vec::new();
     {
         let mut update = tx
@@ -920,7 +946,7 @@ pub fn correct_dates(conn: &Connection, folder: &str, uids: &[u32], dates: &[(u3
 /// The search index has these messages (body and attachments): the deep
 /// indexer's cursor moves past them.
 pub fn mark_indexed(conn: &Connection, messages: &[(String, u32)]) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| format!("Failed to begin: {e}"))?;
+    let tx = crate::db::write_tx(conn).map_err(|e| format!("Failed to begin: {e}"))?;
     {
         let mut stmt = tx
             .prepare_cached("UPDATE messages SET indexed = 1 WHERE folder = ?1 AND uid = ?2")
@@ -1107,19 +1133,23 @@ pub fn get_single_message(conn: &Connection, folder: &str, uid: u32) -> Result<O
     }
 }
 
-/// Find the folder and UID for a message by its Message-ID header value.
-/// Returns `None` if not in the local cache.
-pub fn find_by_message_id(conn: &Connection, message_id: &str) -> Result<Option<(String, u32)>, String> {
-    let result = conn.query_row(
-        "SELECT folder, uid FROM messages WHERE message_id = ?1 LIMIT 1",
-        params![message_id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
-    );
-    match result {
-        Ok(pair) => Ok(Some(pair)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(format!("Failed to find message by id: {e}")),
+/// Find the folder and UID for a message by its Message-ID header value,
+/// in the folders `keep` lets through (those the user may read: a shared
+/// mailbox's need membership). Returns `None` if not in the local cache.
+pub fn find_by_message_id_in(conn: &Connection, message_id: &str, keep: impl Fn(&str) -> bool) -> Result<Option<(String, u32)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT folder, uid FROM messages WHERE message_id = ?1")
+        .map_err(|e| format!("Failed to find message by id: {e}"))?;
+    let rows = stmt
+        .query_map(params![message_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)))
+        .map_err(|e| format!("Failed to find message by id: {e}"))?;
+    for row in rows {
+        let (folder, uid) = row.map_err(|e| format!("Failed to find message by id: {e}"))?;
+        if keep(&folder) {
+            return Ok(Some((folder, uid)));
+        }
     }
+    Ok(None)
 }
 
 /// Return the subset of `uids` that have a cached row in `folder`.
@@ -1155,6 +1185,73 @@ pub fn filter_existing_uids(
         found.insert(row.map_err(|e| format!("Failed to read uid row: {e}"))?);
     }
     Ok(found)
+}
+
+/// The messages of the conversations that `uids` stand for in a folder's list
+/// with conversations on: every message in `folder` that `filter` lets
+/// through and is in the same thread as one of `uids` (grouped as
+/// `get_threaded_messages_in` groups them), oldest first, with `uids`
+/// themselves always among them. Returns those and the UIDs of `uids` not in
+/// the cache (sorted).
+pub fn conversation_uids_in(
+    conn: &Connection,
+    folder: &str,
+    filter: impl Into<ListFilter>,
+    uids: &[u32],
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    use std::collections::HashSet;
+    let mut keys: Vec<String> = Vec::new();
+    let mut found: HashSet<u32> = HashSet::new();
+    for chunk in uids.chunks(IN_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut stmt = conn
+            .prepare(&format!("SELECT uid, {THREAD_KEY} FROM messages WHERE folder = ? AND uid IN ({placeholders})"))
+            .map_err(|e| format!("Failed to prepare conversation keys: {e}"))?;
+        let args = std::iter::once(rusqlite::types::Value::from(folder.to_string()))
+            .chain(chunk.iter().map(|uid| rusqlite::types::Value::from(i64::from(*uid))));
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to query conversation keys: {e}"))?;
+        for row in rows {
+            let (uid, key) = row.map_err(|e| format!("Failed to read conversation key: {e}"))?;
+            found.insert(uid);
+            keys.push(key);
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+
+    let (cond, filter_args) = filter.into().args(folder);
+    let mut members: Vec<(i64, u32)> = Vec::new();
+    for chunk in keys.chunks(IN_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT date_epoch, uid FROM messages WHERE folder = ?{cond} AND {THREAD_KEY} IN ({placeholders})"
+            ))
+            .map_err(|e| format!("Failed to prepare conversation members: {e}"))?;
+        let args = filter_args.iter().cloned().chain(chunk.iter().map(|k| rusqlite::types::Value::from(k.clone())));
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get::<_, u32>(1)?)))
+            .map_err(|e| format!("Failed to query conversation members: {e}"))?;
+        for row in rows {
+            members.push(row.map_err(|e| format!("Failed to read conversation member: {e}"))?);
+        }
+    }
+    members.sort_unstable();
+    let mut out: Vec<u32> = members.into_iter().map(|(_, uid)| uid).collect();
+    // The rows themselves, also when the filter no longer lets them through
+    // (read since the Unread list was loaded).
+    let mut listed: HashSet<u32> = out.iter().copied().collect();
+    for uid in uids {
+        if found.contains(uid) && listed.insert(*uid) {
+            out.push(*uid);
+        }
+    }
+    let mut missing: Vec<u32> = uids.iter().copied().filter(|u| !found.contains(u)).collect();
+    missing.sort_unstable();
+    missing.dedup();
+    Ok((out, missing))
 }
 
 /// Delete a single message by folder and UID.
@@ -1237,6 +1334,17 @@ pub fn list_messages_in_folder(conn: &Connection, folder: &str) -> Result<Vec<Ca
         msgs.push(row.map_err(|e| format!("row error: {e}"))?);
     }
     Ok(msgs)
+}
+
+/// Every cached UID of `folder` (the index on (folder, uid) answers it alone).
+pub fn get_all_uids(conn: &Connection, folder: &str) -> Result<Vec<u32>, String> {
+    let mut stmt = conn
+        .prepare("SELECT uid FROM messages WHERE folder = ?1")
+        .map_err(|e| format!("Failed to prepare get_all_uids: {e}"))?;
+    let rows = stmt
+        .query_map(params![folder], |row| row.get::<_, u32>(0))
+        .map_err(|e| format!("Failed to query uids: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("Failed to read uid row: {e}"))
 }
 
 pub fn get_all_uids_and_flags(conn: &Connection, folder: &str) -> Result<Vec<(u32, String)>, String> {
@@ -1410,6 +1518,10 @@ pub struct PostFilters {
     pub not_from: Vec<String>,
     /// `-to:` - recipients must not contain any of these.
     pub not_to: Vec<String>,
+    /// `cc:` - the Cc addresses must contain each of these.
+    pub cc: Vec<String>,
+    /// `-cc:` - the Cc addresses must not contain any of these.
+    pub not_cc: Vec<String>,
     /// `-subject:` - subject must not contain any of these.
     pub not_subject: Vec<String>,
     /// `-in:` - folders (case-insensitive) to leave out.
@@ -1432,6 +1544,8 @@ impl PostFilters {
             && self.not_tags.is_empty()
             && self.not_from.is_empty()
             && self.not_to.is_empty()
+            && self.cc.is_empty()
+            && self.not_cc.is_empty()
             && self.not_subject.is_empty()
             && self.not_folders.is_empty()
     }
@@ -1478,6 +1592,12 @@ impl PostFilters {
             conditions.push(format!(
                 "NOT (COALESCE(to_addresses, '') LIKE ?{i} ESCAPE '\\' OR COALESCE(cc_addresses, '') LIKE ?{i} ESCAPE '\\')"
             ));
+        }
+        for (values, negate) in [(&self.cc, false), (&self.not_cc, true)] {
+            for c in values {
+                let i = push(params, Box::new(like_contains(c)));
+                conditions.push(format!("COALESCE(cc_addresses, '') {}LIKE ?{i} ESCAPE '\\'", if negate { "NOT " } else { "" }));
+            }
         }
         for t in &self.not_subject {
             let i = push(params, Box::new(like_contains(t)));
@@ -1877,6 +1997,52 @@ mod tests {
         assert_eq!((y2024[0].msg.uid, y2024[0].thread_count, y2024[0].unread_count), (1, 1, 0));
     }
 
+    /// A message of the conversation started by `<root>`, or one of its own.
+    fn insert_conv(conn: &Connection, folder: &str, uid: u32, epoch: i64, root: Option<&str>, seen: bool) {
+        let mid = format!("<c{uid}@example.com>");
+        upsert_message(conn, folder, uid, UpsertMessageParams { message_id: Some(&mid), in_reply_to: root, references_header: root, subject: "Alert", from_address: "alice@example.com", from_name: "", to_json: "[]", cc_json: "[]", date: "", date_epoch: epoch, flags_csv: if seen { "\\Seen" } else { "" }, size: 1, has_attachments: false, snippet: "", reaction: None })
+            .unwrap();
+    }
+
+    #[test]
+    fn conversation_uids_take_every_message_of_the_rows_conversations_in_the_folder() {
+        let conn = open_test_db();
+        ensure_folder(&conn, "Homelab");
+        ensure_folder(&conn, "Trash");
+        // Two conversations of alerts (11 + 3 messages), between mail of its own.
+        for uid in 1..=11 {
+            insert_conv(&conn, "Homelab", uid, 1000 + i64::from(uid), Some("<warn@example.com>"), true);
+        }
+        for uid in 12..=14 {
+            insert_conv(&conn, "Homelab", uid, 2000 + i64::from(uid), Some("<crit@example.com>"), uid != 14);
+        }
+        insert_conv(&conn, "Homelab", 20, 500, None, true);
+        insert_conv(&conn, "Homelab", 21, 3000, None, true);
+        // Earlier messages of the conversation already in the trash stay out.
+        insert_conv(&conn, "Trash", 11, 900, Some("<warn@example.com>"), true);
+
+        let rows = get_threaded_messages(&conn, "Homelab", 0, 10).unwrap();
+        let heads: Vec<(u32, u32)> = rows.iter().map(|t| (t.msg.uid, t.thread_count)).collect();
+        assert_eq!(heads, vec![(21, 1), (14, 3), (11, 11), (20, 1)]);
+
+        // The two conversation rows: all 14 of their messages, oldest first.
+        let (uids, missing) = conversation_uids_in(&conn, "Homelab", DateRange::ALL, &[14, 11]).unwrap();
+        assert_eq!(uids, (1..=14).collect::<Vec<_>>());
+        assert!(missing.is_empty());
+
+        // A row of its own is just that message; a UID not in the cache is reported.
+        let (uids, missing) = conversation_uids_in(&conn, "Homelab", DateRange::ALL, &[21, 99]).unwrap();
+        assert_eq!((uids, missing), (vec![21], vec![99]));
+
+        // With the Unread filter the row stands for the unread messages only,
+        // and the row itself always counts.
+        let unread = ListFilter { unread: true, ..Default::default() };
+        let (uids, _) = conversation_uids_in(&conn, "Homelab", unread.clone(), &[14]).unwrap();
+        assert_eq!(uids, vec![14]);
+        let (uids, _) = conversation_uids_in(&conn, "Homelab", unread, &[11]).unwrap();
+        assert_eq!(uids, vec![11]);
+    }
+
     /// A message with a source (None: not known yet), flags and an attachment.
     fn insert_src(conn: &Connection, uid: u32, epoch: i64, source: Option<&str>, flags: &str, attach: bool) {
         let mid = format!("<s{uid}@example.com>");
@@ -2068,6 +2234,10 @@ mod tests {
         );
 
         assert_eq!(search_uids(&conn, PostFilters { not_from: vec!["newsletter@".into()], ..Default::default() }), [1, 3, 4]);
+        conn.execute("UPDATE messages SET cc_addresses = 'bob@example.com' WHERE uid IN (2, 3)", []).unwrap();
+        conn.execute("UPDATE messages SET to_addresses = 'bob@example.com' WHERE uid = 4", []).unwrap();
+        assert_eq!(search_uids(&conn, PostFilters { cc: vec!["BOB@".into()], ..Default::default() }), [2, 3], "Cc only, not To");
+        assert_eq!(search_uids(&conn, PostFilters { not_cc: vec!["bob@".into()], ..Default::default() }), [1, 4]);
         assert_eq!(search_uids(&conn, PostFilters { not_subject: vec!["DIGEST".into()], ..Default::default() }), [2, 3, 4]);
         // LIKE wildcards in the value are literal.
         assert_eq!(search_uids(&conn, PostFilters { not_subject: vec!["0% d".into()], ..Default::default() }), [1, 2, 4]);

@@ -3,8 +3,12 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence } from "framer-motion";
-import { FolderPlus, MailOpen, Pencil, Tags, Trash2 } from "lucide-react";
+import { FileArchive, FolderPlus, MailOpen, Pencil, Pin, Tags, Trash2 } from "lucide-react";
 import { useDeleteFolder, useMarkAllRead } from "@/hooks/useFolders";
+import { useQueryClient } from "@tanstack/react-query";
+import { resolveFolderId } from "@/lib/folders";
+import { useExportMbox } from "@/hooks/useExportMbox";
+import { toast } from "sonner";
 import { useLongPress } from "@/hooks/useLongPress";
 import { useServerCapability } from "@/hooks/usePgp";
 import { DemoLockedMenuItem } from "@/components/shared/DemoLocked";
@@ -45,6 +49,8 @@ interface FolderContextMenuProps {
   folderLabel?: string;
   folderTotal?: number;
   onRename: () => void;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   /** Offers "New subfolder…" in this folder; null when it can have none (`\NoInferiors`). */
   subfolderParent?: CreateFolderParent | null;
   /** Called with a new subfolder's full name once it exists. */
@@ -64,6 +70,8 @@ export function FolderContextMenu({
   folderLabel,
   folderTotal = 0,
   onRename,
+  pinned,
+  onTogglePin,
   subfolderParent,
   onSubfolderCreated,
   children,
@@ -75,6 +83,9 @@ export function FolderContextMenu({
 }: FolderContextMenuProps) {
   const t = useTranslations("folderTree");
   const tc = useTranslations("common");
+  const tx = useTranslations("mboxExport");
+  const exportMbox = useExportMbox();
+  const queryClient = useQueryClient();
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(
     null,
   );
@@ -203,6 +214,13 @@ export function FolderContextMenu({
             top: Math.max(4, Math.min(menuPos.y, window.innerHeight - menuSize.height)),
           }}
         >
+          {onTogglePin && (
+            <button type="button" onClick={() => { closeMenu(); onTogglePin(); }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70">
+              <Pin className="size-3.5" />
+              {pinned ? t("unpin") : t("alwaysShow")}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -254,6 +272,30 @@ export function FolderContextMenu({
           >
             <Pencil className="size-3.5" />
             {tc("rename")}
+          </button>
+          )}
+          {demo ? (
+            <DemoLockedMenuItem reason="lockedJobs" icon={<FileArchive className="size-3.5" />}>
+              {tx("exportFolder")}
+            </DemoLockedMenuItem>
+          ) : (
+          <button
+            type="button"
+            onClick={() => {
+              closeMenu();
+              let folder;
+              try {
+                folder = resolveFolderId(queryClient, folderName);
+              } catch (e) {
+                toast.error(String(e));
+                return;
+              }
+              void exportMbox({ kind: "folder", folder });
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors hover:bg-accent active:bg-accent/70"
+          >
+            <FileArchive className="size-3.5" />
+            {tx("exportFolder")}
           </button>
           )}
           {demo && canArchiveAsTags(folderName) && (

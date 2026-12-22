@@ -117,6 +117,29 @@ impl Line {
         out.push_str(self.value());
         out
     }
+
+    /// The same property without these parameters (SCHEDULE-AGENT and the
+    /// like, which RFC 6638 keeps out of iTIP messages).
+    pub fn without_params(&self, names: &[&str]) -> String {
+        let (colon, semi) = self.split_points();
+        let mut out = self.text[..semi.unwrap_or(colon).min(colon)].to_string();
+        for (k, v) in self.raw_params().into_iter().filter(|(k, _)| !names.iter().any(|n| n.eq_ignore_ascii_case(k))) {
+            out.push(';');
+            out.push_str(&k);
+            if !v.is_empty() {
+                out.push('=');
+                out.push_str(&v);
+            }
+        }
+        out.push(':');
+        out.push_str(self.value());
+        out
+    }
+
+    /// The unfolded text of the line.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 /// A top-level component (VEVENT, VTIMEZONE...), its BEGIN and END lines included.
@@ -438,6 +461,18 @@ impl Ical {
         self.items.retain(|i| !matches!(i, Item::Line(l) if l.name() == name));
     }
 
+    /// Set a calendar-level property (METHOD of an iTIP message): those of
+    /// that name removed, the line added after the calendar's own lines.
+    pub fn set_property(&mut self, name: &str, text: &str) {
+        self.remove_property(name);
+        let at = self
+            .items
+            .iter()
+            .position(|i| matches!(i, Item::Comp(_)) || matches!(i, Item::Line(l) if l.name() == "END"))
+            .unwrap_or(self.items.len());
+        self.items.insert(at, Item::Line(Line::new(text, &self.eol)));
+    }
+
     /// Add a component: a VTIMEZONE before the first other component, anything
     /// else at the end.
     pub fn add_component(&mut self, comp: Component) {
@@ -500,6 +535,36 @@ impl Ical {
     pub fn dts(&self, line: &Line) -> Vec<DtProp> {
         line.value().split(',').filter_map(|v| DtProp::read(v.trim(), line, self)).collect()
     }
+
+    /// All values of an RDATE line with the end of each PERIOD value
+    /// (`start/end` or `start/duration`); `None` for a date or date-time.
+    pub fn periods(&self, line: &Line) -> Vec<(DtProp, Option<PeriodEnd>)> {
+        line.value()
+            .split(',')
+            .filter_map(|v| {
+                let v = v.trim();
+                let start = DtProp::read(v, line, self)?;
+                let end = v.split_once('/').and_then(|(_, end)| {
+                    let end = end.trim();
+                    if end.trim_start_matches(['+', '-']).starts_with(['P', 'p']) {
+                        super::ics::parse_duration_seconds(end).map(PeriodEnd::Seconds)
+                    } else {
+                        DtProp::read(end, line, self).map(|e| PeriodEnd::At(e.dt))
+                    }
+                });
+                Some((start, end))
+            })
+            .collect()
+    }
+}
+
+/// The end of an RDATE PERIOD value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PeriodEnd {
+    /// `start/end`: the end as written (the line's TZID, or UTC).
+    At(Dt),
+    /// `start/duration`, in seconds.
+    Seconds(i64),
 }
 
 /// A date or date-time as written.

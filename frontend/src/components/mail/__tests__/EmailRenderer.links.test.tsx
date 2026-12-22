@@ -56,6 +56,19 @@ describe("EmailRenderer: links in plain text", () => {
     });
   }
 
+  it("strips meta refresh from mail HTML even when remote content is allowed", () => {
+    const { container } = render(
+      <EmailRenderer
+        html={'<html><head><meta http-equiv="refresh" content="0;url=https://evil.example/"></head><body><p>Hi</p></body></html>'}
+        text={null}
+        blockRemoteResources={false}
+      />,
+    );
+    const srcdoc = container.querySelector("iframe")?.getAttribute("srcdoc") ?? "";
+    expect(srcdoc).not.toMatch(/http-equiv=["']?\s*refresh/i);
+    expect(srcdoc).toContain("Hi");
+  });
+
   it("starts a new message in Rave for an address", () => {
     render(<EmailRenderer html={null} text={BODY} />);
     const mail = screen.getByRole("link", { name: "bo@example.org" });

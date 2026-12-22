@@ -4,9 +4,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoomView } from "../RoomView";
 import { RoomList } from "../RoomList";
 import { CHAT_ON, callsTo, json, stubChatServer } from "@/test/chatServer";
-import { resetViewport } from "@/test/viewport";
+import { fakeViewport, resetViewport } from "@/test/viewport";
 import { refreshLayout } from "@/lib/layout";
 import type { ChatMessage, ChatRoom } from "@/types/chat";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
+import { toast } from "sonner";
+import { closesOnEscape, expectFocusTrapped, expectNoAxeViolations, openDialog } from "@/test/dialog";
+
+vi.mock("@/components/shared/ConfirmDialog", () => ({ confirmDialog: vi.fn(async () => true) }));
 
 vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }) }));
 
@@ -182,6 +187,7 @@ describe("message actions", () => {
       "Copy linkL",
       "Copy messageCtrl+C",
       "View source",
+      "Select messages",
       "Delete message…Del",
     ]);
     fireEvent.click(within(menu).getByTestId("chat-menu-remind"));
@@ -233,6 +239,46 @@ describe("message actions", () => {
     expect(box().value).toBe("");
   });
 
+  it("keeps only failed messages selected for retry on a phone", async () => {
+    fakeViewport(390, 844);
+    const remove = vi.fn((body: unknown) => (body as { preview?: boolean }).preview ? json(200, { tasks: [] }) : json(200, { failed: ["$e2"] }));
+    setup([own(1), msg(2)], ROOM, { "POST /chat/messages/remove": remove });
+    await screen.findByText("message 1");
+    fireEvent.contextMenu(rowOf("message 1"));
+    fireEvent.click(await screen.findByTestId("chat-menu-select"));
+    fireEvent.click(screen.getAllByRole("checkbox", { name: "Select messages" })[1]);
+    fireEvent.click(screen.getByText("Remove from Rave"));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Selected: 1")).toBeTruthy();
+    expect((within(rowOf("message 2")).getByRole("checkbox") as HTMLInputElement).checked).toBe(true);
+    expect(vi.mocked(confirmDialog)).toHaveBeenLastCalledWith(expect.objectContaining({
+      message: expect.stringMatching(/^Remove 2 messages and their private reminders from Rave\? /),
+    }));
+    expect(vi.mocked(toast.error)).toHaveBeenLastCalledWith("Could not remove 1 message. Try again.");
+  });
+
+  it("selects incoming, outgoing and kept messages without deleting for everyone", async () => {
+    const remove = vi.fn((body: unknown) => (body as { preview?: boolean }).preview ? json(200, { tasks: [] }) : json(200, { failed: [] }));
+    const { bodies } = setup([own(1), msg(2), msg(3, { deleted: { kind: "deleted", at: T0 } })], ROOM, {
+      "POST /chat/messages/remove": remove,
+    });
+    await screen.findByText("message 1");
+    fireEvent.click(within(rowOf("message 1")).getByTestId("chat-action-more"));
+    fireEvent.click(screen.getByTestId("chat-menu-select"));
+    expect(screen.getByText("Selected: 1")).toBeTruthy();
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(remove).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Select messages"));
+    const boxes = screen.getAllByRole("checkbox", { name: "Select messages" });
+    fireEvent.click(boxes[0]);
+    fireEvent.click(boxes[1]);
+    expect(screen.getByText("Selected: 3")).toBeTruthy();
+    fireEvent.click(screen.getByText("Remove from Rave"));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+    expect(remove.mock.calls[1][0]).toEqual({ room: ROOM.id, event_ids: ["$e3", "$e1", "$e2"], tasks: [] });
+    expect(bodies["delete $e1"]).toBeUndefined();
+  });
+
   it("deletes an own message after asking", async () => {
     const { bodies } = setup([own(1)]);
     await screen.findByText("message 1");
@@ -242,6 +288,34 @@ describe("message actions", () => {
     fireEvent.click(screen.getByTestId("chat-delete-confirm"));
     await waitFor(() => expect(bodies["delete $e1"]).toHaveLength(1));
     expect(await screen.findByText("Message deleted")).toBeTruthy();
+  });
+
+  it("forward, make a task, delete and view source are modal dialogs: focus trapped, Escape closes and gives focus back", async () => {
+    setup([own(1)], ROOM, { [`GET ${ev("$e1")}/source`]: () => json(200, { event: { type: "m.room.message" }, edit: null }) });
+    await screen.findByText("message 1");
+    const bar = () => within(rowOf("message 1")).getByTestId("chat-message-toolbar");
+    for (const [button, name] of [
+      ["Forward", "Forward message"],
+      ["Make a task", "Make a task"],
+    ] as const) {
+      const opener = within(bar()).getByRole("button", { name: button });
+      const dialog = await openDialog(opener, name);
+      expectFocusTrapped(dialog);
+      await expectNoAxeViolations(dialog);
+      await closesOnEscape(dialog, opener);
+    }
+    const more = within(bar()).getByTestId("chat-action-more");
+    fireEvent.click(more);
+    const del = await openDialog(screen.getByTestId("chat-menu-delete"), "Delete message?", "alertdialog");
+    expectFocusTrapped(del);
+    await expectNoAxeViolations(del);
+    await closesOnEscape(del);
+    fireEvent.click(within(bar()).getByTestId("chat-action-more"));
+    const source = await openDialog(screen.getByTestId("chat-menu-view-source"), "Message source");
+    await screen.findByTestId("chat-source-json");
+    expectFocusTrapped(source);
+    await expectNoAxeViolations(source);
+    await closesOnEscape(source);
   });
 
   it("acts on the hovered message with the shortcuts: save, mark unread", async () => {
@@ -263,5 +337,95 @@ describe("chat list", () => {
       </QueryClientProvider>,
     );
     expect(screen.getByTestId("chat-marked-unread")).toBeTruthy();
+  });
+});
+
+describe("files and pictures in the message menu", () => {
+  const media = (msgtype: string, mimetype: string) => ({
+    msgtype,
+    mimetype,
+    size: 2048,
+    width: 800,
+    height: 600,
+    duration: null,
+    mxc: "mxc://chat.example.com/x",
+    encrypted: true,
+    thumbnail: null,
+  });
+  const PHOTO = msg(1, { kind: "media", msgtype: "m.image", filename: "IMG_1.jpg", body: null, media: media("m.image", "image/jpeg") });
+  const REPORT = msg(2, { kind: "media", msgtype: "m.file", filename: "report.pdf", body: null, media: media("m.file", "application/pdf") });
+  const TEXT = msg(3);
+  const files = (capabilities: string[]) => ({
+    "GET /health": () => json(200, { status: "ok", capabilities }),
+    "GET /files?sort=name&order=asc&offset=0&limit=500": () => json(200, { folder: null, path: [], items: [], total: 0 }),
+    "POST /files/sources/chat-files/save": () => json(201, { id: 9, name: "IMG_1.jpg", parent_id: 4, kind: "file" }),
+  });
+  const rowOfEvent = (id: string) => document.querySelector(`[data-event-id="${id}"]`) as HTMLElement;
+  const menuOf = async (id: string) => {
+    fireEvent.click(within(rowOfEvent(id)).getByTestId("chat-action-more"));
+    return screen.getByTestId("chat-message-menu");
+  };
+  const entries = (menu: HTMLElement) => within(menu).getAllByRole("menuitem").map((b) => b.textContent);
+
+  afterEach(() => Reflect.deleteProperty(navigator, "clipboard"));
+
+  it("offers Save to Files, Save as and (pictures) Copy image for files only", async () => {
+    vi.stubGlobal("ClipboardItem", class {});
+    Object.defineProperty(navigator, "clipboard", { value: { write: vi.fn() }, configurable: true });
+    setup([PHOTO, REPORT, TEXT], ROOM, files(["files"]));
+    await screen.findByText("message 3");
+    await waitFor(async () => expect(entries(await menuOf("$e1"))).toContain("Save to Files…"));
+    expect(entries(screen.getByTestId("chat-message-menu")).filter((e) => /Save to Files|Save as|Copy image/.test(e ?? ""))).toEqual(["Save to Files…", "Save as…", "Copy image"]);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(entries(await menuOf("$e2")).filter((e) => /Save to Files|Save as|Copy image/.test(e ?? ""))).toEqual(["Save to Files…", "Save as…"]);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(entries(await menuOf("$e3")).filter((e) => /Save to Files|Save as|Copy image/.test(e ?? ""))).toEqual([]);
+  });
+
+  it("has no Save to Files without Files, and Save as downloads the file under its name", async () => {
+    setup([REPORT], ROOM, files([]));
+    await screen.findByTestId("chat-file");
+    const menu = await menuOf("$e2");
+    expect(entries(menu).filter((e) => /Save to Files|Save as|Copy image/.test(e ?? ""))).toEqual(["Save as…"]);
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      expect(this.getAttribute("href")).toBe(`/api/chat/rooms/${enc}/media/%24e2?download=1&name=report.pdf`);
+      expect(this.download).toBe("report.pdf");
+    });
+    fireEvent.click(within(menu).getByTestId("chat-menu-save-as"));
+    expect(click).toHaveBeenCalledTimes(1);
+    click.mockRestore();
+  });
+
+  it("opens the menu from a right-click or Shift+F10 on a picture, and saves it to Files", async () => {
+    const { fetchMock } = setup([PHOTO], ROOM, files(["files"]));
+    const picture = await screen.findByTestId("chat-image");
+    await waitFor(() => expect(callsTo(fetchMock, "GET", "/health").length).toBeGreaterThan(0));
+
+    const right = createEvent.contextMenu(picture.querySelector("img")!, { clientX: 120, clientY: 90 });
+    fireEvent(picture.querySelector("img")!, right);
+    expect(right.defaultPrevented).toBe(true);
+    const menu = await screen.findByTestId("chat-message-menu");
+    // At the pointer, not at the toolbar's ⋮ button.
+    expect([menu.style.left, menu.style.top]).toEqual(["120px", "94px"]);
+    await waitFor(() => expect(within(menu).getByTestId("chat-menu-save-to-files")).toBeTruthy());
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("chat-message-menu")).toBeNull());
+
+    picture.focus();
+    fireEvent.keyDown(picture, { key: "F10", shiftKey: true });
+    fireEvent.click(within(await screen.findByTestId("chat-message-menu")).getByTestId("chat-menu-save-to-files"));
+    const dialog = await screen.findByRole("dialog", { name: "Save to Files" });
+    expect((within(dialog).getByLabelText("Name") as HTMLInputElement).value).toBe("IMG_1.jpg");
+    fireEvent.click(await within(dialog).findByRole("button", { name: "Save to “My files › Saved from chat”" }));
+    await waitFor(() => expect(callsTo(fetchMock, "POST", "/files/sources/chat-files/save")).toHaveLength(1));
+    expect(JSON.parse(String((callsTo(fetchMock, "POST", "/files/sources/chat-files/save")[0][1] as RequestInit).body))).toEqual({ room_id: ROOM.id, event_id: "$e1" });
+  });
+
+  it("offers Save to Files in the opened picture too", async () => {
+    setup([PHOTO], ROOM, files(["files"]));
+    fireEvent.click(await screen.findByTestId("chat-image"));
+    const viewer = await screen.findByTestId("chat-lightbox");
+    fireEvent.click(await within(viewer).findByTestId("image-viewer-save-to-files"));
+    expect(await screen.findByRole("dialog", { name: "Save to Files" })).toBeTruthy();
   });
 });

@@ -1,13 +1,11 @@
-# Rave stack: webmail + mail store + attachment reader, for collecting all your
-# mail in one place. See README.md in this directory.
+# Rave stack: webmail + mail store, for collecting all your mail in one place. See README.md in this directory.
 #
 #   rave     the webmail (http://127.0.0.1:3001 by default; put HTTPS in front)
 #   dovecot  the mailbox store: IMAP, LMTP and ManageSieve for Rave only
-#   tika     reads PDF/Office attachments for Rave's search index
 #   caddy    optional automatic HTTPS (`--profile caddy`)
 #   matrix, mautrix-whatsapp, mautrix-signal, chat-init
-#            optional chat (beta, `--profile chat`): an internal
-#            Matrix homeserver and bridges; see README, "Chat (beta)"
+#            optional chat (`--profile chat`): an internal
+#            Matrix homeserver and bridges; see README, "Chat"
 #   mautrix-telegram, -gmessages, -facebook, -instagram, -slack, -linkedin,
 #   -bluesky, -twitter
 #            more bridges for chat, each in a profile of its own name
@@ -29,8 +27,6 @@ services:
     depends_on:
       dovecot:
         condition: service_healthy
-      tika:
-        condition: service_started
       # Chat profile only: Rave reads /chat-secrets at start.
       chat-init:
         condition: service_completed_successfully
@@ -67,7 +63,7 @@ services:
       # needs the password there.
       MAIL_PROXY_PASSWORD: ""
       # --- Attachment search -----------------------------------------------
-      TIKA_URL: http://tika:9998
+      # Rave reads attachment text itself (docs/search.md).
       # Dovecot has no full-text index here; asking it for body matches would
       # make it read every message. Rave's own index answers searches.
       SERVER_SEARCH: ${SERVER_SEARCH:-off}
@@ -111,6 +107,13 @@ services:
       # the dovecot-auth volume. (USER_DELETE_GRACE_DAYS, default 30, from .env.)
       DOVEADM_API_URL: http://dovecot:8080/doveadm/v1
       DOVEADM_API_KEY_FILE: /etc/dovecot/auth/doveadm-api.key
+      # Generic OIDC SSO sign-in and mailbox XOAUTH2: Rave's internal
+      # introspection listener (only on the internal network; not published),
+      # with the shared secret Dovecot generates on the same auth volume.
+      # Without these, SSO sign-in is not offered (external IMAP servers keep
+      # their own mailbox credentials; docs/sso.md).
+      SSO_INTROSPECT_BIND: 0.0.0.0:3002
+      SSO_INTROSPECT_SECRET_FILE: /etc/dovecot/auth/sso-introspect.key
       # Dovecot lower-cases logins (auth_username_format), so "Anna@" and
       # "anna@" are one mailbox; Rave keeps one data directory for them too.
       LOGIN_CASE: lower
@@ -121,7 +124,7 @@ services:
       # in .env when every user is a full address, or after giving Dovecot a
       # default realm.
       LOGIN_REQUIRE_ADDRESS: ${LOGIN_REQUIRE_ADDRESS:-false}
-      # --- Chat (beta; README, "Chat (beta)") -------------
+      # --- Chat (README, "Chat") -------------
       # Only used with MATRIX_MODE=internal in .env and the chat profile.
       MATRIX_HOMESERVER_URL: http://matrix:8008
       MATRIX_SERVER_NAME: chat.internal
@@ -134,7 +137,8 @@ services:
       - rave-data:/data
       # Dovecot's user list, for password changes in the web. Rave runs as
       # root in its container, as Dovecot's auth process does, so the 0600
-      # file it writes stays readable to Dovecot. Also the doveadm API key.
+      # file it writes stays readable to Dovecot. Also the doveadm API key and
+      # the SSO introspection secret.
       - dovecot-auth:/etc/dovecot/auth
       # The mailboxes, read-only and only for Administration → Users →
       # Export: the doveadm API cannot hand messages over byte for byte
@@ -178,6 +182,11 @@ services:
       MAIL_PROXY_TLS: ${MAIL_PROXY_TLS:-}
       MAIL_PROXY_USER: ${MAIL_PROXY_USER:-}
       MAIL_PROXY_PASSWORD: ${MAIL_PROXY_PASSWORD:-}
+      # OIDC SSO: Dovecot asks Rave's internal listener about short-lived
+      # mailbox tokens (host and port of the listener; the shared secret is
+      # read from dovecot-auth).
+      SSO_INTROSPECT_HOST: rave
+      SSO_INTROSPECT_PORT: "3002"
     volumes:
       - ./dovecot/dovecot.conf:/etc/dovecot/dovecot.conf:ro
       - ./dovecot/start.sh:/stack/start.sh:ro
@@ -192,22 +201,6 @@ services:
       timeout: 3s
       retries: 6
       start_period: 5s
-    networks:
-      - internal
-
-  tika:
-    image: ${TIKA_IMAGE:-apache/tika:3.4.0.0}
-    restart: unless-stopped
-    # tika-config.xml limits the parsing process's Java heap (1 GB) and how
-    # long one file may take; mem_limit caps the whole container.
-    command: ["-c", "/tika-config.xml"]
-    volumes:
-      - ./tika/tika-config.xml:/tika-config.xml:ro
-    environment:
-      # The supervising process needs little.
-      JAVA_TOOL_OPTIONS: -Xmx256m
-    mem_limit: ${TIKA_MEMORY:-1536m}
-    # No ports and no internet: it parses untrusted files.
     networks:
       - internal
 
@@ -232,8 +225,8 @@ services:
     networks:
       - edge
 
-  # --- Chat (beta): `--profile chat`, or COMPOSE_PROFILES=chat in
-  # .env together with MATRIX_MODE=internal. See README, "Chat (beta)".
+  # --- Chat: `--profile chat`, or COMPOSE_PROFILES=chat in
+  # .env together with MATRIX_MODE=internal. See README, "Chat".
   chat-init:
     # Makes the homeserver config, the bridge registrations and the secrets
     # (once; later runs only write them again from the kept secrets).
@@ -257,6 +250,29 @@ services:
       - matrix-data:/hs-data:ro
     network_mode: none
 
+  matrix-admin:
+    # On a new database: makes the homeserver's admin account (@_rave_admin,
+    # so that no Rave user gets that role) and stops, before the homeserver's
+    # first start. Without a log, as Continuwuity prints the password it is
+    # given. On every later start it only starts and stops on an empty
+    # database in memory (chat/init.sh writes its config either way).
+    image: ${MATRIX_IMAGE:-forgejo.ellis.link/continuwuation/continuwuity:v26.11.1}
+    profiles: ["chat"]
+    restart: "no"
+    depends_on:
+      chat-init:
+        condition: service_completed_successfully
+    environment:
+      CONTINUWUITY_CONFIG: /chat-config/continuwuity-admin.toml
+    volumes:
+      - chat-config:/chat-config:ro
+      - matrix-data:/var/lib/continuwuity
+    tmpfs:
+      - /noop
+    network_mode: none
+    logging:
+      driver: none
+
   matrix:
     # Continuwuity: a small Matrix homeserver. Not federated and no published
     # port: only Rave and the bridges reach it, at http://matrix:8008.
@@ -265,6 +281,8 @@ services:
     restart: unless-stopped
     depends_on:
       chat-init:
+        condition: service_completed_successfully
+      matrix-admin:
         condition: service_completed_successfully
     environment:
       CONTINUWUITY_CONFIG: /chat-config/continuwuity.toml
@@ -275,7 +293,7 @@ services:
       - chat
 
   mautrix-whatsapp:
-    image: ${MAUTRIX_WHATSAPP_IMAGE:-dock.mau.dev/mautrix/whatsapp:v0.2611.0}
+    image: ${MAUTRIX_WHATSAPP_IMAGE:-dock.mau.dev/mautrix/whatsapp:v0.2612.0}
     profiles: ["chat"]
     # The wiring every bridge shares (the others below take it with <<:).
     <<: &chat-bridge
@@ -302,7 +320,7 @@ services:
       - whatsapp-data:/data
 
   mautrix-signal:
-    image: ${MAUTRIX_SIGNAL_IMAGE:-dock.mau.dev/mautrix/signal:v0.2611.0}
+    image: ${MAUTRIX_SIGNAL_IMAGE:-dock.mau.dev/mautrix/signal:v0.2612.0}
     profiles: ["chat"]
     restart: unless-stopped
     depends_on:
@@ -326,11 +344,11 @@ services:
       - chat-out
 
   # More bridges: each in the profile of its own name, set up by chat-init
-  # when CHAT_BRIDGES names it (README, "Chat (beta)"). Same wiring
+  # when CHAT_BRIDGES names it (README, "Chat"). Same wiring
   # as the two above.
   mautrix-telegram:
     <<: *chat-bridge
-    image: ${MAUTRIX_TELEGRAM_IMAGE:-dock.mau.dev/mautrix/telegram:v0.2611.0}
+    image: ${MAUTRIX_TELEGRAM_IMAGE:-dock.mau.dev/mautrix/telegram:v0.2612.0}
     profiles: ["telegram"]
     environment:
       BRIDGE: telegram
@@ -347,7 +365,7 @@ services:
 
   mautrix-gmessages:
     <<: *chat-bridge
-    image: ${MAUTRIX_GMESSAGES_IMAGE:-dock.mau.dev/mautrix/gmessages:v0.2611.0}
+    image: ${MAUTRIX_GMESSAGES_IMAGE:-dock.mau.dev/mautrix/gmessages:v0.2612.0}
     profiles: ["gmessages"]
     environment:
       BRIDGE: gmessages
@@ -363,7 +381,7 @@ services:
   # bridges with their own images.
   mautrix-facebook:
     <<: *chat-bridge
-    image: ${MAUTRIX_FACEBOOK_IMAGE:-dock.mau.dev/mautrix/meta:v0.2611.0}
+    image: ${MAUTRIX_FACEBOOK_IMAGE:-dock.mau.dev/mautrix/meta:v0.2612.0}
     profiles: ["facebook"]
     environment:
       BRIDGE: facebook
@@ -377,7 +395,7 @@ services:
 
   mautrix-instagram:
     <<: *chat-bridge
-    image: ${MAUTRIX_INSTAGRAM_IMAGE:-dock.mau.dev/mautrix/meta:ig-v0.2611.0}
+    image: ${MAUTRIX_INSTAGRAM_IMAGE:-dock.mau.dev/mautrix/meta:ig-v0.2612.0}
     profiles: ["instagram"]
     environment:
       BRIDGE: instagram
@@ -391,7 +409,7 @@ services:
 
   mautrix-slack:
     <<: *chat-bridge
-    image: ${MAUTRIX_SLACK_IMAGE:-dock.mau.dev/mautrix/slack:v0.2611.0}
+    image: ${MAUTRIX_SLACK_IMAGE:-dock.mau.dev/mautrix/slack:v0.2612.0}
     profiles: ["slack"]
     environment:
       BRIDGE: slack
@@ -433,7 +451,7 @@ services:
 
   mautrix-twitter:
     <<: *chat-bridge
-    image: ${MAUTRIX_TWITTER_IMAGE:-dock.mau.dev/mautrix/twitter:v0.2609.0}
+    image: ${MAUTRIX_TWITTER_IMAGE:-dock.mau.dev/mautrix/twitter:v0.2612.0}
     profiles: ["twitter"]
     environment:
       BRIDGE: twitter
@@ -446,7 +464,8 @@ services:
       - twitter-data:/data
 
 networks:
-  # Rave, Dovecot and Tika. No way out to the internet, no published ports.
+  # Rave and Dovecot. No way out to the
+  # internet, no published ports.
   internal:
     internal: true
   # Rave's way out (fetching other accounts, sending, OAuth) and Caddy's in.

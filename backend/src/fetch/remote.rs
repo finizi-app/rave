@@ -99,6 +99,8 @@ pub struct RemoteFolder {
     pub name: String,
     /// LIST attributes, e.g. `\All`, `\Trash`, `\Junk`, `\Noselect`.
     pub attributes: Vec<String>,
+    /// The hierarchy delimiter (`/`, `.`), when the server has one.
+    pub delimiter: Option<String>,
 }
 
 impl RemoteFolder {
@@ -166,19 +168,56 @@ pub trait RemoteSession: Send {
         Ok(uids.split_off(uids.len().saturating_sub(n)))
     }
     async fn fetch_meta(&mut self, uids: &[u32]) -> Result<Vec<RemoteMeta>, FetchError>;
+    /// RFC822.SIZE of these messages of the selected folder, by sequence
+    /// number (`FETCH <set> (RFC822.SIZE)`: nothing else is fetched), in no
+    /// particular order. A message gone meanwhile is left out.
+    async fn fetch_sizes(&mut self, seqs: &[u32]) -> Result<Vec<u32>, FetchError>;
     /// UIDs in the selected folder with this Message-ID (with `<>`), ascending.
     async fn search_message_id(&mut self, message_id: &str) -> Result<Vec<u32>, FetchError>;
     /// The whole message, without setting `\Seen`; `None` when it is longer
     /// than `max` bytes (only `max + 1` bytes are asked for).
     async fn fetch_raw(&mut self, uid: u32, max: u32) -> Result<Option<Vec<u8>>, FetchError>;
-    /// Move messages of the selected folder (UID MOVE, or COPY + delete).
-    async fn move_to(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError>;
-    /// Delete messages of the selected folder for good.
-    async fn delete(&mut self, uids: &[u32]) -> Result<(), FetchError>;
+    /// Move messages of the selected folder to `folder`, touching no other
+    /// message (see [`MoveSupport`]): UID MOVE, else COPY + `\Deleted` +
+    /// UID EXPUNGE (UIDPLUS). A server with neither gets nothing moved
+    /// ([`codes::MOVE_UNSUPPORTED`](super::codes::MOVE_UNSUPPORTED)): a plain
+    /// EXPUNGE would also remove every other message someone marked
+    /// `\Deleted` in the folder (Thunderbird and Outlook leave such).
+    ///
+    /// COPY + STORE + UID EXPUNGE is not atomic: cut off after the COPY, the
+    /// original stays and a retry copies it again (a duplicate in the trash);
+    /// cut off after the STORE, the original stays marked `\Deleted` (its
+    /// copy is in the trash) until the retry expunges it by UID.
+    async fn move_to(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        match move_support(&self.capabilities().await?) {
+            MoveSupport::Move => self.uid_move(uids, folder).await,
+            MoveSupport::CopyAndUidExpunge => {
+                self.uid_copy(uids, folder).await?;
+                self.mark_deleted(uids).await?;
+                self.uid_expunge(uids).await
+            }
+            MoveSupport::None => Err(move_unsupported()),
+        }
+    }
+    /// UID MOVE (RFC 6851); only when the server offers MOVE.
+    async fn uid_move(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError>;
+    /// UID COPY.
+    async fn uid_copy(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError>;
+    /// UID STORE +FLAGS.SILENT (\Deleted).
+    async fn mark_deleted(&mut self, uids: &[u32]) -> Result<(), FetchError>;
+    /// UID EXPUNGE (RFC 4315, UIDPLUS): removes only these UIDs. There is
+    /// deliberately no plain EXPUNGE here.
+    async fn uid_expunge(&mut self, uids: &[u32]) -> Result<(), FetchError>;
     /// IDLE in the selected folder until the server reports a change (true),
-    /// `timeout` passes or `wake` is notified (false). Servers without IDLE
-    /// just wait.
-    async fn idle(&mut self, timeout: Duration, wake: &Notify) -> Result<bool, FetchError>;
+    /// `check` passes or `wake` is notified (false). `None`: no time limit
+    /// while IDLE works. IDLE is renewed (DONE, IDLE) at least every
+    /// `IDLE_RENEW`, so a long `check` never lets the server drop the
+    /// connection for idling. Servers without IDLE just wait `check`, or
+    /// `DEFAULT_POLL` when it is `None`.
+    async fn idle(&mut self, check: Option<Duration>, wake: &Notify) -> Result<bool, FetchError>;
     async fn logout(&mut self);
     /// CAPABILITY (upper case).
     async fn capabilities(&mut self) -> Result<Vec<String>, FetchError> {
@@ -207,6 +246,48 @@ pub trait RemoteSession: Send {
     async fn storage_used(&mut self) -> Result<Option<u64>, FetchError> {
         Ok(None)
     }
+    /// The EMAILID (OBJECTID, RFC 8474) of these UIDs of the selected folder:
+    /// the same for one message in every folder. Only when the server offers
+    /// OBJECTID; empty otherwise.
+    async fn fetch_object_ids(&mut self, _uids: &[u32]) -> Result<std::collections::HashMap<u32, String>, FetchError> {
+        Ok(std::collections::HashMap::new())
+    }
+}
+
+/// How a server can move messages without touching any other message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveSupport {
+    /// MOVE (RFC 6851): UID MOVE.
+    Move,
+    /// UIDPLUS (RFC 4315) without MOVE: UID COPY, `\Deleted`, UID EXPUNGE.
+    CopyAndUidExpunge,
+    /// Neither: moving would need a plain EXPUNGE, which removes every
+    /// message marked `\Deleted` in the folder. Nothing is moved.
+    None,
+}
+
+/// What these capabilities (upper case) allow.
+pub fn move_support(caps: &[String]) -> MoveSupport {
+    let has = |c: &str| caps.iter().any(|x| x.eq_ignore_ascii_case(c));
+    if has("MOVE") {
+        MoveSupport::Move
+    } else if has("UIDPLUS") {
+        MoveSupport::CopyAndUidExpunge
+    } else {
+        MoveSupport::None
+    }
+}
+
+/// Whether the session's server can move messages safely.
+pub async fn can_move(session: &mut dyn RemoteSession) -> Result<bool, FetchError> {
+    Ok(move_support(&session.capabilities().await?) != MoveSupport::None)
+}
+
+pub fn move_unsupported() -> FetchError {
+    FetchError::new(
+        super::codes::MOVE_UNSUPPORTED,
+        "The other server offers neither MOVE nor UIDPLUS, so messages cannot be moved there without risking others: nothing is moved",
+    )
 }
 
 /// The message key used for deduplication: the Message-ID, or for mail
@@ -285,6 +366,100 @@ fn meta_from_fetch(fetch: &async_imap::types::Fetch) -> Option<RemoteMeta> {
     })
 }
 
+/// `UID FETCH <set> (UID EMAILID)` written and read on the connection itself:
+/// the IMAP parser does not know EMAILID (RFC 8474) and would fail the
+/// response. Called between commands, when nothing else is buffered; the
+/// answer is bounded by the session's byte budget and `limit` lines. Any
+/// other untagged answer is read past (a literal in it too).
+pub async fn object_ids_raw<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    set: &str,
+    limit: usize,
+) -> Result<std::collections::HashMap<u32, String>, async_imap::error::Error> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const TAG: &str = "RVOID";
+    stream.write_all(format!("{TAG} UID FETCH {set} (UID EMAILID)\r\n").as_bytes()).await?;
+    stream.flush().await?;
+    let mut out = std::collections::HashMap::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut lines = 0usize;
+    // One line (with any literal in it), without the final CRLF.
+    async fn line<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> std::io::Result<String> {
+        let mut text = Vec::new();
+        loop {
+            let end = loop {
+                if let Some(i) = buf.windows(2).position(|w| w == b"\r\n") {
+                    break i;
+                }
+                if buf.len() > 64 << 10 {
+                    return Err(std::io::Error::other("line too long"));
+                }
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let piece: Vec<u8> = buf.drain(..end + 2).take(end).collect();
+            // A literal `{n}` at the end: its bytes, then the rest of the line.
+            let literal = std::str::from_utf8(&piece)
+                .ok()
+                .and_then(|p| p.strip_suffix('}'))
+                .and_then(|p| p.rsplit_once('{'))
+                .and_then(|(_, n)| n.trim_end_matches('+').parse::<usize>().ok());
+            text.extend_from_slice(&piece);
+            match literal {
+                Some(n) if n <= 1 << 20 => {
+                    while buf.len() < n {
+                        let mut chunk = [0u8; 4096];
+                        let got = stream.read(&mut chunk).await?;
+                        if got == 0 {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                        buf.extend_from_slice(&chunk[..got]);
+                    }
+                    buf.drain(..n);
+                }
+                Some(_) => return Err(std::io::Error::other("literal too long")),
+                None => return Ok(String::from_utf8_lossy(&text).into_owned()),
+            }
+        }
+    }
+    loop {
+        let l = line(stream, &mut buf).await?;
+        if let Some(rest) = l.strip_prefix(TAG).and_then(|r| r.strip_prefix(' ')) {
+            let (status, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            return match status.to_ascii_uppercase().as_str() {
+                "OK" => Ok(out),
+                "NO" => Err(async_imap::error::Error::No(text.to_string())),
+                _ => Err(async_imap::error::Error::Bad(text.to_string())),
+            };
+        }
+        lines += 1;
+        if lines > limit {
+            return Err(async_imap::error::Error::Bad("more answers than asked for".into()));
+        }
+        if let Some((uid, id)) = parse_object_id(&l) {
+            out.insert(uid, id);
+        }
+    }
+}
+
+/// The UID and EMAILID of one `* n FETCH (... UID u ... EMAILID (id) ...)` line.
+pub fn parse_object_id(line: &str) -> Option<(u32, String)> {
+    let upper = line.to_ascii_uppercase();
+    let rest = upper.strip_prefix("* ")?;
+    let (_, rest) = rest.split_once(' ')?;
+    if !rest.starts_with("FETCH (") {
+        return None;
+    }
+    let after = |key: &str| upper.find(key).map(|i| &line[i + key.len()..]);
+    let uid: u32 = after(" UID ").or_else(|| after("(UID "))?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    let id: String = after("EMAILID (")?.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (!id.is_empty() && id.len() <= 255).then_some((uid, id))
+}
+
 // ---------------------------------------------------------------------------
 // Real connections
 // ---------------------------------------------------------------------------
@@ -332,6 +507,20 @@ pub struct RealConnector {
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The interval of the checks that do not wait for IDLE unless
+/// FETCH_POLL_MINUTES says otherwise, and the poll of servers without IDLE
+/// when it is 0.
+pub const DEFAULT_POLL: Duration = Duration::from_secs(5 * 60);
+/// The longest one IDLE command is left running: servers may log out a
+/// client idle for 30 minutes (RFC 2177 asks clients to renew IDLE at least
+/// every 29), and NAT routers drop quiet connections too.
+pub const IDLE_RENEW: Duration = Duration::from_secs(25 * 60);
+
+/// How long the next IDLE command runs: until the check is due, `left`, but
+/// never longer than `renew` (`IDLE_RENEW`).
+fn idle_round(left: Option<Duration>, renew: Duration) -> Duration {
+    left.map_or(renew, |l| l.min(renew))
+}
 /// Most UIDs a search keeps, folders a listing keeps.
 const MAX_SEARCH: usize = 200_000;
 const MAX_FOLDERS: usize = 10_000;
@@ -391,6 +580,12 @@ fn too_many() -> FetchError {
 #[async_trait]
 impl RemoteConnector for RealConnector {
     async fn connect(&self, login: &RemoteLogin) -> Result<Box<dyn RemoteSession>, FetchError> {
+        Ok(Box::new(self.open(login).await?))
+    }
+}
+
+impl RealConnector {
+    async fn open(&self, login: &RemoteLogin) -> Result<RealSession, FetchError> {
         self.policy.check(login)?;
         // Resolve once, check the addresses and connect to exactly those (no
         // second lookup that could answer differently).
@@ -477,7 +672,16 @@ impl RemoteConnector for RealConnector {
             Ok(Err((e, _))) => return Err(protocol(e)),
             Ok(Ok(s)) => s,
         };
-        Ok(Box::new(RealSession { session: Some(session), idle_capable: None, budget, limit, max_literal: self.max_literal, top_uid: None }))
+        Ok(RealSession {
+            session: Some(session),
+            idle_capable: None,
+            idle_renew: IDLE_RENEW,
+            budget,
+            limit,
+            max_literal: self.max_literal,
+            top_uid: None,
+            caps: None,
+        })
     }
 }
 
@@ -489,6 +693,18 @@ async fn read_greeting(client: &mut async_imap::Client<Stream>) -> Result<(), Fe
     }
 }
 
+/// Empties async-imap's channel of unsolicited responses (untagged answers
+/// that came with another command): whether one says the folder changed
+/// (EXISTS, RECENT or EXPUNGE).
+fn unsolicited_news(session: &async_imap::Session<Stream>) -> bool {
+    use async_imap::types::UnsolicitedResponse as U;
+    let mut news = false;
+    while let Ok(r) = session.unsolicited_responses.try_recv() {
+        news |= matches!(r, U::Exists(_) | U::Recent(_) | U::Expunge(_));
+    }
+    news
+}
+
 /// A logged-in connection. A command that fails or is cut short leaves the
 /// session out of step (untagged answers or the tagged OK still to come), so
 /// the session is dropped then: the next command fails and the caller
@@ -497,11 +713,15 @@ struct RealSession {
     /// `None` while IDLE holds it, and after a broken command.
     session: Option<async_imap::Session<Stream>>,
     idle_capable: Option<bool>,
+    /// `IDLE_RENEW` (shorter in tests).
+    idle_renew: Duration,
     budget: Budget,
     limit: ResponseLimit,
     max_literal: u64,
     /// The highest UID the selected folder can have (UIDNEXT - 1 from SELECT).
     top_uid: Option<u32>,
+    /// CAPABILITY after login, once asked.
+    caps: Option<Vec<String>>,
 }
 
 impl RealSession {
@@ -629,6 +849,7 @@ impl RemoteSession for RealSession {
             out.push(RemoteFolder {
                 name: n.name().to_string(),
                 attributes: n.attributes().iter().map(crate::imap::parse::name_attribute_to_string).collect(),
+                delimiter: n.delimiter().map(str::to_string),
             });
         }
         Ok(out)
@@ -706,6 +927,33 @@ impl RemoteSession for RealSession {
         Ok(out)
     }
 
+    async fn fetch_sizes(&mut self, seqs: &[u32]) -> Result<Vec<u32>, FetchError> {
+        if seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Sequence numbers compress like UIDs: a run is `a:b`.
+        let set = uid_set(seqs);
+        let asked: std::collections::HashSet<u32> = seqs.iter().copied().collect();
+        let limit = asked.len() + 16;
+        let s = self.s(META_BUDGET)?;
+        let r = timed(async {
+            let stream = s.fetch(&set, "(RFC822.SIZE)").await?;
+            Ok(stream.take(limit + 1).collect::<Vec<_>>().await)
+        })
+        .await;
+        let fetches = self.check(r)?;
+        if fetches.len() > limit {
+            return self.check(Err(too_many()));
+        }
+        let fetches = self.check(fetches.into_iter().collect::<Result<Vec<_>, _>>().map_err(protocol))?;
+        // Unasked answers (flag changes from another client) carry no size.
+        let mut seen = std::collections::HashSet::new();
+        Ok(fetches
+            .iter()
+            .filter_map(|f| f.size.filter(|_| asked.contains(&f.message) && seen.insert(f.message)))
+            .collect())
+    }
+
     async fn fetch_raw(&mut self, uid: u32, max: u32) -> Result<Option<Vec<u8>>, FetchError> {
         // A partial fetch: an honest server sends at most max + 1 bytes even
         // when RFC822.SIZE was understated; the guard stops a dishonest one.
@@ -733,72 +981,43 @@ impl RemoteSession for RealSession {
         Err(FetchError::new(super::codes::PROTOCOL, &format!("Message {uid} is gone")))
     }
 
-    async fn move_to(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
+    // Read-only contract: the customer mailbox is never modified. Every
+    // command that writes at the source is refused here, whoever calls it
+    // (`move_to` above only chooses between these).
+
+    async fn uid_move(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
         let _ = (uids, folder);
-        return Err(FetchError::new(
+        Err(FetchError::new(
             super::codes::PROTOCOL,
             "read-only mode: the customer mailbox is never modified",
-        ));
-        #[allow(unreachable_code)]
-        if uids.is_empty() {
-            return Ok(());
-        }
-        let set = uid_set(uids);
-        let s = self.s(META_BUDGET)?;
-        match tokio::time::timeout(COMMAND_TIMEOUT, s.uid_mv(&set, folder)).await {
-            Err(_) => self.check(Err(connect_failed(ConnectError::Timeout))),
-            Ok(Ok(())) => Ok(()),
-            // No MOVE extension: copy, then delete the originals.
-            Ok(Err(async_imap::error::Error::Bad(_) | async_imap::error::Error::No(_))) => {
-                let r = timed_for(COMMAND_TIMEOUT, s.uid_copy(&set, folder)).await;
-                self.check(r)?;
-                self.delete(uids).await
-            }
-            Ok(Err(e)) => self.check(Err(protocol(e))),
-        }
+        ))
     }
 
-    async fn delete(&mut self, uids: &[u32]) -> Result<(), FetchError> {
+    async fn uid_copy(&mut self, uids: &[u32], folder: &str) -> Result<(), FetchError> {
+        let _ = (uids, folder);
+        Err(FetchError::new(
+            super::codes::PROTOCOL,
+            "read-only mode: the customer mailbox is never modified",
+        ))
+    }
+
+    async fn mark_deleted(&mut self, uids: &[u32]) -> Result<(), FetchError> {
         let _ = uids;
-        return Err(FetchError::new(
+        Err(FetchError::new(
             super::codes::PROTOCOL,
             "read-only mode: the customer mailbox is never modified",
-        ));
-        #[allow(unreachable_code)]
-        if uids.is_empty() {
-            return Ok(());
-        }
-        let set = uid_set(uids);
-        let s = self.s(META_BUDGET)?;
-        let r = timed_for(COMMAND_TIMEOUT, async {
-            let stream = s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?;
-            let _ = stream.collect::<Vec<_>>().await;
-            Ok(())
-        })
-        .await;
-        self.check(r)?;
-        let s = self.s(META_BUDGET)?;
-        // UID EXPUNGE (UIDPLUS) removes only these; a plain EXPUNGE would also
-        // remove other messages someone marked \Deleted.
-        let uid_expunge = timed_for(COMMAND_TIMEOUT, async {
-            let stream = s.uid_expunge(&set).await?;
-            let _ = stream.collect::<Vec<_>>().await;
-            Ok(())
-        })
-        .await;
-        if uid_expunge.is_err() {
-            let r = timed_for(COMMAND_TIMEOUT, async {
-                let stream = s.expunge().await?;
-                let _ = stream.collect::<Vec<_>>().await;
-                Ok(())
-            })
-            .await;
-            self.check(r)?;
-        }
-        Ok(())
+        ))
     }
 
-    async fn idle(&mut self, timeout: Duration, wake: &Notify) -> Result<bool, FetchError> {
+    async fn uid_expunge(&mut self, uids: &[u32]) -> Result<(), FetchError> {
+        let _ = uids;
+        Err(FetchError::new(
+            super::codes::PROTOCOL,
+            "read-only mode: the customer mailbox is never modified",
+        ))
+    }
+
+    async fn idle(&mut self, check: Option<Duration>, wake: &Notify) -> Result<bool, FetchError> {
         if self.idle_capable.is_none() {
             let s = self.s(META_BUDGET)?;
             let r = timed(s.capabilities()).await;
@@ -807,45 +1026,68 @@ impl RemoteSession for RealSession {
         }
         if self.idle_capable == Some(false) {
             tokio::select! {
-                _ = tokio::time::sleep(timeout) => {}
+                _ = tokio::time::sleep(check.unwrap_or(DEFAULT_POLL)) => {}
                 _ = wake.notified() => {}
             }
             return Ok(false);
         }
-        // What the server may say while we wait: a few lines of news.
-        self.budget.reset(META_BUDGET);
-        self.limit.set(META_RESPONSE);
-        let session = self.session.take().ok_or_else(|| connect_failed(ConnectError::Unreachable))?;
-        let mut handle = session.idle();
-        timed(handle.init()).await?;
-        let new_data = {
-            // Dropping `stop` ends the wait.
-            let (wait, stop) = handle.wait();
-            let r = tokio::select! {
-                r = tokio::time::timeout(timeout, wait) => match r {
-                    Ok(Ok(async_imap::extensions::idle::IdleResponse::NewData(_))) => Ok(true),
-                    Ok(Ok(_)) | Err(_) => Ok(false),
-                    Ok(Err(e)) => Err(protocol(e)),
-                },
-                _ = wake.notified() => Ok(false),
+        let due = check.map(|c| tokio::time::Instant::now() + c);
+        loop {
+            // What the server may say while we wait: a few lines of news.
+            self.budget.reset(META_BUDGET);
+            self.limit.set(META_RESPONSE);
+            let session = self.session.take().ok_or_else(|| connect_failed(ConnectError::Unreachable))?;
+            // What earlier commands left on async-imap's side channel: the
+            // caller has just fetched, and the channel is bounded (a full
+            // one drops what comes next).
+            unsolicited_news(&session);
+            let mut handle = session.idle();
+            timed(handle.init()).await?;
+            let round = idle_round(due.map(|d| d.saturating_duration_since(tokio::time::Instant::now())), self.idle_renew);
+            // Some(news) ends the wait; None: this IDLE ran its round.
+            let outcome = {
+                // Dropping `stop` ends the wait.
+                let (wait, stop) = handle.wait();
+                let r = tokio::select! {
+                    r = tokio::time::timeout(round, wait) => match r {
+                        Ok(Ok(async_imap::extensions::idle::IdleResponse::NewData(_))) => Some(Ok(true)),
+                        Ok(Ok(_)) | Err(_) => None,
+                        Ok(Err(e)) => Some(Err(protocol(e))),
+                    },
+                    _ = wake.notified() => Some(Ok(false)),
+                };
+                drop(stop);
+                r
             };
-            drop(stop);
-            r
-        };
-        let session = timed(handle.done()).await?;
-        self.session = Some(session);
-        new_data
+            let session = timed(handle.done()).await?;
+            // Untagged answers while ending IDLE (or starting it) go to the
+            // side channel, not to `wait`: a message that came then is news.
+            let news = unsolicited_news(&session);
+            self.session = Some(session);
+            match outcome {
+                Some(r) => return r,
+                None if news => return Ok(true),
+                // The check is due; else IDLE again (renewed).
+                None if due.is_some_and(|d| tokio::time::Instant::now() >= d) => return Ok(false),
+                None => {}
+            }
+        }
     }
 
     async fn capabilities(&mut self) -> Result<Vec<String>, FetchError> {
+        if let Some(caps) = &self.caps {
+            return Ok(caps.clone());
+        }
         let s = self.s(META_BUDGET)?;
         let r = timed(s.capabilities()).await;
         let caps = self.check(r)?;
-        Ok(caps.iter().map(|c| match c {
+        let caps: Vec<String> = caps.iter().map(|c| match c {
             async_imap::types::Capability::Imap4rev1 => "IMAP4REV1".to_string(),
             async_imap::types::Capability::Auth(a) => format!("AUTH={}", a.to_ascii_uppercase()),
             async_imap::types::Capability::Atom(a) => a.to_ascii_uppercase(),
-        }).collect())
+        }).collect();
+        self.caps = Some(caps.clone());
+        Ok(caps)
     }
 
     async fn examine(&mut self, folder: &str) -> Result<Selected, FetchError> {
@@ -903,6 +1145,17 @@ impl RemoteSession for RealSession {
         self.search(criteria.to_string()).await
     }
 
+    async fn fetch_object_ids(&mut self, uids: &[u32]) -> Result<std::collections::HashMap<u32, String>, FetchError> {
+        if uids.is_empty() || !self.capabilities().await?.iter().any(|c| c == "OBJECTID") {
+            return Ok(std::collections::HashMap::new());
+        }
+        let set = uid_set(uids);
+        let limit = uids.len() + 16;
+        let s = self.s(META_BUDGET)?;
+        let r = timed(object_ids_raw(s.get_mut(), &set, limit)).await;
+        self.check(r)
+    }
+
     async fn storage_used(&mut self) -> Result<Option<u64>, FetchError> {
         use async_imap::imap_proto::types::QuotaResourceName;
         use async_imap::imap_proto::Response;
@@ -943,6 +1196,45 @@ impl RemoteSession for RealSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_ids_are_read_from_fetch_lines() {
+        assert_eq!(parse_object_id("* 3 FETCH (UID 17 EMAILID (M6d99ac3275bb4e))"), Some((17, "M6d99ac3275bb4e".into())));
+        assert_eq!(parse_object_id("* 3 FETCH (EMAILID (Ma-b_c) UID 9)"), Some((9, "Ma-b_c".into())));
+        assert_eq!(parse_object_id("* 3 fetch (uid 9 emailid (x1))"), Some((9, "x1".into())));
+        assert_eq!(parse_object_id("* 3 FETCH (UID 9)"), None);
+        assert_eq!(parse_object_id("* 3 EXISTS"), None);
+        assert_eq!(parse_object_id("* 3 FETCH (UID 9 EMAILID ())"), None);
+    }
+
+    /// The raw EMAILID fetch reads past other answers (a literal too) and
+    /// stops at its tag; NO is an error.
+    #[tokio::test]
+    async fn object_ids_raw_reads_to_its_tag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let serve = tokio::spawn(async move {
+            let mut cmd = vec![0u8; 256];
+            let n = server.read(&mut cmd).await.unwrap();
+            let cmd = String::from_utf8_lossy(&cmd[..n]).into_owned();
+            server
+                .write_all(b"* 4 EXISTS\r\n* 1 FETCH (UID 5 EMAILID (Mabc))\r\n* OK {3}\r\nx\r\n trailing\r\n* 2 FETCH (UID 6 EMAILID (Mdef))\r\nRVOID OK done\r\n")
+                .await
+                .unwrap();
+            cmd
+        });
+        let ids = object_ids_raw(&mut client, "5:6", 10).await.unwrap();
+        assert_eq!(serve.await.unwrap(), "RVOID UID FETCH 5:6 (UID EMAILID)\r\n");
+        assert_eq!(ids, std::collections::HashMap::from([(5, "Mabc".to_string()), (6, "Mdef".to_string())]));
+
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut cmd = vec![0u8; 256];
+            let _ = server.read(&mut cmd).await;
+            server.write_all(b"RVOID NO [LIMIT] too many\r\n").await.unwrap();
+        });
+        assert!(matches!(object_ids_raw(&mut client, "1", 10).await, Err(async_imap::error::Error::No(t)) if t.contains("LIMIT")));
+    }
 
     fn meta(id: Option<&str>) -> RemoteMeta {
         RemoteMeta {
@@ -1151,6 +1443,31 @@ mod tests {
         assert!(s.select("INBOX").await.is_err(), "session dropped");
     }
 
+    /// The estimate's size FETCH asks for RFC822.SIZE alone, by sequence
+    /// number; unasked answers (another client's flag change, a message not
+    /// asked for) are not counted.
+    #[tokio::test]
+    async fn sizes_are_fetched_alone_by_sequence_number() {
+        let port = hostile(|line, tag| {
+            if line.ends_with(" FETCH 1:3,7 (RFC822.SIZE)") && !line.contains("UID") {
+                format!(
+                    "* 1 FETCH (RFC822.SIZE 100)\r\n* 2 FETCH (FLAGS (\\Seen))\r\n* 2 FETCH (RFC822.SIZE 200)\r\n\
+                     * 3 FETCH (RFC822.SIZE 300)\r\n* 5 FETCH (RFC822.SIZE 999)\r\n* 7 FETCH (RFC822.SIZE 700)\r\n{tag} OK done\r\n"
+                )
+                .into_bytes()
+            } else {
+                format!("{tag} BAD unexpected\r\n").into_bytes()
+            }
+        })
+        .await;
+        let mut s = session_to(port).await;
+        s.select("INBOX").await.unwrap();
+        let mut sizes = s.fetch_sizes(&[7, 1, 2, 3]).await.unwrap();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![100, 200, 300, 700]);
+        assert!(s.fetch_sizes(&[]).await.unwrap().is_empty());
+    }
+
     /// The big folder of `big_account`: UIDs 1 000 000 ..= 1 700 000. Answered
     /// on one `* SEARCH` line they would be over 5 MB, past the 4 MiB a
     /// response may take.
@@ -1348,7 +1665,109 @@ mod tests {
         let mut s = session_with(port, BODY_LIMIT).await;
         s.select("INBOX").await.unwrap();
         let wake = Notify::new();
-        fails_fast(s.idle(Duration::from_secs(60), &wake)).await;
+        fails_fast(s.idle(Some(Duration::from_secs(60)), &wake)).await;
+    }
+
+    #[test]
+    fn an_idle_round_ends_at_the_check_or_the_renewal() {
+        let m = |n: u64| Duration::from_secs(n * 60);
+        assert_eq!(idle_round(Some(m(5)), IDLE_RENEW), m(5), "a check before the renewal");
+        assert_eq!(idle_round(Some(m(1440)), IDLE_RENEW), IDLE_RENEW, "a long check: renewed meanwhile");
+        assert_eq!(idle_round(None, IDLE_RENEW), IDLE_RENEW, "no check: renewed all the same");
+        assert_eq!(idle_round(Some(Duration::ZERO), IDLE_RENEW), Duration::ZERO);
+        assert!(IDLE_RENEW < m(29), "inside RFC 2177's 29 minutes");
+    }
+
+    /// The IDLE commands the server below got, and the tag of the last one
+    /// (its DONE is answered with it).
+    static IDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static IDLE_TAG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    /// IDLE is renewed every `idle_renew` until the check is due, and
+    /// without a check until something wakes the task.
+    #[tokio::test]
+    async fn idle_is_renewed_until_the_check() {
+        use std::sync::atomic::Ordering;
+        let port = hostile(|line, tag| {
+            if line.contains("CAPABILITY") {
+                format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n").into_bytes()
+            } else if line.ends_with("IDLE") {
+                IDLES.fetch_add(1, Ordering::SeqCst);
+                *IDLE_TAG.lock().unwrap() = tag.to_string();
+                b"+ idling\r\n".to_vec()
+            } else if line == "DONE" {
+                format!("{} OK idle done\r\n", IDLE_TAG.lock().unwrap()).into_bytes()
+            } else {
+                format!("{tag} OK\r\n").into_bytes()
+            }
+        })
+        .await;
+        let c = RealConnector {
+            policy: NetPolicy { allowed_ports: vec![port], allow_private: true, allow_plain: true, extra_ca: None },
+            max_literal: 1 << 20,
+        };
+        let login = RemoteLogin { host: "127.0.0.1".into(), port, security: Security::Plain, username: "u".into(), password: "p".into(), xoauth2: false };
+        let mut s = c.open(&login).await.unwrap();
+        assert_eq!(s.idle_renew, IDLE_RENEW);
+        s.idle_renew = Duration::from_millis(150);
+        s.select("INBOX").await.unwrap();
+        let wake = Notify::new();
+
+        let started = std::time::Instant::now();
+        assert!(!s.idle(Some(Duration::from_millis(500)), &wake).await.unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(500), "waited for the check");
+        let n = IDLES.swap(0, Ordering::SeqCst);
+        assert!((3..=4).contains(&n), "150 + 150 + 150 (+ 50) ms, not {n}");
+
+        let (r, ()) = tokio::join!(s.idle(None, &wake), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            wake.notify_one();
+        });
+        assert!(!r.unwrap());
+        let n = IDLES.swap(0, Ordering::SeqCst);
+        assert!((2..=3).contains(&n), "no check: renewed until woken, not {n}");
+        // The session is usable after it.
+        s.select("INBOX").await.unwrap();
+    }
+
+    static NEWS_IDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static NEWS_TAG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    /// A message that arrives while IDLE is being renewed (an untagged
+    /// EXISTS before DONE's OK) is news: a fetch, not another IDLE.
+    #[tokio::test]
+    async fn news_while_renewing_idle_leads_to_a_fetch() {
+        use std::sync::atomic::Ordering;
+        let port = hostile(|line, tag| {
+            if line.contains("CAPABILITY") {
+                format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK\r\n").into_bytes()
+            } else if line.ends_with("IDLE") {
+                NEWS_IDLES.fetch_add(1, Ordering::SeqCst);
+                *NEWS_TAG.lock().unwrap() = tag.to_string();
+                b"+ idling\r\n".to_vec()
+            } else if line == "DONE" {
+                format!("* 4 EXISTS\r\n* 1 RECENT\r\n{} OK idle done\r\n", NEWS_TAG.lock().unwrap()).into_bytes()
+            } else {
+                format!("{tag} OK\r\n").into_bytes()
+            }
+        })
+        .await;
+        let c = RealConnector {
+            policy: NetPolicy { allowed_ports: vec![port], allow_private: true, allow_plain: true, extra_ca: None },
+            max_literal: 1 << 20,
+        };
+        let login = RemoteLogin { host: "127.0.0.1".into(), port, security: Security::Plain, username: "u".into(), password: "p".into(), xoauth2: false };
+        let mut s = c.open(&login).await.unwrap();
+        s.idle_renew = Duration::from_millis(150);
+        s.select("INBOX").await.unwrap();
+        let wake = Notify::new();
+        let started = std::time::Instant::now();
+        assert!(s.idle(Some(Duration::from_secs(10)), &wake).await.unwrap(), "news: fetch");
+        assert!(started.elapsed() < Duration::from_secs(5), "at the first renewal, not at the check");
+        assert_eq!(NEWS_IDLES.swap(0, Ordering::SeqCst), 1, "not IDLE again first");
+        // The session is usable after it, and the channel was emptied.
+        s.select("INBOX").await.unwrap();
+        assert!(!unsolicited_news(s.session.as_ref().unwrap()));
     }
 
     /// The patched async-imap refuses the response before growing its buffer

@@ -26,9 +26,14 @@
 //! - Cleanup at the source (see `cleanup`) moves mail older than N days to
 //!   the other account's trash, but only mail that is known to have reached
 //!   this server (and never mail an import brought).
+//! - Delete at the source too (see `mirror`, off by default): a fetched
+//!   message deleted for good here (optionally: moved to the Trash) goes to
+//!   the source's trash after the next fetch run, whatever its age.
 //! - "Import the whole account" (see `import`, Gmail only) reads All Mail
 //!   once, in the background, and APPENDs every message with its labels as
 //!   tags, within a daily download budget.
+//! - Its originals can then be removed at the source, a confirmed batch of
+//!   folders at a time (see `source_cleanup`).
 
 pub mod autoconfig;
 pub mod cleanup;
@@ -52,13 +57,23 @@ pub mod fake;
 pub mod gmail;
 pub mod guard;
 pub mod import;
+pub mod import_imap;
+#[cfg(test)]
+mod import_imap_e2e;
+#[cfg(test)]
+mod import_imap_tests;
+pub mod import_plan;
 #[cfg(test)]
 mod import_tests;
 pub mod lmtp;
 pub mod matching;
+pub mod mirror;
 pub mod oauth;
 pub mod remote;
 pub mod source;
+pub mod source_cleanup;
+#[cfg(test)]
+mod source_cleanup_tests;
 pub mod spam;
 #[cfg(test)]
 mod flow_tests;
@@ -118,6 +133,24 @@ pub mod codes {
     /// fetched, cleaned up or imported from it, as that would act on the very
     /// mail shown here.
     pub const OWN_MAILBOX: &str = "FETCH_OWN_MAILBOX";
+    /// Imported mail of the account is being removed at the source already.
+    pub const SOURCE_CLEANUP_BUSY: &str = "FETCH_SOURCE_CLEANUP_BUSY";
+    /// Nothing in the folders chosen can be removed at the source.
+    pub const SOURCE_CLEANUP_NOTHING: &str = "FETCH_SOURCE_CLEANUP_NOTHING";
+    /// The imported mail changed since the preview (`detail`: how many now).
+    pub const SOURCE_CLEANUP_CHANGED: &str = "FETCH_SOURCE_CLEANUP_CHANGED";
+    /// The account has no trash folder: nothing is moved there (mail is never
+    /// expunged outright at the source).
+    pub const NO_TRASH: &str = "FETCH_NO_TRASH";
+    /// The folder picked as the account's trash is gone at the source:
+    /// nothing is moved until another is picked (or the server marks one).
+    pub const TRASH_MISSING: &str = "FETCH_TRASH_MISSING";
+    /// The folder given cannot be the account's trash (not listed, INBOX, or
+    /// a folder of another special use), or the server marks one already.
+    pub const TRASH_NOT_PICKABLE: &str = "FETCH_TRASH_NOT_PICKABLE";
+    /// The other server offers neither MOVE nor UIDPLUS: moving there would
+    /// need a plain EXPUNGE, which removes other messages too. Nothing is moved.
+    pub const MOVE_UNSUPPORTED: &str = "FETCH_MOVE_UNSUPPORTED";
 }
 
 /// A failure with a code for the frontend and an English message.
@@ -196,6 +229,8 @@ pub struct FetchService {
     secrets: SecretBox,
     /// OAuth sign-in states (they travel through the browser).
     pub(crate) states: SecretBox,
+    /// Key of the import ids (`X-Rave-Import-Id:`, see `import_id`).
+    import_key: Vec<u8>,
     pub db: Arc<db::pool::DbPoolManager>,
     pub connector: Arc<dyn RemoteConnector>,
     /// The local mail server (APPEND, Message-ID lookups).
@@ -228,6 +263,9 @@ pub struct FetchService {
     /// Bytes an import may download from one account in 24 hours
     /// (FETCH_IMPORT_DAILY_MB; Gmail allows about 2.5 GB a day).
     pub import_daily_bytes: u64,
+    /// The interval of the checks that do not wait for IDLE
+    /// (FETCH_POLL_MINUTES); `None`: none while IDLE works.
+    pub poll: Option<std::time::Duration>,
     pub(crate) workers: worker::Workers,
 }
 
@@ -263,6 +301,15 @@ pub async fn init(
     svc.downloads = Arc::new(tokio::sync::Semaphore::new(config.fetch_max_parallel_downloads.max(1) as usize));
     svc.max_accounts = config.fetch_max_accounts;
     svc.import_daily_bytes = u64::from(config.fetch_import_daily_mb.max(1)) * 1024 * 1024;
+    svc.poll = config.fetch_poll();
+    if config.fetch_poll_minutes > crate::config::FETCH_POLL_MAX_MINUTES {
+        tracing::warn!(minutes = config.fetch_poll_minutes, max = crate::config::FETCH_POLL_MAX_MINUTES, "FETCH_POLL_MINUTES is above its maximum; using the maximum");
+    }
+    match svc.poll {
+        Some(p) if p != remote::DEFAULT_POLL => tracing::info!(minutes = p.as_secs() / 60, "Other accounts: checked every FETCH_POLL_MINUTES besides IDLE"),
+        Some(_) => {}
+        None => tracing::info!("Other accounts: no periodic check while IDLE works (FETCH_POLL_MINUTES=0)"),
+    }
     let svc = Arc::new(svc);
     if !svc.oauth.is_empty() {
         let ids: Vec<&str> = svc.oauth.iter().map(|p| p.id).collect();
@@ -285,6 +332,10 @@ pub async fn init(
         svc.secrets.retire_legacy();
     }
     tracing::info!(migrated, unreadable, failed, legacy_off = failed == 0, "Other accounts: stored secrets checked");
+    // Jobs the Activity log still shows as running were cut off by the restart.
+    for user in db::pool::users_with_db(&config.data_dir) {
+        crate::activity_log::mark_interrupted(&svc.db, &user).await;
+    }
     let _ = GLOBAL.set(Arc::clone(&svc));
     worker::start(Arc::clone(&svc), &config.data_dir).await;
     Ok(Some(svc))
@@ -302,6 +353,7 @@ impl FetchService {
         FetchService {
             secrets: SecretBox::derive(key, "fetch-account-secret", true),
             states: SecretBox::derive(key, "fetch-oauth-state", false),
+            import_key: import_imap::import_key(key),
             db,
             connector,
             local_imap,
@@ -318,6 +370,7 @@ impl FetchService {
             http: oauth::http_client(),
             account_locks: Mutex::new(HashMap::new()),
             import_daily_bytes: import::DEFAULT_DAILY_BYTES,
+            poll: Some(remote::DEFAULT_POLL),
             workers: worker::Workers::default(),
         }
     }
@@ -336,6 +389,12 @@ impl FetchService {
     pub fn sealer(&self, user_hash: &str) -> impl Fn(i64, &[u8]) -> Vec<u8> + Send + Sync + 'static {
         let (secrets, user) = (self.secrets.clone(), user_hash.to_string());
         move |id, plain| secrets.seal(&Self::aad(&user, id), plain)
+    }
+
+    /// The `X-Rave-Import-Id:` of a ledger key of a user's account (see
+    /// `import_imap::import_id`).
+    pub fn import_id(&self, user_hash: &str, account_id: i64, key: &str) -> String {
+        import_imap::import_id(&self.import_key, user_hash, account_id, key)
     }
 
     /// Open an account's stored secret: the text, and whether it was stored in
@@ -527,12 +586,62 @@ impl FetchService {
     /// Fetch one account now (all its folders), waiting for a fetch already
     /// running. Records the outcome in the account's status.
     pub async fn fetch_now(&self, user_hash: &str, id: i64) -> Result<cycle::Report, FetchError> {
+        self.fetch_now_as(user_hash, id, crate::activity_log::trigger::MANUAL).await
+    }
+
+    /// `fetch_now`, started by `trigger` (the Activity log's entry).
+    pub async fn fetch_now_as(&self, user_hash: &str, id: i64, trigger: &str) -> Result<cycle::Report, FetchError> {
         let lock = self.account_lock(user_hash, id);
         let _one = lock.lock().await;
         let account = self.load_fetchable(user_hash, id).await?;
-        let result = cycle::run_account(self, user_hash, &account).await;
+        let result = cycle::run_account_as(self, user_hash, &account, trigger).await;
         self.record(user_hash, id, result.as_ref().map(|_| ()).map_err(Clone::clone)).await;
-        result
+        self.log_fetch(user_hash, &account, trigger, None, &result).await;
+        result.map(|(r, _)| r)
+    }
+
+    /// The Activity log's entry of a fetch run (`folder`: the one folder it
+    /// ran on; else every folder, listed in its details).
+    pub(crate) async fn log_fetch(
+        &self,
+        user_hash: &str,
+        account: &FetchAccount,
+        trigger: &str,
+        folder: Option<&str>,
+        result: &Result<cycle::AccountRun, FetchError>,
+    ) {
+        let entry = self.fetch_entry(account, trigger, folder, result);
+        crate::activity_log::record(&self.db, user_hash, entry).await;
+    }
+
+    /// The Activity log's entry of a fetch (`log_fetch`).
+    pub(crate) fn fetch_entry(
+        &self,
+        account: &FetchAccount,
+        trigger: &str,
+        folder: Option<&str>,
+        result: &Result<cycle::AccountRun, FetchError>,
+    ) -> crate::db::activity_log::NewEntry {
+        use crate::activity_log::{self as log, kind, outcome};
+        let kind = if account.backfill_days.is_some() { kind::BACKFILL } else { kind::FETCH };
+        let mut entry = log::account_entry(account, kind, trigger, outcome::OK);
+        entry.folder = folder.map(str::to_string);
+        let policy = serde_json::json!({
+            "fetch_spam": account.fetch_spam,
+            "backfill_days": account.backfill_days,
+            "max_message_mb": self.max_message_bytes / (1024 * 1024),
+        });
+        match result {
+            Ok((report, folders)) => {
+                let folders: Vec<serde_json::Value> = folders.iter().map(|(f, r)| serde_json::json!({ "folder": f, "counts": r })).collect();
+                entry.details = serde_json::json!({ "counts": report, "folders": folders, "policy": policy });
+                entry
+            }
+            Err(e) => {
+                entry.details = serde_json::json!({ "policy": policy });
+                log::failed(entry, e)
+            }
+        }
     }
 
     /// `load`, refusing the login's own mailbox (`is_own_mailbox`): for what
@@ -743,7 +852,7 @@ mod tests {
         let svc = Arc::new(svc);
         assert_eq!(svc.fetch_now(&user, 1).await.unwrap_err().code, codes::OWN_MAILBOX);
         for execute in [false, true] {
-            assert_eq!(svc.cleanup_now(&user, 1, 7, execute).await.unwrap_err().code, codes::OWN_MAILBOX);
+            assert_eq!(svc.cleanup_now(&user, 1, Some(7), execute).await.unwrap_err().code, codes::OWN_MAILBOX);
         }
         assert_eq!(svc.import_start(&user, 1).await.unwrap_err().code, codes::OWN_MAILBOX);
         // Nor spam reporting: nothing of the mailbox's own mail is moved.

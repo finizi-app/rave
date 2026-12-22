@@ -34,3 +34,15 @@ pub async fn update_vacation_handler(
     .map_err(AppError::InternalError)?;
     Ok(Json(vacation).into_response())
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::get;
+
+    Routes::new()
+        .route("/settings/vacation", get(get_vacation_handler).put(update_vacation_handler))
+        .demo(Method::PUT, Demo::Write)
+        .authed()
+}

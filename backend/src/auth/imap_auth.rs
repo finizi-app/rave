@@ -21,13 +21,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Validate an email/password pair against a real IMAP server.
 ///
 /// - `host`: TLS SNI hostname (must match the server certificate CN/SAN).
-/// - `connect_host`: TCP address to connect to. Pass `"127.0.0.1"` to avoid
-///   hairpin NAT when the server cannot reach its own public IP.
+/// - `target`: TCP address(es) to connect to (the configured connect address,
+///   or the checked list for a custom server).
 /// - `tls_connector`: pre-built connector from `MailTransport`. Already includes
 ///   any custom CA cert; no cert handling happens here.
 pub async fn validate_imap_credentials(
     host: &str,
-    connect_host: &str,
+    target: &crate::imap::connection::ConnectTarget,
     port: u16,
     tls: bool,
     email: &str,
@@ -36,9 +36,9 @@ pub async fn validate_imap_credentials(
 ) -> AuthResult {
     let inner = async {
         if tls {
-            validate_tls(host, connect_host, port, email, password, tls_connector).await
+            validate_tls(host, target, port, email, password, tls_connector).await
         } else {
-            validate_plain(connect_host, port, email, password).await
+            validate_plain(host, target, port, email, password).await
         }
     };
 
@@ -51,22 +51,20 @@ pub async fn validate_imap_credentials(
     }
 }
 
-/// TLS path: TCP connects to `connect_host`, TLS SNI uses `host`.
+/// TLS path: TCP connects to `target`, TLS SNI uses `host`.
 async fn validate_tls(
     host: &str,
-    connect_host: &str,
+    target: &crate::imap::connection::ConnectTarget,
     port: u16,
     email: &str,
     password: &str,
     tls_connector: &async_native_tls::TlsConnector,
 ) -> AuthResult {
-    let addr = format!("{connect_host}:{port}");
-
-    let tcp_stream = match tokio::net::TcpStream::connect(&addr).await {
+    let tcp_stream = match crate::imap::connection::connect_tcp(target, port).await {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, host, port, "IMAP TCP connect failed");
-            return AuthResult::ServerUnreachable(ConnectError::from_io(&e));
+            return AuthResult::ServerUnreachable(e);
         }
     };
 
@@ -96,16 +94,14 @@ async fn validate_tls(
     attempt_login(client, email, password).await
 }
 
-/// Non-TLS path: connect via `tokio::net::TcpStream`, then wrap directly in
+/// Non-TLS path: connect to `target`, then wrap directly in
 /// `async_imap::Client`.
-async fn validate_plain(host: &str, port: u16, email: &str, password: &str) -> AuthResult {
-    let addr = format!("{host}:{port}");
-
-    let tcp_stream = match tokio::net::TcpStream::connect(&addr).await {
+async fn validate_plain(host: &str, target: &crate::imap::connection::ConnectTarget, port: u16, email: &str, password: &str) -> AuthResult {
+    let tcp_stream = match crate::imap::connection::connect_tcp(target, port).await {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, host, port, "IMAP TCP connect failed");
-            return AuthResult::ServerUnreachable(ConnectError::from_io(&e));
+            return AuthResult::ServerUnreachable(e);
         }
     };
 
@@ -187,7 +183,7 @@ mod tests {
     async fn unreachable_server_returns_server_unreachable() {
         let result = validate_imap_credentials(
             "127.0.0.1",
-            "127.0.0.1",
+            &crate::imap::connection::ConnectTarget::Host("127.0.0.1".into()),
             19999,
             false,
             "user@test.com",
@@ -207,7 +203,7 @@ mod tests {
     async fn unreachable_server_tls_returns_server_unreachable() {
         let result = validate_imap_credentials(
             "127.0.0.1",
-            "127.0.0.1",
+            &crate::imap::connection::ConnectTarget::Host("127.0.0.1".into()),
             19999,
             true,
             "user@test.com",

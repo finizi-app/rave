@@ -28,7 +28,9 @@ export type Contact = {
   is_favorite: boolean;
   last_contacted: string | null;
   contact_count: number;
-  /** How the contact was created: "manual", "import", "email", or "carddav" (from an address book). */
+  /** Where it came from: "manual" (the form, an AI agent), "imported" (a vCard file), "carddav" (an
+   * address book, Google's too), or the account it was kept from ("google", an account's name);
+   * old databases may have "auto". */
   source: string;
   created_at: string;
   updated_at: string;
@@ -44,6 +46,15 @@ export type Contact = {
   /** `YYYY-MM-DD`, or `--MM-DD` without the year; absent: none. */
   birthday?: string;
   addresses?: PostalAddress[];
+  /** Of an address book's contact: those of its entries kept in Rave only (brought by contacts of
+   * Rave's own merged into it), never written to its card. */
+  local_extra?: { emails?: ContactEntry[]; phones?: ContactEntry[]; addresses?: PostalAddress[] };
+  /** Linked with contacts of other address books as one person (nothing written to the books):
+   * its id, and whether this is the contact the person is shown as. */
+  person?: { id: string; primary: boolean };
+  /** Not from the server: on the contact a person is shown as, the person's other contacts (see
+   * collapsePeople). */
+  linked?: Contact[];
 };
 
 /** An address book contacts come from (GET /api/contacts/books). */
@@ -86,4 +97,166 @@ export type ContactGroup = {
   member_count: number;
   created_at: string;
   updated_at: string;
+};
+
+/** Why contacts look like duplicates. */
+export type DuplicateReason = "same_email" | "same_phone" | "same_photo" | "same_name" | "similar_name" | "same_birthday";
+
+/** The merged contact: the fields the user chose (the main address first). */
+export type MergeFields = {
+  name: string;
+  emails: ContactEntry[];
+  phones: ContactEntry[];
+  company: string;
+  birthday: string;
+  notes: string;
+  addresses: PostalAddress[];
+  /** The member whose photo it keeps; "": none. */
+  photo_from: string;
+};
+
+/** A pair or group of contacts that look like one person (GET /api/contacts/duplicates). */
+export type DuplicateGroup = {
+  /** The suggested one to keep first. */
+  members: Contact[];
+  score: number;
+  likely: boolean;
+  reasons: DuplicateReason[];
+  /** The members as they are now; a merge with an older token is refused. */
+  token: string;
+  /** Can be merged: all Rave's own, one address book's contact and contacts of Rave's own, or
+   * contacts of one address book Rave can write to (`in_book`). */
+  mergeable: boolean;
+  /** The first member is an address book's contact the others are folded into: the card stays as
+   * it is, what they bring is kept on it in Rave only. */
+  into_card?: boolean;
+  /** Two or more contacts of one address book Rave can write to: merged there (the first member
+   * is one of them; it is updated in the book, the others are deleted from it, undone for 30 days). */
+  in_book?: boolean;
+  /** Why it cannot be merged in Rave: contacts of one read-only address book, or of different ones. */
+  blocked?: "read_only" | "books";
+  /** Contacts of different address books (`blocked` "books"): linked as one person instead, nothing
+   * written to the books; the first member is the one suggested to show it as. */
+  linkable?: boolean;
+  defaults: MergeFields;
+  /** Fields where the members disagree: "name", "company", "birthday", "photo". */
+  conflicts: string[];
+};
+
+export type PhoneCountry = { chosen: string | null; guessed: string | null };
+
+export type DuplicatesView = {
+  groups: DuplicateGroup[];
+  /** Pairs the user said are not duplicates. */
+  dismissed: { members: Contact[]; created_at: number }[];
+  phone_country: PhoneCountry;
+};
+
+/** Writes to the address books after linking: fill in both, or move into one book. */
+export type LinkWrite = "fill" | "move";
+
+/** A contact of a link with writes and what happened to it. */
+export type LinkWritePart = {
+  id: string;
+  name: string;
+  book: number | null;
+  book_name: string;
+  /** "write": written to (filled in, or moved into); "move": deleted from its book after the move;
+   * "link": left as it is (`why`: "read_only", "same_book", "rave", "no_service"). */
+  role: "write" | "move" | "link";
+  why?: string;
+  /** Values added to its card (taken out again by Undo). */
+  added: number;
+  /** A moved contact: "pending", "deleting" (its delete sent, not known to be made), "deleted",
+   * "restored" or "gone". */
+  state?: string;
+  /** Why the last try did not do this part ("conflict", "changed" (at its server since it was
+   * shown), "read_only", "not_kept", "server:…"). */
+  error?: string;
+};
+
+/** What a link with writes did, or ("merge") a merge inside one address book; "partial": not
+ * everything (Finish goes on). */
+export type LinkWriteReport = { id: number; kind: LinkWrite | "merge"; state: "done" | "partial"; parts: LinkWritePart[] };
+
+/** A merge in the log (GET /api/contacts/merges). */
+export type ContactMerge = {
+  id: number;
+  created_at: number;
+  batch: string | null;
+  /** "link": contacts of different address books linked as one person (`survivor` is the one it
+   * is shown as, `removed` the others, still there); "move": linked and moved into `survivor`'s
+   * book (`removed` deleted from theirs). */
+  kind?: "merge" | "link" | "move";
+  /** "partial": a link's writes to the address books, or a merge inside one, not all made (finish or undo). */
+  /** "abandoned": its undo did not finish and was given up. */
+  state: "done" | "partial" | "undone" | "abandoned";
+  survivor: { id: string; name: string; email: string };
+  removed: { id: string; name: string; email: string }[];
+  can_undo: boolean;
+  /** A link's writes to the address books, or ("merge") a merge's inside one. */
+  /** `undoing`: an undo was started and did not finish (undo again; Finish is refused). */
+  write?: { kind: LinkWrite | "merge"; parts: LinkWritePart[]; undoing?: boolean };
+};
+
+/** A person of a direct chat (Contacts → Duplicates, people in chats). */
+export type ChatPerson = {
+  user_id: string;
+  /** Their name in chat (the network's). */
+  name: string;
+  /** `whatsapp`, `signal`, `telegram`, `slack`, ... or `matrix`. */
+  network: string;
+  /** `/chat/avatar?…` under /api. */
+  avatar?: string;
+};
+
+export type ChatContactRef = { id: string; name: string; email: string; photo?: string };
+
+/** A chat person and a contact they may be. */
+export type ChatSuggestion = {
+  person: ChatPerson;
+  contact: ChatContactRef;
+  score: number;
+  /** Linked by *Link all certain*. */
+  certain: boolean;
+  reasons: DuplicateReason[];
+};
+
+/** A chat link made from a suggestion (Recent links, Undo). */
+export type ChatLinkLog = {
+  id: number;
+  created_at: number;
+  batch: string | null;
+  user_id: string;
+  name: string;
+  contact: ChatContactRef | null;
+  state: "done" | "undone";
+  can_undo: boolean;
+};
+
+/** GET /api/contacts/chat-suggestions. */
+export type ChatSuggestionsView = {
+  /** Chat is on and an account is connected. */
+  available: boolean;
+  suggestions: ChatSuggestion[];
+  dismissed: { user_id: string; name: string; contact_id: string; contact: ChatContactRef | null; created_at: number }[];
+  links: ChatLinkLog[];
+};
+
+/** What `POST /api/contacts/import` did. */
+export type ImportResult = { created: number; updated: number; skipped: number };
+
+/** What a column of a CSV file holds, as the import's mapping step chooses it. */
+export type CsvField = "ignore" | "name" | "first_name" | "last_name" | "email" | "phone" | "company" | "notes" | "groups" | "birthday";
+
+/** How to read a CSV file Rave does not know: a field per column, and whether the first row is a header. */
+export type CsvMapping = { columns: CsvField[]; header: boolean };
+
+/** The import's answer for a CSV file of a layout Rave does not know: nothing imported yet. */
+export type CsvMappingNeeded = {
+  needs_mapping: true;
+  columns: string[];
+  preview: string[][];
+  rows: number;
+  suggested: CsvMapping;
 };

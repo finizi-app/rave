@@ -16,6 +16,7 @@ import type {
   SecondFactorAssertion,
   SecondFactorChallenge,
 } from "@/types/mfa";
+import { isNativeApp } from "@/lib/nativeBridge";
 
 export function base64urlToBuffer(b64: string): ArrayBuffer {
   const padded = b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), "=");
@@ -30,6 +31,22 @@ export function bufferToBase64url(buf: ArrayBuffer): string {
   let s = "";
   for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+
+/**
+ * The `settings.security` message for a passkey enrolment the browser did not
+ * complete, from what `navigator.credentials.create` threw. In the Android
+ * app a refusal by Android ("Passkeys not supported for this app": it could
+ * not check the server's assetlinks.json) gets a message that says what to
+ * do instead. The person pressing Cancel (NotAllowedError), a timeout or
+ * abort, and a passkey already there for this account (InvalidStateError)
+ * are not that, and get the plain message.
+ */
+export function enrolFailedKey(err?: unknown): "passkeyCancelled" | "passkeyFailedInApp" {
+  if (!isNativeApp()) return "passkeyCancelled";
+  const name = (err as { name?: unknown } | null | undefined)?.name;
+  const plain = ["NotAllowedError", "AbortError", "InvalidStateError"];
+  return typeof name === "string" && plain.includes(name) ? "passkeyCancelled" : "passkeyFailedInApp";
 }
 
 /** Whether this browser has WebAuthn at all. */

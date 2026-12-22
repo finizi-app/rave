@@ -12,6 +12,7 @@ use crate::contacts::vcard::Fields;
 use crate::db::contacts::{Entry, Kind};
 use crate::db::contacts::Contact;
 use crate::contacts::address_books::BookOwner;
+use crate::contacts::books::Books;
 use crate::error::AppError;
 
 // ---------------------------------------------------------------------------
@@ -63,8 +64,10 @@ pub struct CreateContactBody {
     pub company: String,
     #[serde(default)]
     pub notes: String,
+    /// The star; left out: unchanged (a new contact: none). An edit that does
+    /// not send it must not unstar the contact (at Google too).
     #[serde(default)]
-    pub is_favorite: bool,
+    pub is_favorite: Option<bool>,
     pub last_contacted: Option<String>,
     #[serde(default)]
     pub contact_count: i64,
@@ -165,7 +168,9 @@ pub async fn list_contacts_handler(
         let query = params.q.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
         let limit = params.limit.min(200);
 
-        let contacts = db::contacts::list_contacts(conn, query, limit, params.offset)?;
+        let mut contacts = db::contacts::list_contacts(conn, query, limit, params.offset)?;
+        // Contacts linked as one person say so (the list shows the person once).
+        crate::contacts::people::annotate(conn, &mut contacts)?;
         let total_count = db::contacts::count_contacts(conn, query)?;
 
         Ok(ContactsPage { contacts, total_count })
@@ -190,7 +195,12 @@ pub async fn create_contact_handler(
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     Json(body): Json<CreateContactBody>,
 ) -> Result<Response, AppError> {
-    save_contact(&session, &db_pool_manager, body, Replacing::Form).await
+    let new = body.id.is_none();
+    let saved = save_contact(&session, &db_pool_manager, body, Replacing::Form).await;
+    if new && saved.is_ok() {
+        db_pool_manager.stats().bump(&session.user_hash, crate::internal_stats::Key::ContactsAdded);
+    }
+    saved
 }
 
 /// Whether a save may remove another contact that has its main address.
@@ -226,6 +236,7 @@ pub async fn save_contact(
             .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?,
         None => None,
     };
+    let is_favorite = body.is_favorite.unwrap_or_else(|| existing.as_ref().is_some_and(|c| c.is_favorite));
     let mut wanted = Fields {
         name: body.name.clone(),
         emails: std::iter::once(Entry { value: body.email.clone(), kind: body.email_kind.clone() }).chain(body.emails.iter().cloned()).collect(),
@@ -284,23 +295,45 @@ pub async fn save_contact(
             addresses: have.addresses.clone(),
         }
         .cleaned();
+        // What contacts merged into it brought is kept in Rave only, never
+        // written to the card: those of its entries still in the form stay
+        // so, those taken out go.
+        let (mut had, mut wanted, mut kept) = (had, wanted, None);
+        if let Some(x) = &have.local_extra {
+            kept = Some(x.kept_in(&wanted.emails, &wanted.phones, &wanted.addresses)).filter(|k| k != x);
+            x.strip(&mut had.emails, &mut had.phones, &mut had.addresses);
+            x.strip(&mut wanted.emails, &mut wanted.phones, &mut wanted.addresses);
+        }
+        let google = matches!(owner_of(&db_pool_manager, &session.user_hash, have.book_id).await?, Some(BookOwner::Google(_)));
         let mut contact = if had == wanted {
             have.clone()
-        } else if let Some(BookOwner::Google(_)) = owner_of(&db_pool_manager, &session.user_hash, have.book_id).await? {
-            google_contacts()?.update_contact(&db_pool_manager, &session.user_hash, &have.id, &wanted).await.map_err(contact_refusal)?
         } else {
-            let service = crate::routes::calendar::caldav_service()?;
-            service.update_contact(&session.user_hash, &have.id, &wanted).await.map_err(contact_refusal)?
+            Books::global(&db_pool_manager).update(&session.user_hash, &have.id, &wanted).await.map_err(contact_refusal)?
         };
-        contact.is_favorite = body.is_favorite;
+        if let Some(kept) = kept {
+            let id = contact.id.clone();
+            contact = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+                crate::contacts::address_books::set_local_extra(conn, &id, Some(&kept))?;
+                db::contacts::get_contact(conn, &id)?.ok_or_else(|| "The contact went".to_string())
+            })
+            .await
+            .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
+        }
+        // The star: Google's starred group for Google's contacts; in Rave
+        // only for any other book's (CardDAV has no favourite of its own,
+        // and a read-only book's contacts can still be starred).
+        if google && is_favorite != have.is_favorite {
+            google_contacts()?.set_starred(&db_pool_manager, &session.user_hash, &have.id, is_favorite).await.map_err(contact_refusal)?;
+        }
+        contact.is_favorite = is_favorite;
         return save_local(&db_pool_manager, &session.user_hash, contact).await;
     }
     if let (None, Some(book)) = (&existing, body.book_id) {
-        let mut contact = match owner_of(&db_pool_manager, &session.user_hash, Some(book)).await? {
-            Some(BookOwner::Google(_)) => google_contacts()?.create_contact(&db_pool_manager, &session.user_hash, book, &wanted).await.map_err(contact_refusal)?,
-            _ => crate::routes::calendar::caldav_service()?.create_contact(&session.user_hash, book, &wanted).await.map_err(contact_refusal)?,
-        };
-        contact.is_favorite = body.is_favorite;
+        let mut contact = Books::global(&db_pool_manager).create(&session.user_hash, book, &wanted).await.map_err(contact_refusal)?;
+        if is_favorite && matches!(owner_of(&db_pool_manager, &session.user_hash, Some(book)).await?, Some(BookOwner::Google(_))) {
+            google_contacts()?.set_starred(&db_pool_manager, &session.user_hash, &contact.id, true).await.map_err(contact_refusal)?;
+        }
+        contact.is_favorite = is_favorite;
         return save_local(&db_pool_manager, &session.user_hash, contact).await;
     }
 
@@ -319,7 +352,7 @@ pub async fn save_contact(
             name: wanted.name,
             company: wanted.company,
             notes: wanted.notes,
-            is_favorite: body.is_favorite,
+            is_favorite,
             last_contacted: body.last_contacted,
             contact_count: body.contact_count,
             source: body.source,
@@ -341,6 +374,8 @@ pub async fn save_contact(
             photo: existing.as_ref().filter(|c| c.book_id.is_none()).map(|c| c.photo.clone()).unwrap_or_default(),
             birthday: wanted.birthday,
             addresses: wanted.addresses,
+            local_extra: None,
+            person: None,
         };
 
         // The user saved this address: another contact with it gives way
@@ -367,6 +402,36 @@ fn google_contacts() -> Result<crate::contacts::google::GoogleContacts<'static>,
     crate::calendar::google::global()
         .map(|g| crate::contacts::google::GoogleContacts::new(g))
         .ok_or_else(|| AppError::ServiceUnavailable("Google is not set up on this server".to_string()))
+}
+
+#[derive(Deserialize)]
+pub struct FavoriteBody {
+    pub is_favorite: bool,
+}
+
+/// `PUT /api/contacts/{id}/favorite` `{is_favorite}`: only the star (Google's
+/// starred group for Google's contacts, in Rave for any other). Nothing else
+/// of the contact is sent, so a copy in the browser older than the last sync
+/// cannot write old values back to the address book.
+pub async fn favorite_handler(
+    Extension(session): Extension<SessionState>,
+    Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
+    Path(id): Path<String>,
+    Json(body): Json<FavoriteBody>,
+) -> Result<Response, AppError> {
+    let lookup = id.clone();
+    let mut contact = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| db::contacts::get_contact(conn, &lookup))
+        .await
+        .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?
+        .ok_or_else(|| AppError::NotFound("Contact not found".to_string()))?;
+    if contact.is_favorite == body.is_favorite {
+        return Ok(Json(contact).into_response());
+    }
+    if matches!(owner_of(&db_pool_manager, &session.user_hash, contact.book_id).await?, Some(BookOwner::Google(_))) {
+        google_contacts()?.set_starred(&db_pool_manager, &session.user_hash, &id, body.is_favorite).await.map_err(contact_refusal)?;
+    }
+    contact.is_favorite = body.is_favorite;
+    save_local(&db_pool_manager, &session.user_hash, contact).await
 }
 
 /// Store what stays in Rave only (the favourite mark) of a contact the
@@ -564,7 +629,11 @@ pub async fn get_contact_handler(
 ) -> Result<Response, AppError> {
     let contact = db::pool::with_user_db(&db_pool_manager, &session.user_hash, {
         let id = id.clone();
-        move |conn| db::contacts::get_contact(conn, &id)
+        move |conn| {
+            let mut found: Vec<Contact> = db::contacts::get_contact(conn, &id)?.into_iter().collect();
+            crate::contacts::people::annotate(conn, &mut found)?;
+            Ok(found.pop())
+        }
     })
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
@@ -577,12 +646,18 @@ pub async fn get_contact_handler(
 
 /// `GET /api/contacts/photos`: the photo of each address that has one
 /// (senders' photos), `{"photos": {"<address, lower-case>": {"id", "v"}}}`;
-/// an address two contacts share has the first one's.
+/// an address two contacts share has the first one's; every address of
+/// contacts linked as one person has the person's photo.
 pub async fn photos_handler(
     Extension(session): Extension<SessionState>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
 ) -> Result<Response, AppError> {
-    let rows = db::pool::with_user_db(&db_pool_manager, &session.user_hash, db::contacts::photos_by_address)
+    // A person's photo first, for the addresses of all its contacts.
+    let rows = db::pool::with_user_db(&db_pool_manager, &session.user_hash, |conn| {
+        let mut rows = crate::contacts::people::photos_by_address(conn)?;
+        rows.extend(db::contacts::photos_by_address(conn)?);
+        Ok(rows)
+    })
         .await
         .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
     let mut photos = serde_json::Map::new();
@@ -629,11 +704,8 @@ pub async fn delete_contact_handler(
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?
     .and_then(|c| c.book_id);
-    if let Some(book) = linked {
-        match owner_of(&db_pool_manager, &session.user_hash, Some(book)).await? {
-            Some(BookOwner::Google(_)) => google_contacts()?.delete_contact(&db_pool_manager, &session.user_hash, &id).await.map_err(contact_refusal)?,
-            _ => crate::routes::calendar::caldav_service()?.delete_contact(&session.user_hash, &id).await.map_err(contact_refusal)?,
-        }
+    if linked.is_some() {
+        Books::global(&db_pool_manager).delete(&session.user_hash, &id).await.map_err(contact_refusal)?;
         return Ok(Json(serde_json::json!({ "status": "deleted" })).into_response());
     }
     let deleted = db::pool::with_user_db(&db_pool_manager, &session.user_hash, {
@@ -667,7 +739,7 @@ fn vcard_escape(s: &str) -> String {
 /// Serialize a Contact to vCard 3.0 format: its addresses and phone
 /// numbers (a contact without an address has no `EMAIL`; its `FN` is the
 /// name, else the address, the company or the first phone number).
-fn contact_to_vcard(c: &Contact) -> String {
+fn contact_to_vcard(c: &Contact, groups: &[String]) -> String {
     let mut lines = Vec::new();
     lines.push("BEGIN:VCARD".to_string());
     lines.push("VERSION:3.0".to_string());
@@ -701,6 +773,9 @@ fn contact_to_vcard(c: &Contact) -> String {
     if !c.notes.is_empty() {
         lines.push(format!("NOTE:{}", vcard_escape(&c.notes)));
     }
+    if !groups.is_empty() {
+        lines.push(format!("CATEGORIES:{}", groups.iter().map(|g| vcard_escape(g)).collect::<Vec<_>>().join(",")));
+    }
     if let Some(md) = c.birthday.strip_prefix("--") {
         lines.push(format!("BDAY;X-APPLE-OMIT-YEAR=1604:1604-{md}"));
     } else if !c.birthday.is_empty() {
@@ -719,6 +794,33 @@ struct ParsedVCard {
     company: String,
     notes: String,
     phones: Vec<String>,
+    /// `CATEGORIES`: the contact groups it is in.
+    groups: Vec<String>,
+}
+
+/// The values of a list property (`CATEGORIES:a,b\,c`): split at commas
+/// that are not escaped, each unescaped and trimmed, empty ones left out.
+fn vcard_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ',' => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out.into_iter()
+        .map(|v| v.replace("\\n", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\").trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
 /// Parse vCard data (potentially multiple entries) from a string.
@@ -738,6 +840,7 @@ fn parse_vcards(data: &str) -> Vec<ParsedVCard> {
     let mut company = String::new();
     let mut notes = String::new();
     let mut phones: Vec<String> = Vec::new();
+    let mut groups: Vec<String> = Vec::new();
     let mut group = false;
     // The name in N ("First Last"), apart from FN.
     let mut n_name = String::new();
@@ -753,6 +856,7 @@ fn parse_vcards(data: &str) -> Vec<ParsedVCard> {
             company.clear();
             notes.clear();
             phones.clear();
+            groups.clear();
             group = false;
             continue;
         }
@@ -778,6 +882,7 @@ fn parse_vcards(data: &str) -> Vec<ParsedVCard> {
                     company: company.clone(),
                     notes: notes.clone(),
                     phones: std::mem::take(&mut phones),
+                    groups: std::mem::take(&mut groups),
                 });
             }
             in_vcard = false;
@@ -805,6 +910,15 @@ fn parse_vcards(data: &str) -> Vec<ParsedVCard> {
         } else {
             continue;
         };
+
+        if field_name == "CATEGORIES" {
+            for g in vcard_list(&value) {
+                if !groups.iter().any(|x: &String| x.eq_ignore_ascii_case(&g)) {
+                    groups.push(g);
+                }
+            }
+            continue;
+        }
 
         // Unescape vCard values
         let value = value
@@ -853,22 +967,53 @@ fn parse_vcards(data: &str) -> Vec<ParsedVCard> {
     results
 }
 
-/// `GET /api/contacts/export`
+/// Query parameters for `GET /api/contacts/export`.
+#[derive(Deserialize)]
+pub struct ExportParams {
+    /// `csv`: Google's CSV layout; else vCard.
+    #[serde(default)]
+    pub format: String,
+    /// Only the members of this contact group.
+    pub group: Option<String>,
+}
+
+/// `GET /api/contacts/export[?format=csv][&group=<id>]`
 ///
-/// Export all contacts as a .vcf file download.
+/// Export all contacts, or a group's, as a .vcf file download (their
+/// groups as `CATEGORIES`), or as a CSV file in Google's layout (groups as
+/// `Labels`) with `format=csv`.
 pub async fn export_contacts_handler(
     Extension(session): Extension<SessionState>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
+    Query(params): Query<ExportParams>,
 ) -> Result<Response, AppError> {
-    let contacts = db::pool::with_user_db(&db_pool_manager, &session.user_hash, |conn| {
-        db::contacts::list_contacts(conn, None, 10000, 0)
+    let group = params.group.filter(|g| !g.is_empty());
+    let (contacts, mut groups) = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
+        let contacts = match &group {
+            Some(g) => db::contact_groups::list_group_members(conn, g)?,
+            None => db::contacts::list_contacts(conn, None, 10000, 0)?,
+        };
+        Ok::<_, String>((contacts, db::contact_groups::group_names_by_contact(conn)?))
     })
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
+    if params.format.eq_ignore_ascii_case("csv") {
+        let rows: Vec<(Contact, Vec<String>)> = contacts.into_iter().map(|c| {
+            let g = groups.remove(&c.id).unwrap_or_default();
+            (c, g)
+        }).collect();
+        let body = crate::contacts::csv::write_google(&rows).map_err(|e| AppError::InternalError(format!("CSV error: {e}")))?;
+        return Ok(Response::builder()
+            .header("content-type", "text/csv; charset=utf-8")
+            .header("content-disposition", "attachment; filename=\"contacts.csv\"")
+            .body(axum::body::Body::from(body))
+            .unwrap());
+    }
+
     let vcf: String = contacts
         .iter()
-        .map(contact_to_vcard)
+        .map(|c| contact_to_vcard(c, groups.get(&c.id).map(Vec::as_slice).unwrap_or_default()))
         .collect::<Vec<_>>()
         .join("\r\n");
 
@@ -892,14 +1037,18 @@ pub async fn export_single_contact_handler(
 ) -> Result<Response, AppError> {
     let contact = db::pool::with_user_db(&db_pool_manager, &session.user_hash, {
         let id = id.clone();
-        move |conn| db::contacts::get_contact(conn, &id)
+        move |conn| {
+            let Some(c) = db::contacts::get_contact(conn, &id)? else { return Ok(None) };
+            let groups: Vec<String> = db::contact_groups::list_contact_groups(conn, &id)?.into_iter().map(|g| g.name).collect();
+            Ok::<_, String>(Some((c, groups)))
+        }
     })
     .await
     .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
 
     match contact {
-        Some(c) => {
-            let vcf = contact_to_vcard(&c);
+        Some((c, groups)) => {
+            let vcf = contact_to_vcard(&c, &groups);
             // Strip ASCII control characters (U+0000-U+001F and U+007F) from
             // the contact name before using it in the Content-Disposition
             // filename. HeaderValue::from_str routes through is_valid
@@ -988,12 +1137,14 @@ fn import_match(conn: &rusqlite::Connection, entry: &ParsedVCard) -> Result<Opti
 /// Import a .vcf file's cards. A card with an address updates the contact
 /// with it (only fields it lacks); a card without one (a phone number, a name
 /// or a company) updates a contact without an address with the same name and
-/// a shared phone number, else it is a new contact.
+/// a shared phone number, else it is a new contact. Its `CATEGORIES` put
+/// the contact in those groups (made when there is none of the name).
 fn import_vcards(conn: &rusqlite::Connection, vcf: &str) -> Result<ImportCounts, String> {
     let now: String = conn
         .query_row("SELECT datetime('now')", [], |row| row.get(0))
         .map_err(|e| format!("Database error: {e}"))?;
     let mut counts = ImportCounts { created: 0, updated: 0, skipped: 0 };
+    let mut groups = GroupsByName::load(conn)?;
     for entry in &parse_vcards(vcf) {
         match import_match(conn, entry)? {
             Some(mut c) => {
@@ -1015,9 +1166,12 @@ fn import_vcards(conn: &rusqlite::Connection, vcf: &str) -> Result<ImportCounts,
                     c.phones = entry.phones.iter().map(|p| Entry::from(p.as_str())).collect();
                     changed = true;
                 }
+                let joined = groups.join(conn, &c.id, &entry.groups)?;
                 if changed {
                     c.updated_at = now.clone();
                     db::contacts::upsert_contact(conn, &c)?;
+                    counts.updated += 1;
+                } else if joined {
                     counts.updated += 1;
                 } else {
                     counts.skipped += 1;
@@ -1037,6 +1191,7 @@ fn import_vcards(conn: &rusqlite::Connection, vcf: &str) -> Result<ImportCounts,
                     ..Contact::default()
                 };
                 db::contacts::upsert_contact(conn, &contact)?;
+                groups.join(conn, &contact.id, &entry.groups)?;
                 counts.created += 1;
             }
         }
@@ -1044,33 +1199,168 @@ fn import_vcards(conn: &rusqlite::Connection, vcf: &str) -> Result<ImportCounts,
     Ok(counts)
 }
 
+/// Contact groups by name (any case), as an import puts contacts in them:
+/// a group is made the first time a name is not one yet.
+struct GroupsByName(std::collections::HashMap<String, String>);
+
+impl GroupsByName {
+    fn load(conn: &rusqlite::Connection) -> Result<Self, String> {
+        Ok(GroupsByName(db::contact_groups::list_groups(conn)?.into_iter().map(|g| (g.name.to_lowercase(), g.id)).collect()))
+    }
+
+    /// Put a contact in the named groups; whether it was not in one of them before.
+    fn join(&mut self, conn: &rusqlite::Connection, contact_id: &str, names: &[String]) -> Result<bool, String> {
+        let mut added = false;
+        for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            let id = match self.0.get(&name.to_lowercase()) {
+                Some(id) => id.clone(),
+                None => {
+                    let id = Uuid::new_v4().to_string();
+                    db::contact_groups::create_group(conn, &id, name)?;
+                    self.0.insert(name.to_lowercase(), id.clone());
+                    id
+                }
+            };
+            added |= db::contact_groups::add_member(conn, &id, contact_id)?;
+        }
+        Ok(added)
+    }
+}
+
+/// Import the rows of a CSV file (see [`crate::contacts::csv`]): each as a
+/// card ([`import_card`]: matched as the vCard import matches, a contact
+/// already here only gets what it lacks), put in its groups (`Labels`,
+/// `Categories`); a new one starred when Google's `* starred` says so. All
+/// or nothing.
+fn import_csv(conn: &rusqlite::Connection, rows: Vec<crate::contacts::csv::CsvContact>) -> Result<ImportCounts, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| format!("Database error: {e}"))?;
+    let now: String = tx.query_row("SELECT datetime('now')", [], |row| row.get(0)).map_err(|e| format!("Database error: {e}"))?;
+    let mut counts = ImportCounts { created: 0, updated: 0, skipped: 0 };
+    let mut groups = GroupsByName::load(&tx)?;
+    for row in rows {
+        let (mut outcome, id) = import_card(&tx, row.fields, &now)?;
+        if let Some(id) = id {
+            if groups.join(&tx, &id, &row.groups)? && outcome == Outcome::Skipped {
+                outcome = Outcome::Updated;
+            }
+            if row.starred && outcome == Outcome::Created {
+                tx.execute("UPDATE contacts SET is_favorite = 1 WHERE id = ?1", [&id]).map_err(|e| format!("Database error: {e}"))?;
+            }
+        }
+        counts.count(outcome);
+    }
+    tx.commit().map_err(|e| format!("Database error: {e}"))?;
+    Ok(counts)
+}
+
+/// What `POST /api/contacts/import` answers for a CSV file whose layout
+/// Rave does not know: its columns, the first rows and the columns Rave
+/// would read (the mapping step starts from them). Nothing is imported;
+/// the file is sent again with the chosen `mapping`.
+#[derive(Serialize)]
+pub struct CsvMappingNeeded {
+    pub needs_mapping: bool,
+    pub columns: Vec<String>,
+    pub preview: Vec<Vec<String>>,
+    pub rows: usize,
+    pub suggested: crate::contacts::csv::Mapping,
+}
+
+fn import_invalid(msg: &str) -> AppError {
+    AppError::BadRequest(msg.to_string()).with_code(crate::error::codes::CONTACTS_IMPORT_INVALID)
+}
+
+/// Whether an upload is a CSV file: by its name or type, else by not being
+/// a vCard.
+fn is_csv(filename: &str, content_type: &str, data: &[u8]) -> bool {
+    let name = filename.to_ascii_lowercase();
+    if name.ends_with(".csv") || name.ends_with(".tsv") {
+        return true;
+    }
+    if name.ends_with(".vcf") || name.ends_with(".vcard") {
+        return false;
+    }
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("csv") || ct.contains("tab-separated") {
+        return true;
+    }
+    let text = crate::contacts::csv::decode(&data[..data.len().min(4096)]);
+    !text.trim_start().to_ascii_uppercase().starts_with("BEGIN:VCARD")
+}
+
 /// `POST /api/contacts/import`
 ///
-/// Import contacts from an uploaded .vcf file (multipart form data).
+/// Import contacts from an uploaded .vcf or .csv file (multipart form data:
+/// the file, and for a CSV file of a layout Rave does not know, `mapping`:
+/// a [`crate::contacts::csv::Mapping`] as JSON). → `{created, updated,
+/// skipped}`, or [`CsvMappingNeeded`] for a CSV file that needs a mapping.
 pub async fn import_contacts_handler(
     Extension(session): Extension<SessionState>,
     Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
     mut multipart: Multipart,
 ) -> Result<Response, AppError> {
-    // Read the uploaded file content
-    let mut vcf_content = String::new();
-    if let Some(field) = multipart
+    let mut file: Option<(String, String, Vec<u8>)> = None;
+    let mut mapping: Option<crate::contacts::csv::Mapping> = None;
+    while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::BadRequest(format!("Invalid multipart data: {e}")))?
     {
+        let is_mapping = field.name() == Some("mapping");
+        let filename = field.file_name().unwrap_or_default().to_string();
+        let content_type = field.content_type().unwrap_or_default().to_string();
         let data = field
             .bytes()
             .await
             .map_err(|e| AppError::BadRequest(format!("Failed to read field: {e}")))?;
-        vcf_content =
-            String::from_utf8(data.to_vec()).map_err(|_| AppError::BadRequest("Invalid UTF-8 in vCard file".to_string()).with_code(crate::error::codes::CONTACTS_IMPORT_INVALID))?;
+        if is_mapping {
+            mapping = Some(serde_json::from_slice(&data).map_err(|_| import_invalid("Invalid column mapping"))?);
+        } else if file.is_none() {
+            file = Some((filename, content_type, data.to_vec()));
+        }
     }
 
-    if vcf_content.is_empty() {
-        return Err(AppError::BadRequest("No file uploaded".to_string()).with_code(crate::error::codes::CONTACTS_IMPORT_INVALID));
+    let Some((filename, content_type, data)) = file.filter(|f| !f.2.is_empty()) else {
+        return Err(import_invalid("No file uploaded"));
+    };
+
+    if is_csv(&filename, &content_type, &data) {
+        let rows = crate::contacts::csv::read(&data).map_err(|e| import_invalid(&e))?;
+        let Some(header) = rows.first() else {
+            return Err(import_invalid("No contacts in the file"));
+        };
+        let contacts = match &mapping {
+            Some(m) => crate::contacts::csv::contacts_mapped(&rows, m),
+            None => {
+                let detected = crate::contacts::csv::detect(header);
+                if detected.layout.is_none() {
+                    let width = rows.iter().take(crate::contacts::csv::PREVIEW_ROWS + 1).map(Vec::len).max().unwrap_or(0);
+                    let pad = |r: &Vec<String>| {
+                        let mut r = r.clone();
+                        r.resize(width, String::new());
+                        r
+                    };
+                    let mut suggested = detected.suggested();
+                    suggested.columns.resize(width, crate::contacts::csv::Field::Ignore);
+                    return Ok(Json(CsvMappingNeeded {
+                        needs_mapping: true,
+                        columns: pad(header),
+                        preview: rows.iter().skip(1).take(crate::contacts::csv::PREVIEW_ROWS).map(pad).collect(),
+                        rows: rows.len() - 1,
+                        suggested,
+                    })
+                    .into_response());
+                }
+                crate::contacts::csv::contacts(&rows)
+            }
+        };
+        let ImportCounts { created, updated, skipped } = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| import_csv(conn, contacts))
+            .await
+            .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
+        return Ok(Json(ImportResponse { created, updated, skipped }).into_response());
     }
 
+    let vcf_content = String::from_utf8(data).map_err(|_| import_invalid("Invalid UTF-8 in vCard file"))?;
     let ImportCounts { created, updated, skipped } = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| {
         import_vcards(conn, &vcf_content)
     })
@@ -1083,6 +1373,267 @@ pub async fn import_contacts_handler(
         skipped,
     })
     .into_response())
+}
+
+/// Most cards one `POST /api/contacts/import-cards` takes (the share
+/// preview reads at most this many, `MAX_SHARED_CARDS` in the web app).
+pub const MAX_IMPORT_CARDS: usize = 500;
+
+/// `POST /api/contacts/import-cards` body: the cards the user saw and chose
+/// (shared to Rave, read in the browser), each as the contact form sends one.
+#[derive(Deserialize)]
+pub struct ImportCardsBody {
+    pub cards: Vec<CreateContactBody>,
+}
+
+/// `POST /api/contacts/import-cards`: add chosen cards to Rave's own
+/// contacts with everything they hold (all addresses and phone numbers with
+/// their kinds, birthday, postal addresses). A card that is a contact here
+/// already (as the vCard import matches them) only fills in what that
+/// contact lacks; one of an address book is left alone. → `{created,
+/// updated, skipped}`.
+pub async fn import_cards_handler(
+    Extension(session): Extension<SessionState>,
+    Extension(db_pool_manager): Extension<Arc<db::pool::DbPoolManager>>,
+    Json(body): Json<ImportCardsBody>,
+) -> Result<Response, AppError> {
+    if body.cards.len() > MAX_IMPORT_CARDS {
+        return Err(AppError::BadRequest(format!("At most {MAX_IMPORT_CARDS} cards at once")).with_code(crate::error::codes::CONTACTS_IMPORT_INVALID));
+    }
+    let cards: Vec<Fields> = body.cards.into_iter().map(card_fields).collect();
+    let ImportCounts { created, updated, skipped } = db::pool::with_user_db(&db_pool_manager, &session.user_hash, move |conn| import_cards(conn, cards))
+        .await
+        .map_err(|e| AppError::InternalError(format!("Database error: {e}")))?;
+    Ok(Json(ImportResponse { created, updated, skipped }).into_response())
+}
+
+/// A card as the import keeps it: cleaned, and no address with a line break
+/// or other control character (it would end a vCard line), the ones after
+/// the first only when plausible.
+fn card_fields(b: CreateContactBody) -> Fields {
+    let mut f = Fields {
+        name: b.name,
+        emails: std::iter::once(Entry { value: b.email, kind: b.email_kind }).chain(b.emails).collect(),
+        phones: b.phones,
+        company: b.company,
+        notes: b.notes,
+        birthday: b.birthday,
+        addresses: b.addresses,
+    }
+    .cleaned();
+    let mut i = 0;
+    f.emails.retain(|e| {
+        let ok = !e.value.chars().any(char::is_control) && (i == 0 || db::contacts::is_plausible_address(&e.value));
+        i += 1;
+        ok
+    });
+    f.phones.retain(|p| !p.value.chars().any(char::is_control));
+    f
+}
+
+/// What importing one card did, and the contact it is (none when skipped
+/// as blank).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Outcome {
+    Created,
+    Updated,
+    Skipped,
+}
+
+impl ImportCounts {
+    fn count(&mut self, o: Outcome) {
+        match o {
+            Outcome::Created => self.created += 1,
+            Outcome::Updated => self.updated += 1,
+            Outcome::Skipped => self.skipped += 1,
+        }
+    }
+}
+
+/// Import cards read in the browser (see [`import_cards_handler`]).
+fn import_cards(conn: &rusqlite::Connection, cards: Vec<Fields>) -> Result<ImportCounts, String> {
+    let now: String = conn.query_row("SELECT datetime('now')", [], |row| row.get(0)).map_err(|e| format!("Database error: {e}"))?;
+    let mut counts = ImportCounts { created: 0, updated: 0, skipped: 0 };
+    for f in cards {
+        counts.count(import_card(conn, f, &now)?.0);
+    }
+    Ok(counts)
+}
+
+/// Import one card with everything it holds: a contact already here (as
+/// the vCard import matches them) only gets what it lacks; one of an
+/// address book is left alone. → what it did and the contact's id.
+fn import_card(conn: &rusqlite::Connection, f: Fields, now: &str) -> Result<(Outcome, Option<String>), String> {
+    if f.is_blank() {
+        return Ok((Outcome::Skipped, None));
+    }
+    let probe = ParsedVCard {
+        name: f.name.clone(),
+        email: f.emails.first().map(|e| e.value.clone()).unwrap_or_default(),
+        company: f.company.clone(),
+        notes: f.notes.clone(),
+        phones: f.phones.iter().map(|p| p.value.clone()).collect(),
+        groups: Vec::new(),
+    };
+    let mut emails = f.emails.into_iter();
+    let main = emails.next();
+    let extra: Vec<Entry> = emails.collect();
+    Ok(match import_match(conn, &probe)? {
+        // An address book's contact changes only through its book.
+        Some(c) if c.book_id.is_some() => (Outcome::Skipped, Some(c.id)),
+        Some(mut c) => {
+            // Only what the contact lacks, never over what is there.
+            let mut changed = false;
+            let mut fill = |have: &mut String, new: &String| {
+                if have.is_empty() && !new.is_empty() {
+                    *have = new.clone();
+                    changed = true;
+                }
+            };
+            fill(&mut c.name, &f.name);
+            fill(&mut c.company, &f.company);
+            fill(&mut c.notes, &f.notes);
+            fill(&mut c.birthday, &f.birthday);
+            if c.phones.is_empty() && !f.phones.is_empty() {
+                c.phones = f.phones;
+                changed = true;
+            }
+            if c.addresses.is_empty() && !f.addresses.is_empty() {
+                c.addresses = f.addresses;
+                changed = true;
+            }
+            if c.emails.is_empty() && !extra.is_empty() {
+                let main = c.email.to_lowercase();
+                c.emails = extra.into_iter().filter(|e| e.value.to_lowercase() != main).collect();
+                changed |= !c.emails.is_empty();
+            }
+            if changed {
+                c.updated_at = now.to_string();
+                db::contacts::upsert_contact(conn, &c)?;
+                (Outcome::Updated, Some(c.id))
+            } else {
+                (Outcome::Skipped, Some(c.id))
+            }
+        }
+        None => {
+            let (email, email_kind) = main.map(|e| (e.value, e.kind)).unwrap_or_default();
+            let contact = Contact {
+                id: Uuid::new_v4().to_string(),
+                email,
+                email_kind,
+                emails: extra,
+                name: f.name,
+                company: f.company,
+                notes: f.notes,
+                phones: f.phones,
+                birthday: f.birthday,
+                addresses: f.addresses,
+                source: "imported".to_string(),
+                created_at: now.to_string(),
+                updated_at: now.to_string(),
+                ..Contact::default()
+            };
+            db::contacts::upsert_contact(conn, &contact)?;
+            (Outcome::Created, Some(contact.id))
+        }
+    })
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::{get, post, put, delete};
+
+    Routes::new()
+        .route(
+            "/contacts",
+            get(list_contacts_handler).post(create_contact_handler),
+        )
+        .demo_capped(Method::POST, Demo::Write, "contacts", 200)
+        .route("/contacts/export", get(export_contacts_handler))
+        .route("/contacts/books", get(books_handler))
+        .route("/contacts/google/{account}", put(set_google_handler))
+        .route("/contacts/google/{account}/summary", delete(dismiss_google_summary_handler))
+        .route("/contacts/photos", get(photos_handler))
+        .route("/contacts/{id}/photo", get(photo_handler))
+        .route("/contacts/{id}/favorite", put(favorite_handler))
+        .demo(Method::PUT, Demo::Write)
+        .route("/contacts/import", post(import_contacts_handler))
+        .route("/contacts/import-cards", post(import_cards_handler))
+        .route(
+            "/contacts/autocomplete/all",
+            get(autocomplete_all_handler),
+        )
+        .route(
+            "/contacts/autocomplete",
+            get(autocomplete_handler),
+        )
+        .route(
+            "/contacts/{id}",
+            get(get_contact_handler).delete(delete_contact_handler),
+        )
+        .demo(Method::DELETE, Demo::Write)
+        .route(
+            "/contacts/{id}/export",
+            get(export_single_contact_handler),
+        )
+        .authed()
+}
+
+#[cfg(test)]
+mod import_cards_tests {
+    use super::*;
+
+    fn card(json: serde_json::Value) -> Fields {
+        card_fields(serde_json::from_value(json).unwrap())
+    }
+
+    #[test]
+    fn every_field_of_the_chosen_cards_is_kept() {
+        let conn = crate::db::pool::open_test_db();
+        let cards = vec![
+            card(serde_json::json!({
+                "name": "Åsa Ångström",
+                "email": "asa@example.com",
+                "email_kind": { "types": ["home"] },
+                "emails": [{ "value": "asa@work.example.org", "types": ["work"] }, { "value": "not an address" }],
+                "phones": [{ "value": "+46700000001", "types": ["cell"] }],
+                "birthday": "1990-04-01",
+                "addresses": [{ "types": ["home"], "street": "Storgatan 1", "city": "Göteborg", "region": "", "postal_code": "411 01", "country": "Sverige" }],
+            })),
+            card(serde_json::json!({ "name": "  " })),
+        ];
+        assert_eq!(import_cards(&conn, cards).unwrap(), ImportCounts { created: 1, updated: 0, skipped: 1 });
+        let c = db::contacts::get_contact_by_email(&conn, "asa@example.com").unwrap().unwrap();
+        assert_eq!(c.name, "Åsa Ångström");
+        assert_eq!(c.email_kind.types, vec!["home"]);
+        assert_eq!(c.emails.iter().map(|e| e.value.as_str()).collect::<Vec<_>>(), vec!["asa@work.example.org"]);
+        assert_eq!(c.emails[0].kind.types, vec!["work"]);
+        assert_eq!(c.phones[0].kind.types, vec!["cell"]);
+        assert_eq!(c.birthday, "1990-04-01");
+        assert_eq!(c.addresses[0].city, "Göteborg");
+        assert_eq!(c.source, "imported");
+    }
+
+    #[test]
+    fn a_contact_already_here_only_gets_what_it_lacks() {
+        let conn = crate::db::pool::open_test_db();
+        let have = Contact {
+            id: "c1".into(),
+            email: "bob@example.org".into(),
+            name: "Bob".into(),
+            notes: "mine".into(),
+            ..Contact::default()
+        };
+        db::contacts::upsert_contact(&conn, &have).unwrap();
+        let again = || card(serde_json::json!({ "name": "Robert", "email": "bob@example.org", "notes": "theirs", "birthday": "--05-06" }));
+        assert_eq!(import_cards(&conn, vec![again()]).unwrap(), ImportCounts { created: 0, updated: 1, skipped: 0 });
+        let c = db::contacts::get_contact(&conn, "c1").unwrap().unwrap();
+        assert_eq!((c.name.as_str(), c.notes.as_str(), c.birthday.as_str()), ("Bob", "mine", "--05-06"));
+        assert_eq!(import_cards(&conn, vec![again()]).unwrap(), ImportCounts { created: 0, updated: 0, skipped: 1 });
+    }
 }
 
 #[cfg(test)]
@@ -1113,10 +1664,10 @@ mod vcard_tests {
 
         // Exported with its phone and without an address; read back the same.
         let plumber = db::contacts::get_contact(&conn, &plumber.id).unwrap().unwrap();
-        let out = contact_to_vcard(&plumber);
+        let out = contact_to_vcard(&plumber, &[]);
         assert!(out.contains("FN:The Plumber\r\n") && out.contains("TEL:+46 8 555 12\r\n") && !out.contains("EMAIL"), "{out}");
         let company = all.iter().find(|c| c.company == "Rör AB").unwrap();
-        assert!(contact_to_vcard(company).contains("FN:Rör AB\r\n"));
+        assert!(contact_to_vcard(company, &[]).contains("FN:Rör AB\r\n"));
         let back = parse_vcards(&out);
         assert_eq!((back[0].name.as_str(), back[0].email.as_str(), back[0].phones.as_slice()), ("The Plumber", "", &["+46 8 555 12".to_string()][..]));
     }
@@ -1135,7 +1686,7 @@ mod vcard_tests {
         assert!(all.iter().filter(|c| c.company == "Rör AB").all(|c| c.name.is_empty()), "the company in FN is no name");
 
         // Exported and imported again: the same contacts, still without names.
-        let out: String = all.iter().map(contact_to_vcard).collect::<Vec<_>>().join("\r\n");
+        let out: String = all.iter().map(|c| contact_to_vcard(c, &[])).collect::<Vec<_>>().join("\r\n");
         assert!(out.contains("FN:+46 8 555\r\nN:;;;;\r\n"), "{out}");
         assert_eq!(import_vcards(&conn, &out).unwrap(), ImportCounts { created: 0, updated: 0, skipped: 5 });
         let back = parse_vcards(&out);
@@ -1150,7 +1701,7 @@ mod vcard_tests {
             notes: "one\r\ntwo\rthree".into(),
             ..Contact::default()
         };
-        let out = contact_to_vcard(&c);
+        let out = contact_to_vcard(&c, &[]);
         assert!(!out.contains("X-EVIL:1\r\n") && !out.contains("b@example.com"), "{out}");
         assert!(out.contains("EMAIL:c\\;d@example.com\r\n") && out.contains("NOTE:one\\ntwo\\nthree\r\n"), "{out}");
         assert_eq!(out.matches("\r\n").count() + 1, out.lines().count());
@@ -1158,14 +1709,14 @@ mod vcard_tests {
 
     #[test]
     fn reads_grouped_properties_as_written_by_thunderbird() {
-        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:3382 Danske Bocenter\r\nN:Bocenter;3382;Danske;;\r\nITEM1.EMAIL;TYPE=INTERNET:danske.bocenter@danskebank.se\r\nITEM1.X-ABLABEL:\r\nEND:VCARD\r\n\
-                   BEGIN:VCARD\r\nVERSION:3.0\r\nITEM1.EMAIL;TYPE=INTERNET:1228358372@qq.com\r\nEND:VCARD\r\n\
+        let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:1234 Example Branch\r\nN:Branch;1234;Example;;\r\nITEM1.EMAIL;TYPE=INTERNET:branch.office@bank.example\r\nITEM1.X-ABLABEL:\r\nEND:VCARD\r\n\
+                   BEGIN:VCARD\r\nVERSION:3.0\r\nITEM1.EMAIL;TYPE=INTERNET:1234567890@mail.example\r\nEND:VCARD\r\n\
                    BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Plain\r\nEMAIL:plain@example.com\r\nEND:VCARD\r\n";
         let cards = parse_vcards(vcf);
         assert_eq!(cards.len(), 3);
-        assert_eq!(cards[0].name, "3382 Danske Bocenter");
-        assert_eq!(cards[0].email, "danske.bocenter@danskebank.se");
-        assert_eq!(cards[1].email, "1228358372@qq.com");
+        assert_eq!(cards[0].name, "1234 Example Branch");
+        assert_eq!(cards[0].email, "branch.office@bank.example");
+        assert_eq!(cards[1].email, "1234567890@mail.example");
         assert_eq!(cards[1].name, "");
         assert_eq!(cards[2].email, "plain@example.com");
     }

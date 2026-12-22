@@ -1,28 +1,17 @@
 "use client";
 
 import { useState } from "react";
-import dynamic from "next/dynamic";
 import { Check, Loader2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useCreateIdentity, useDeleteIdentity, useUpdateIdentity } from "@/hooks/useIdentities";
 import { errorMessage } from "@/lib/apiErrors";
-import { sanitizeHtml } from "@/lib/sanitize";
+import { sanitizeSignatureHtml } from "@/lib/sanitize";
 import { useTranslations } from "@/lib/i18n";
 import type { Identity } from "@/types/identity";
 import { CheckRow, fieldLabelClass, inputClass } from "./SettingsUi";
-
-const RichTextEditor = dynamic(() => import("@/components/mail/RichTextEditor").then((mod) => mod.RichTextEditor), {
-  ssr: false,
-});
-
-const handleSignatureImageUpload = async (file: File): Promise<string | null> =>
-  new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
-  });
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
+import { SignatureEditor } from "./SignatureEditor";
 
 export interface IdentityFormData {
   email: string;
@@ -151,22 +140,14 @@ export function IdentityForm({
         </div>
       </div>
       <div>
-        <span className={fieldLabelClass}>{t("signature")}</span>
-        <div className="rounded-md border border-border bg-background">
-          <RichTextEditor
-            content={form.signature_html}
-            onChange={(html) => set({ signature_html: html })}
-            onImageUpload={handleSignatureImageUpload}
-            placeholder={t("signaturePlaceholder")}
-            compact
-          />
-        </div>
+        <SignatureEditor value={form.signature_html} onChange={(html) => set({ signature_html: html })} />
         {form.signature_html && (
           <div className="mt-2">
             <span className={fieldLabelClass}>{t("preview")}</span>
             <div
-              className="prose prose-sm max-w-none rounded-md border border-border bg-background px-3 py-2 text-xs dark:prose-invert"
-              dangerouslySetInnerHTML={{ __html: sanitizeHtml(form.signature_html) }}
+              className="mail-rich email-signature prose prose-sm max-w-none overflow-x-auto rounded-md border border-border bg-background px-3 py-2 text-xs dark:prose-invert"
+              data-testid="signature-preview"
+              dangerouslySetInnerHTML={{ __html: sanitizeSignatureHtml(form.signature_html) }}
             />
           </div>
         )}
@@ -213,7 +194,7 @@ export function useSaveIdentity() {
     const body = {
       email: data.email.trim(),
       display_name: data.display_name,
-      signature_html: data.signature_html,
+      signature_html: sanitizeSignatureHtml(data.signature_html),
       is_default: data.is_default,
       reply_to: data.reply_to.trim(),
     };
@@ -250,13 +231,14 @@ export function useSaveIdentity() {
  */
 export function useDeleteAddress() {
   const t = useTranslations("settings.identities");
+  const tc = useTranslations("common");
   const remove = useDeleteIdentity();
-  const del = (identity: Identity, done?: () => void) => {
+  const del = async (identity: Identity, done?: () => void) => {
     if (identity.is_default) {
       toast.error(t("cannotDeleteDefault"));
       return;
     }
-    if (!window.confirm(t("confirmDelete", { email: identity.email }))) return;
+    if (!(await confirmDialog({ message: t("confirmDelete", { email: identity.email }), confirmLabel: tc("delete"), destructive: true }))) return;
     remove.mutate(identity.id, {
       onSuccess: () => {
         toast.success(t("deleted"));

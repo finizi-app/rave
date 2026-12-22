@@ -443,3 +443,39 @@ async fn a_server_out_of_reach_shows_on_the_tasks_too() {
     assert_eq!(v.error.as_deref(), Some(codes::CONNECT));
     assert_eq!((v.tasks.status.as_deref(), v.tasks.error.as_deref()), (Some("error"), Some(codes::CONNECT)), "not ok from the sync before");
 }
+
+#[tokio::test]
+async fn a_board_move_writes_status_and_column_to_the_server_and_follows_other_apps() {
+    use crate::tasks::board::{self, Spot};
+    let (base, fake) = serve(with_tasks()).await;
+    let f = fixture();
+    let id = on(&f, &base).await;
+    let b = backends(&f);
+    let milk = titled(&all(&f).await, "Buy milk").clone();
+    let list = milk.list_id;
+    let cols = vec![
+        board::ColumnInput { id: Some("todo".into()), name: String::new(), role: Some("todo".into()) },
+        board::ColumnInput { id: Some("review".into()), name: "Review".into(), role: None },
+        board::ColumnInput { id: Some("done".into()), name: String::new(), role: Some("done".into()) },
+    ];
+    let layout = board::with_columns(None, &cols).unwrap();
+    db::pool::with_user_db(&f.pool, USER, move |c| board::save_layout(c, list, &layout)).await.unwrap();
+
+    let v = board::move_card(&b, &f.pool, USER, &milk.id, "review", Spot::default()).await.unwrap();
+    assert_eq!(v.cards.iter().find(|c| c.task.id == milk.id).unwrap().column, "review");
+    {
+        let st = fake.lock().unwrap();
+        let data = &st.cals["tasks"].objects["milk.ics"].data;
+        for kept in ["X-RAVE-COLUMN:review", "X-OTHER-APP:keep me", "CATEGORIES:Shop", "DUE;VALUE=DATE:20270310", "SUMMARY:Buy milk"] {
+            assert!(data.contains(kept), "{kept}: {data}");
+        }
+        assert_eq!(st.writes.last().unwrap().2.as_deref(), Some("\"1\""), "If-Match as any write");
+    }
+    // Another app ticks it off (keeping the X- property): the card goes to Done at the next sync.
+    let theirs = fake.lock().unwrap().cals["tasks"].objects["milk.ics"].data.replace("SUMMARY:Buy milk", "SUMMARY:Buy milk\r\nSTATUS:COMPLETED");
+    fake.lock().unwrap().put("tasks", "milk.ics", &theirs);
+    f.sync(id).await.unwrap();
+    let v = db::pool::with_user_db(&f.pool, USER, move |c| board::load(c, list)).await.unwrap().unwrap();
+    let card = v.cards.iter().find(|c| c.task.title == "Buy milk").unwrap();
+    assert_eq!((card.column.as_str(), card.task.completed), ("done", true));
+}

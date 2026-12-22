@@ -14,21 +14,32 @@ export const VOICE_TYPE = "org.matrix.msc3245.voice";
 /** Longest side of a thumbnail made here. */
 const THUMB_SIDE = 800;
 
+/** `frame`: a video's poster: its own thumbnail, else a frame the server takes (capability `video_thumbs`). */
+type MediaOpts = { thumbnail?: boolean; frame?: boolean; download?: boolean; preview?: number; name?: string };
+
 /** The URL of a message's file, its thumbnail, or a download of it. */
-export function chatMediaUrl(
-  room: string,
-  eventId: string,
-  opts: { thumbnail?: boolean; download?: boolean; preview?: number; name?: string } = {},
-): string {
+export function chatMediaUrl(room: string, eventId: string, opts: MediaOpts = {}): string {
+  return apiLinkUrl(chatMediaPath(room, eventId, opts));
+}
+
+/** A video message's file converted to H.264 by the server, for when the browser cannot play it (capability `video_transcode`). */
+export function chatVideoUrl(room: string, eventId: string): string {
+  return apiLinkUrl(`/chat/rooms/${encodeURIComponent(room)}/media/${encodeURIComponent(eventId)}/video.mp4`);
+}
+
+/** The API path of a message's file, its thumbnail, or a download of it (no account). */
+export function chatMediaPath(room: string, eventId: string, opts: MediaOpts = {}): string {
   const q =
     opts.preview !== undefined
       ? `?preview=${opts.preview}`
-      : opts.thumbnail
-        ? "?thumbnail=1"
-        : opts.download
-          ? `?download=1${opts.name ? `&name=${encodeURIComponent(opts.name)}` : ""}`
-          : "";
-  return apiLinkUrl(`/chat/rooms/${encodeURIComponent(room)}/media/${encodeURIComponent(eventId)}${q}`);
+      : opts.frame
+        ? "?thumbnail=frame"
+        : opts.thumbnail
+          ? "?thumbnail=1"
+          : opts.download
+            ? `?download=1${opts.name ? `&name=${encodeURIComponent(opts.name)}` : ""}`
+            : "";
+  return `/chat/rooms/${encodeURIComponent(room)}/media/${encodeURIComponent(eventId)}${q}`;
 }
 
 /** The message type a file goes as (the server's SDK picks the same). */
@@ -209,6 +220,34 @@ export function fitBox(width: number | null | undefined, height: number | null |
   if (!width || !height || width <= 0 || height <= 0) return null;
   const scale = Math.min(1, max / Math.max(width, height));
   return { width: Math.max(48, Math.round(width * scale)), height: Math.max(48, Math.round(height * scale)) };
+}
+
+/**
+ * A chat video's box before it plays, at most `max` px on the long side: from the sender's size
+ * (`info.w`/`info.h`) or its thumbnail's, else from `ratio` (width over height, e.g. the poster's).
+ * A phone video's size is sometimes given as stored (landscape) while it is shown upright: when the
+ * thumbnail (a picture of it as shown) is the other way round, the thumbnail's shape wins.
+ */
+export function videoBox(
+  media: { width: number | null; height: number | null; thumbnail: { width: number | null; height: number | null } | null },
+  ratio: number | null = null,
+  max = 360,
+): { width: number; height: number } | null {
+  const { width: w, height: h } = media;
+  const tw = media.thumbnail?.width;
+  const th = media.thumbnail?.height;
+  const sized = !!w && !!h && w > 0 && h > 0;
+  const thumbed = !!tw && !!th && tw > 0 && th > 0;
+  if (sized && thumbed && w !== h && tw !== th && w > h !== tw > th) return fitBox(h, w, max);
+  if (sized) return fitBox(w, h, max);
+  if (thumbed) return fitBox(Math.round((tw / th) * 1000), 1000, max);
+  return ratio ? fitBox(Math.round(ratio * 1000), 1000, max) : null;
+}
+
+/** The sender's (or thumbnail's) shape of a chat video, width over height, if it is known. */
+export function videoRatio(media: Parameters<typeof videoBox>[0]): number | null {
+  const box = videoBox(media, null, 1000);
+  return box ? box.width / box.height : null;
 }
 
 /** Names bridges give files the network sent without one (WhatsApp `image.jpg`, Telegram `image`). */

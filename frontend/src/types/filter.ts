@@ -5,7 +5,7 @@ export type FilterCondition = {
    * Boolean fields (has_attachment, is_reply): op/value ignored.
    * Size field: uses greater_than / less_than ops with byte value.
    */
-  field: "from" | "to" | "cc" | "subject" | "body" | "has_attachment" | "is_reply" | "size";
+  field: "from" | "to" | "cc" | "subject" | "body" | "subject_or_body" | "has_attachment" | "is_reply" | "size";
   /**
    * Comparison operator.
    * String fields: contains | not_contains | equals | not_equals | starts_with | ends_with | matches_regex
@@ -51,6 +51,14 @@ export type FilterRule = {
    * Such a rule is edited as text; conditions/actions are empty.
    */
   raw?: string;
+  /** Made by an AI agent (MCP `filters.write`): agents may change or delete only these. */
+  agent?: boolean;
+  /**
+   * Server-side Sieve mode: what the rule is now (its ids are its places in
+   * the script). Sent back with a change or delete, which the server refuses
+   * (`FILTER_CHANGED`) when the script has changed under it.
+   */
+  version?: string;
 };
 
 /** Body for POST /api/filters. */
@@ -64,6 +72,12 @@ export type CreateFilterRule = {
   stop_processing?: boolean;
   /** Server-side Sieve mode: store this Sieve text as the rule instead. */
   raw?: string;
+  /**
+   * Run it before every other rule (made from a search or a message): first
+   * in the list, or at the top of the Sieve script after the junk senders.
+   * Otherwise it goes last.
+   */
+  first?: boolean;
 };
 
 /** Body for PUT /api/filters/{id}. All fields optional. */
@@ -77,6 +91,8 @@ export type UpdateFilterRule = {
   stop_processing?: boolean;
   /** Server-side Sieve mode: replace the rule with this Sieve text. */
   raw?: string;
+  /** Server-side Sieve mode: the rule's `version` as listed (see `FilterRule.version`). */
+  version?: string;
 };
 
 /** Body for PUT /api/filters/reorder. */
@@ -90,6 +106,12 @@ export type FiltersResponse = {
   rules: FilterRule[];
   /** "sieve": the rules are a Sieve script on the mail server (SIEVE_SCRIPT). */
   source?: "sieve" | "local";
+  /**
+   * Rave's own rules ("local") are handed to the mail server's Sieve too:
+   * those Sieve can hold run there, the others only in Rave while it is
+   * connected to the account.
+   */
+  sieve_push?: boolean;
 };
 
 /** Response shape for POST /api/filters/apply. */

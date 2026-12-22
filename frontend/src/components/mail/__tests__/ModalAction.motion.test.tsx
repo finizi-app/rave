@@ -3,6 +3,8 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { Children, isValidElement, useRef, type Key, type ReactNode } from "react";
 
+vi.mock("@/hooks/useMute", async () => (await import("@/test/muteFollowUpMocks")).muteModule);
+vi.mock("@/hooks/useFollowUps", async () => (await import("@/test/muteFollowUpMocks")).followUpModule);
 vi.mock("framer-motion", async () => {
   const React = await import("react");
 
@@ -60,6 +62,7 @@ const {
   mockDeleteMutate,
 } = vi.hoisted(() => ({
   mockUiState: {
+    shortcutOverrides: {},
     effectiveAnimationMode: "medium" as "rich" | "medium" | "subtle" | "off",
     commandPaletteOpen: false,
     activeFolder: "INBOX",
@@ -122,6 +125,10 @@ const {
   mockBulkUids: [101, 102] as number[],
 }));
 
+// The palette's commands (their hooks load server state) are its own test's.
+vi.mock("@/components/shared/paletteCommands", () => ({
+  usePaletteCommands: () => ({ commands: [], mailBadge: { unread: 0, label: "", items: [], dialog: null } }),
+}));
 vi.mock("next/dynamic", () => ({
   default: () => () => <div data-testid="rich-text-editor" />,
 }));
@@ -193,6 +200,7 @@ vi.mock("@/hooks/useIdentities", () => ({
   useIdentities: () => ({ data: [] }),
 }));
 
+vi.mock("@/hooks/useMyAddresses", () => ({ useMyAddresses: () => new Set(["me@example.com"]) }));
 vi.mock("@/hooks/useReplyIdentity", () => ({
   useReplyIdentity: () => () => null,
 }));
@@ -234,9 +242,16 @@ vi.mock("@/hooks/useMessages", () => ({
   useBulkDeleteMessages: () => ({ mutate: vi.fn(), mutateAsync: vi.fn(async () => ({ failed_uids: [] })) }),
 }));
 
+vi.mock("@/hooks/useSpamReport", () => ({ useReportSpam: () => ({ mutate: vi.fn() }), useReportHam: () => ({ mutate: vi.fn() }) }));
+vi.mock("@/hooks/useBulkJobs", () => ({
+  useCurrentMatchingSet: () => null,
+  useMatchingCount: () => ({ data: undefined }),
+  useStartBulkJob: () => ({ mutate: vi.fn() }),
+}));
 vi.mock("@/hooks/useTags", () => ({
   useTags: () => ({ data: { tags: [{ id: "t-1", name: "Work", color: "#0ea5e9" }] } }),
   useBulkAddTag: () => ({ mutate: vi.fn() }),
+  useBulkRemoveTag: () => ({ mutate: vi.fn() }),
 }));
 
 vi.mock("@/hooks/useClickOutside", () => ({
@@ -277,6 +292,7 @@ vi.mock("../ComposeDialog/index", () => ({
   DiscardAlertDialog: () => null,
   AttachmentReminderDialog: () => null,
   SendLaterMenu: () => null,
+  FollowUpMenu: () => null,
   AttachmentPreviewDialog: () => null,
 }));
 
@@ -418,7 +434,7 @@ describe("Modal and action motion transitions", () => {
     mockUiState.effectiveAnimationMode = "medium";
     const { rerender } = render(<AddAccountModal open onClose={vi.fn()} />);
 
-    expect(screen.getByTestId("add-account-overlay-transition")).toBeTruthy();
+    expect(screen.getByTestId("dialog-overlay-transition")).toBeTruthy();
     expect(screen.getByTestId("add-account-content-transition")).toBeTruthy();
 
     rerender(<AddAccountModal open={false} onClose={vi.fn()} />);
@@ -426,14 +442,14 @@ describe("Modal and action motion transitions", () => {
 
     mockUiState.effectiveAnimationMode = "off";
     rerender(<AddAccountModal open onClose={vi.fn()} />);
-    expect(screen.queryByTestId("add-account-overlay-transition")).toBeNull();
+    expect(screen.queryByTestId("dialog-overlay-transition")).toBeNull();
   });
 
   it("applies CreateFolderDialog transitions and keeps static off-mode path", () => {
     mockUiState.effectiveAnimationMode = "medium";
     const { rerender } = render(<CreateFolderDialog open onClose={vi.fn()} />);
 
-    expect(screen.getByTestId("create-folder-overlay-transition")).toBeTruthy();
+    expect(screen.getByTestId("dialog-overlay-transition")).toBeTruthy();
     expect(screen.getByTestId("create-folder-content-transition")).toBeTruthy();
 
     rerender(<CreateFolderDialog open={false} onClose={vi.fn()} />);
@@ -449,7 +465,7 @@ describe("Modal and action motion transitions", () => {
     mockUiState.commandPaletteOpen = true;
     const { rerender } = render(<CommandPalette />);
 
-    expect(screen.getByTestId("command-palette-overlay-transition")).toBeTruthy();
+    expect(screen.getByTestId("dialog-overlay-transition")).toBeTruthy();
     expect(screen.getByTestId("command-palette-content-transition")).toBeTruthy();
 
     mockUiState.commandPaletteOpen = false;

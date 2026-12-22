@@ -25,7 +25,11 @@ you are credited if you want to be.
 - The public demo at `demo.rave.sensnology.se` runs in a restricted demo mode; reports about ways
   around those restrictions are welcome too. Please don't run load tests against it.
 
-Out of scope: problems in third-party software Rave runs next to (Dovecot, Apache Tika,
+Rave reads the text of attachments (PDF, Office, OpenDocument, RTF, ...) for search in its own
+process, within limits (size, time, zip entries and inflated size, no XML entities): a file that
+gets past those is in scope.
+
+Out of scope: problems in third-party software Rave runs next to (Dovecot,
 Gotenberg, your reverse proxy), unless Rave's configuration or use of it causes them; please report
 those upstream.
 

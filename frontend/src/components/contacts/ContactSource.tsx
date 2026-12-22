@@ -6,39 +6,6 @@ import { GoogleIcon } from "@/components/shared/GoogleIcon";
 import { useTranslations } from "@/lib/i18n";
 import type { ContactBook } from "@/types/contact";
 
-/** What the contacts list shows: everyone, Rave's own (no address book), or one book. */
-export type SourceFilter = "all" | "rave" | number;
-
-const SOURCE_KEY = "rave-contacts-source";
-
-/** The source chosen on this device (`all` when none, or storage is off). */
-export function readSourceFilter(): SourceFilter {
-  try {
-    const v = localStorage.getItem(SOURCE_KEY);
-    if (v === "rave") return "rave";
-    const id = v?.startsWith("book:") ? Number(v.slice(5)) : NaN;
-    return Number.isInteger(id) ? id : "all";
-  } catch {
-    return "all";
-  }
-}
-
-export function storeSourceFilter(source: SourceFilter) {
-  try {
-    if (source === "all") localStorage.removeItem(SOURCE_KEY);
-    else localStorage.setItem(SOURCE_KEY, typeof source === "number" ? `book:${source}` : source);
-  } catch {
-    // Storage off (private window): the choice lasts this visit only.
-  }
-}
-
-/** Whether a contact is in the chosen source. */
-export function inSource(bookId: number | null | undefined, source: SourceFilter): boolean {
-  if (source === "all") return true;
-  if (source === "rave") return bookId == null;
-  return bookId === source;
-}
-
 /** A book by name: "Google · account" for Google, "Book · account" for a calendar & contacts account. */
 export function bookLabel(book: ContactBook): string {
   return book.kind === "google" ? `Google · ${book.account}` : `${book.name} · ${book.account}`;

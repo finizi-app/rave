@@ -9,12 +9,26 @@ export type ServerCapability =
   | 'admin'
   | 'native_push'
   | 'office_preview'
+  | 'heic_preview'
   | 'calendar_subscriptions'
   | 'calendar_caldav'
   | 'mcp'
+  | 'mcp_oauth'
   | 'webhooks'
   | 'avatars'
-  | 'demo';
+  | 'demo'
+  | 'files'
+  | 'files_webdav'
+  | 'calendar_dav'
+  | 'office_editor'
+  | 'video_thumbs'
+  | 'video_transcode'
+  | 'psd_preview'
+  | 'jp2_preview'
+  | 'immich'
+  | 'files_public_links'
+  | 'files_sharing'
+  | 'notebook';
 
 /** Response shape of `GET /api/health`. */
 export type HealthResponse = {
@@ -22,6 +36,8 @@ export type HealthResponse = {
   capabilities: ServerCapability[];
   /** The demo banner's "About Rave" link (DEMO_HOME_URL), in demo mode only. */
   demo_home_url?: string;
+  /** Where the editors' bridge page is served (OFFICE_EDITOR_URL), when the editors are on. */
+  office_editor_url?: string;
 };
 
 /** A stored PGP key summary returned by the list endpoint (no private key material). */
@@ -51,6 +67,13 @@ export type PgpSendRequest = {
   micalg: string;
   /** Sign: the signed first MIME part, sent byte for byte (RFC 3156). */
   signed_part: string | null;
+  /**
+   * Inline PGP instead of PGP/MIME: sent as plain text, `ciphertext`
+   * (encrypt) or `signature` (sign: the cleartext-signed text) as the text.
+   */
+  inline: boolean;
+  /** Inline PGP: the attachments as they go (`name.pgp`, or files and their `name.sig`), base64. */
+  files: { filename: string; content_type: string; data: string }[];
 };
 
 /** WKD key discovery response from the backend proxy. */
@@ -58,6 +81,15 @@ export type WkdLookupResponse = {
   found: boolean;
   /** Armored public key text or base64-encoded binary key data. */
   public_key: string | null;
+};
+
+/** Key server lookup (PGP_KEYSERVERS) from the backend, after WKD found none. */
+export type KeyServerLookupResponse = {
+  found: boolean;
+  /** Armored public key as the key server sent it (not checked yet). */
+  public_key: string | null;
+  /** The key server it came from, e.g. `keys.openpgp.org`. */
+  source: string | null;
 };
 
 /** Result of a client-side decrypt operation. */

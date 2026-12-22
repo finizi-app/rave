@@ -281,6 +281,19 @@ fn recent_lookup(recent: &RecentDms, own: &str, target: &str) -> Option<String> 
     recent.get(&(own.to_string(), target.to_string())).filter(|(at, _)| at.elapsed() < RECENT_DM_TTL).map(|(_, room)| room.clone())
 }
 
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones logged (`matrix::timing`).
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::post;
+
+    Routes::new()
+        .route("/chat/direct", post(direct))
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

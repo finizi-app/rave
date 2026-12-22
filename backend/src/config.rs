@@ -182,6 +182,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub webauthn_rp_origin: Option<String>,
 
+    /// Android app builds, besides the Play app, that may use passkeys for
+    /// this server: `package:SHA256` pairs, comma-separated (e.g. the
+    /// side-by-side test build on a dev server). Listed in assetlinks.json
+    /// and accepted as `android:apk-key-hash:` origins (`mfa::passkey`).
+    #[serde(default)]
+    pub passkey_android_apps: Option<String>,
+
     /// Comma-separated list of trusted proxy CIDRs whose forwarded IP headers
     /// are accepted for rate limiting (e.g. "127.0.0.1/32,172.28.0.0/24").
     /// When unset, X-Real-IP and X-Forwarded-For are ignored and the raw socket
@@ -202,6 +209,12 @@ pub struct AppConfig {
     /// Controlled by WEBMAIL_PGP in the box wizard; defaults to true.
     #[serde(default = "default_pgp_enabled")]
     pub pgp_enabled: bool,
+
+    /// Public key servers asked for a recipient's key when WKD has none
+    /// (`PGP_KEYSERVERS`): comma-separated names, asked in order
+    /// (`crate::pgp_keyserver::parse_list`). `off` or empty asks none.
+    #[serde(default = "default_pgp_keyservers", deserialize_with = "string_or_bool")]
+    pub pgp_keyservers: String,
 
     /// ManageSieve server hostname. When set, filter rules are pushed as Sieve scripts
     /// in addition to being stored in SQLite. The IDLE filter application skips rules
@@ -269,6 +282,26 @@ pub struct AppConfig {
     /// `ADMIN_2FA_REQUIRED`). False: only a recommendation in the web.
     #[serde(default = "default_true")]
     pub rave_admin_require_2fa: bool,
+
+    /// Emergency override for the stored "Only allow SSO for authentication"
+    /// policy: `DISABLE_SSO_ONLY=true` makes local password/passkey sign-in
+    /// work again without changing the stored setting. Remove the variable
+    /// and restart to restore the stored policy.
+    #[serde(default)]
+    pub disable_sso_only: bool,
+
+    /// Bind address for Rave's internal SSO mailbox-token introspection
+    /// listener (`127.0.0.1:3002` in AIO/LXC, `0.0.0.0:3002` on the stack's
+    /// internal Docker network). Unset: SSO sign-in and mailbox XOAUTH2 are
+    /// off; only provider configuration and account linking remain.
+    #[serde(default)]
+    pub sso_introspect_bind: Option<String>,
+
+    /// File with the shared secret Dovecot sends as HTTP Basic auth to the
+    /// internal SSO introspection listener (generated on the dovecot-auth
+    /// volume). Read on every request, so rotating it needs no restart.
+    #[serde(default)]
+    pub sso_introspect_secret_file: Option<String>,
 
     /// Dovecot's doveadm HTTP API (`http://dovecot:8080/doveadm/v1` in the
     /// stack), for exporting and deleting a user's mail from Administration.
@@ -346,6 +379,15 @@ pub struct AppConfig {
     #[serde(default = "default_fetch_import_daily_mb")]
     pub fetch_import_daily_mb: u32,
 
+    /// Minutes between the checks of each fetched folder that do not wait
+    /// for IDLE: the safety net in case IDLE misses something, and the only
+    /// check on servers without IDLE. 0: no such check while IDLE works
+    /// (servers without IDLE are still checked every 5 minutes). At most
+    /// 1440; IDLE is renewed at least every 25 minutes whatever this is.
+    /// Read through `fetch_poll`.
+    #[serde(default = "default_fetch_poll_minutes")]
+    pub fetch_poll_minutes: u32,
+
     /// FOR TESTING ONLY: allow other accounts over unencrypted IMAP (e.g. a
     /// GreenMail test server). Never set this in production: the password and
     /// all mail would cross the network in clear text.
@@ -361,6 +403,15 @@ pub struct AppConfig {
     /// loopback only when a listed range is itself a loopback range.
     #[serde(default)]
     pub calendar_allowed_private_hosts: String,
+
+    /// Sender trust: the authserv-ids (normally the host names) of the mail
+    /// server that receives this server's mail, separated by commas or
+    /// spaces. Its `Authentication-Results` header (DKIM, SPF, DMARC) is
+    /// shown in the reading pane, when it is the newest one of a message.
+    /// List only a server that adds that header to every incoming message;
+    /// empty (the default): users choose per message ("Trust this server").
+    #[serde(default)]
+    pub trusted_authserv_ids: String,
 
     /// LMTP server that fetched mail is delivered to (e.g. Dovecot's LMTP
     /// listener), so the server's Sieve filters, quota and duplicate checks run
@@ -403,6 +454,15 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub mcp_enabled: bool,
 
+    /// `MCP_OAUTH_ENABLED`: MCP clients (claude.ai connectors, the Claude
+    /// apps) may sign in with OAuth 2.1 and the user's approval in the web
+    /// app, instead of a token made by hand (`crate::mcp::oauth`). Only
+    /// together with `MCP_ENABLED`; false refuses the OAuth endpoints and the
+    /// access tokens they issued (connections stay listed, to revoke). Off
+    /// unless set (beta in 0.16).
+    #[serde(default)]
+    pub mcp_oauth_enabled: bool,
+
     /// `WEBHOOKS_ENABLED`: users may set up outgoing webhooks (Settings →
     /// Webhooks, see `crate::webhooks`). Always off in DEMO_MODE.
     #[serde(default = "default_true")]
@@ -414,6 +474,20 @@ pub struct AppConfig {
     /// over https only. Listed hosts may also use plain http.
     #[serde(default)]
     pub webhook_allowed_private_hosts: String,
+
+    /// `IMMICH_ALLOWED_PRIVATE_HOSTS`: private hosts users' Immich servers
+    /// may be on (most are on the LAN), in the format of
+    /// `CALENDAR_ALLOWED_PRIVATE_HOSTS`. Empty (the default): public hosts
+    /// over https only. Listed hosts may also use plain http.
+    #[serde(default)]
+    pub immich_allowed_private_hosts: String,
+
+    /// `OIDC_ALLOWED_PRIVATE_HOSTS`: private hosts OpenID Connect providers
+    /// (Keycloak, Authentik, ...) may be on, in the format of
+    /// `CALENDAR_ALLOWED_PRIVATE_HOSTS`. Empty (the default): public hosts
+    /// over https only. Listed hosts may also use plain http.
+    #[serde(default)]
+    pub oidc_allowed_private_hosts: String,
 
     /// Microsoft OAuth app (Azure app registration) for "Sign in with
     /// Microsoft" in Other accounts (Outlook.com / Hotmail / Microsoft 365
@@ -430,42 +504,64 @@ pub struct AppConfig {
     #[serde(default)]
     pub microsoft_tenant: Option<String>,
 
-    /// Apache Tika server (e.g. `http://tika:9998`) that extracts the text of
-    /// attachments (PDF, Office, OpenDocument, ...) for Rave's search index.
-    /// Unset: attachment contents are not indexed (their names still are).
+    /// Largest attachment (decoded bytes) whose text Rave reads itself (PDF,
+    /// Office, OpenDocument, RTF, ...; `search::builtin`). Unset:
+    /// 20 MB.
     #[serde(default)]
-    pub tika_url: Option<String>,
+    pub extract_max_bytes: Option<u64>,
 
-    /// Largest attachment (decoded bytes) sent to Tika.
-    #[serde(default = "default_tika_max_bytes")]
-    pub tika_max_bytes: u64,
-
-    /// Seconds Tika may take for one attachment. Unset: 30, or 60 with
-    /// `TIKA_OCR` (a scanned page takes Tesseract about 2 s).
+    /// Seconds Rave's own text extraction may take for one attachment.
+    /// Unset: 30.
     #[serde(default)]
-    pub tika_timeout_secs: Option<u64>,
+    pub extract_timeout_secs: Option<u64>,
 
-    /// Content types sent to Tika, comma-separated; `type/prefix*` matches a
-    /// prefix. Unset: PDF, MS Office and OOXML, OpenDocument, RTF, plain text,
-    /// CSV, HTML and attached messages (see `search::tika::DEFAULT_TYPES`).
+    /// Built-in OCR (images and scanned PDF pages read by Tesseract inside
+    /// Rave, in a worker process; builds with the `ocr` feature, as the
+    /// published image and release tarballs). On by default there; `false`
+    /// turns it off: images and scanned pages are then not read.
+    #[serde(default = "default_true")]
+    pub ocr_enabled: bool,
+
+    /// Tesseract languages, `+`-separated (`swe+eng+deu`). Each needs its
+    /// `<lang>.traineddata` (tessdata_fast) in the language data directory.
+    /// Unset: English plus the interface languages this server's users have
+    /// chosen (or their browsers', with "auto"), at most four
+    /// (`ocr::langs`).
     #[serde(default)]
-    pub tika_content_types: Option<String>,
+    pub ocr_langs: Option<String>,
 
-    /// The Tika server runs OCR (Tesseract): scanned PDF pages are read, and
-    /// images (JPEG, PNG, TIFF) of at least `TIKA_MIN_IMAGE_BYTES` are
-    /// sent too. Off: Rave asks Tika to skip OCR and never sends images.
+    /// Directory with the `.traineddata` files. Unset: the image's
+    /// `/usr/share/rave/tessdata`, then `share/rave/tessdata` next to the
+    /// binary's `bin/` (release tarball, LXC install).
     #[serde(default)]
-    pub tika_ocr: bool,
+    pub ocr_tessdata: Option<String>,
 
-    /// Images smaller than this (decoded bytes) are not sent to Tika: logos,
-    /// icons and signature images, which rarely hold text worth searching.
-    #[serde(default = "default_tika_min_image_bytes")]
-    pub tika_min_image_bytes: u64,
+    /// Files read by OCR at the same time (one CPU core each).
+    #[serde(default = "default_ocr_concurrency")]
+    pub ocr_concurrency: usize,
 
-    /// Bump to have every attachment that gave no text read again (after a
-    /// change on the Tika server Rave cannot see, such as new OCR languages).
-    #[serde(default)]
-    pub tika_generation: u32,
+    /// Seconds one file may take (a page takes about 0.6 s on one core); no
+    /// new page is started after three quarters of it, and what was read by
+    /// then is kept.
+    #[serde(default = "default_ocr_timeout_secs")]
+    pub ocr_timeout_secs: u64,
+
+    /// Memory (address space, MB) of one OCR worker.
+    #[serde(default = "default_ocr_memory_mb")]
+    pub ocr_memory_mb: u64,
+
+    /// Pages read per file at most (TIFF pages, scanned PDF pages).
+    #[serde(default = "default_ocr_max_pages")]
+    pub ocr_max_pages: u32,
+
+    /// Largest file (decoded bytes) read by OCR.
+    #[serde(default = "default_extract_max_bytes")]
+    pub ocr_max_bytes: u64,
+
+    /// JPEG, PNG and WebP images smaller than this are not read (logos,
+    /// signature images). TIFFs are always read.
+    #[serde(default = "default_ocr_min_image_bytes")]
+    pub ocr_min_image_bytes: u64,
 
     /// Gotenberg server (e.g. `http://gotenberg:3000`) that turns Office and
     /// OpenDocument attachments into PDF (LibreOffice) for the attachment
@@ -486,6 +582,12 @@ pub struct AppConfig {
     #[serde(default = "default_office_preview_cache_mb")]
     pub office_preview_cache_mb: u64,
 
+    /// Videos converted for the browser kept per user (MB, under
+    /// DATA_DIR/<user>/video-transcode), the least recently viewed removed
+    /// first. 0: nothing is kept (each view converts again).
+    #[serde(default = "default_video_transcode_cache_mb")]
+    pub video_transcode_cache_mb: u64,
+
     /// Conversions sent to the converter at the same time (from all users).
     #[serde(default = "default_office_preview_concurrency")]
     pub office_preview_concurrency: usize,
@@ -498,9 +600,101 @@ pub struct AppConfig {
     #[serde(default)]
     pub office_preview_cache_only: bool,
 
+    /// `OFFICE_CLI_URL`: the converter of the rave-office image
+    /// (`http://office-convert:3000`, deploy/office/), whose ArtCraft CLIs
+    /// make the previews of Word and PowerPoint files (doc, docx, ppt, pptx)
+    /// instead of Gotenberg. Spreadsheets and the other formats stay on
+    /// OFFICE_CONVERTER_URL; a file the CLI fails on goes there too.
+    #[serde(default)]
+    pub office_cli_url: Option<String>,
+
+    /// `OFFICE_EDITOR_URL`: where the browser loads the editors (the
+    /// rave-office web origin, e.g. `https://office.example.com`). Files
+    /// then offers *Edit* for Word, Excel, PowerPoint, PDF and pictures. Its
+    /// origin goes into the CSP's `frame-src`. Unset: no editors.
+    #[serde(default)]
+    pub office_editor_url: Option<String>,
+
+    /// `FILES_ENABLED`: Files, each user's own files and folders with
+    /// versions and a trash (`crate::files`, `/api/files`). Off by default;
+    /// the administrator turns it on.
+    #[serde(default)]
+    pub files_enabled: bool,
+
+    /// `FILES_QUOTA_MB`: what each user's files may take (MB), versions and
+    /// the trash included (the same bytes count once). An administrator can
+    /// set another quota per user (Administration → Users). 0: no limit.
+    #[serde(default = "default_files_quota_mb")]
+    pub files_quota_mb: u64,
+
+    /// `FILES_MAX_UPLOAD_MB`: the largest single file (MB) an upload or a
+    /// save may bring.
+    #[serde(default = "default_files_max_upload_mb")]
+    pub files_max_upload_mb: u64,
+
+    /// `FILES_WEBDAV_IDLE_DAYS`: a WebDAV app password not used for this many
+    /// days stops working (Settings shows it as expired; the user makes a
+    /// new one). 0: they never expire for lack of use.
+    #[serde(default = "default_files_webdav_idle_days")]
+    pub files_webdav_idle_days: u64,
+
+    /// `CALDAV_SERVER_ENABLED`: Rave's calendars over CalDAV for phones and
+    /// desktop calendar apps (`/dav/calendars/`, `crate::caldav_server`),
+    /// signed in with calendar app passwords. On by default; never in the
+    /// demo. Independent of `FILES_ENABLED`.
+    #[serde(default = "default_true")]
+    pub caldav_server_enabled: bool,
+
+    /// `ITIP_MAX_PER_HOUR`: the most guests Rave mails calendar invitations,
+    /// updates and cancellations to per user and hour
+    /// (`calendar::scheduling`); over it the event is saved and the guests are
+    /// not told (the app says so).
+    #[serde(default = "default_itip_max_per_hour")]
+    pub itip_max_per_hour: u64,
+
+    /// `ITIP_MAX_PER_DAY`: the same per day.
+    #[serde(default = "default_itip_max_per_day")]
+    pub itip_max_per_day: u64,
+
+    /// `FILES_DIR`: where Files keeps the users' file contents (their
+    /// blobs, thumbnails, unfinished uploads and import archives), one
+    /// directory per user (`FILES_DIR/<user>`), e.g. a NAS share. Unset:
+    /// `DATA_DIR/<user>/files`, as before. The database rows and the search
+    /// index stay in `DATA_DIR` either way. See [`AppConfig::check_files_dir`].
+    #[serde(default)]
+    pub files_dir: Option<String>,
+
+    /// `FILES_PUBLIC_LINKS`: users may make public links to their files and
+    /// folders (`crate::files::sharing`, the page at `/s/<token>`). Off by
+    /// default: an administrator turns them on. Off: no new links, and
+    /// existing ones stop answering (kept, so turning it on again brings them
+    /// back). Never in the demo.
+    #[serde(default)]
+    pub files_public_links: bool,
+
+    /// `FILES_PUBLIC_LINK_MAX_DAYS`: the longest expiry a public link may
+    /// have, in days. 0 (default): no cap, and links without an expiry are
+    /// allowed.
+    #[serde(default)]
+    pub files_public_link_max_days: u32,
+
+    /// `FILES_SHARING`: users may share files and folders read-only with
+    /// other users of this server ("Shared with me"). On by default with
+    /// Files; never in the demo.
+    #[serde(default = "default_true")]
+    pub files_sharing: bool,
+
+    /// `NOTES_ENABLED`: Notes, each user's notebook (`crate::notebook`,
+    /// `/api/notebook`): a tree of Markdown notes with clones, links and
+    /// backlinks, tags, revisions, a trash, attachments (in the Files store,
+    /// counted in the Files quota) and day notes. On by default; not in the
+    /// demo.
+    #[serde(default = "default_true")]
+    pub notes_enabled: bool,
+
     /// When search also asks the IMAP server (Dovecot FTS) for body matches:
-    /// `auto` (default) until Rave's own index covers the mailbox (bodies and,
-    /// with TIKA_URL, attachments), `always`, or `off`.
+    /// `auto` (default) until Rave's own index covers the mailbox (bodies and
+    /// attachments), `always`, or `off`.
     #[serde(default = "default_server_search")]
     pub server_search: String,
 
@@ -636,6 +830,11 @@ pub struct DemoConfig {
     /// accounts are off in the demo. See [`crate::demo::DemoAccount`].
     #[serde(default)]
     pub accounts: String,
+    /// `DEMO_SEEDING`: `demo.sh seed` sets it while it fills the demo, so
+    /// the seed can upload the example files (`POST /api/files`); never on
+    /// while visitors are let in.
+    #[serde(default)]
+    pub seeding: bool,
 }
 
 impl Default for DemoConfig {
@@ -658,6 +857,7 @@ impl Default for DemoConfig {
             name: None,
             home_url: String::new(),
             accounts: String::new(),
+            seeding: false,
         }
     }
 }
@@ -709,8 +909,12 @@ impl AppConfig {
         self.identity_smtp_enabled = false;
         // No agents reading the shared demo mailbox (see crate::mcp).
         self.mcp_enabled = false;
+        self.mcp_oauth_enabled = false;
         // Nothing leaves the demo for addresses visitors type.
         self.webhooks_enabled = false;
+        // No public links or shares out of the shared demo account.
+        self.files_public_links = false;
+        self.files_sharing = false;
         self.image_proxy_enabled = false;
         self.avatars_enabled = false;
         self.link_proxy_enabled = false;
@@ -726,14 +930,24 @@ impl AppConfig {
         self.user_directory_command = None;
         self.rave_admins = String::new();
         self.first_admin.set(None);
+        self.sso_introspect_bind = None;
+        self.sso_introspect_secret_file = None;
         self.doveadm_api_url = None;
         self.doveadm_api_key = None;
         self.doveadm_api_key_file = None;
         // Never a converter; OFFICE_PREVIEW_CACHE_ONLY (previews pre-converted
         // into the cache by the seed) is let through.
         self.office_converter_url = None;
+        self.office_cli_url = None;
+        // OFFICE_EDITOR_URL is let through: the editors open the example
+        // files read-only (the web says so and passes `readOnly` to the
+        // bridge). The editors themselves cannot be trusted to keep it, so
+        // the guard refuses every route that would store their bytes (new
+        // versions, uploads, new documents, saves of attachments; see
+        // `crate::demo`).
         self.webauthn_rp_id = None;
         self.webauthn_rp_origin = None;
+        self.passkey_android_apps = None;
         self.rspamd_url = None;
         // Sending goes to the in-process sink (main.rs), never to SMTP; a
         // host is still needed for the send path, and `.invalid` never resolves.
@@ -790,7 +1004,7 @@ fn default_body_cache_vacuum_hours() -> String {
     "2-5".to_string()
 }
 
-fn default_tika_max_bytes() -> u64 {
+fn default_extract_max_bytes() -> u64 {
     20 * 1024 * 1024
 }
 
@@ -806,18 +1020,201 @@ fn default_office_preview_cache_mb() -> u64 {
     500
 }
 
+fn default_video_transcode_cache_mb() -> u64 {
+    2000
+}
+
+fn default_files_quota_mb() -> u64 {
+    5 * 1024
+}
+
+fn default_files_max_upload_mb() -> u64 {
+    2 * 1024
+}
+
+fn default_files_webdav_idle_days() -> u64 {
+    90
+}
+
+fn default_itip_max_per_hour() -> u64 {
+    200
+}
+
+fn default_itip_max_per_day() -> u64 {
+    1000
+}
+
 fn default_office_preview_concurrency() -> usize {
     2
 }
 
-fn default_tika_min_image_bytes() -> u64 {
+fn default_ocr_min_image_bytes() -> u64 {
     30 * 1024
 }
 
+/// `OFFICE_EDITOR_URL`, checked: the URL the web app frames the editors'
+/// bridge page from (no trailing slash), and its origin for the CSP's
+/// `frame-src`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficeEditor {
+    pub url: String,
+    pub origin: String,
+}
+
 impl AppConfig {
-    /// `TIKA_TIMEOUT_SECS`, or its default: 30 s, 60 s with `TIKA_OCR`.
-    pub fn tika_timeout(&self) -> u64 {
-        self.tika_timeout_secs.unwrap_or(if self.tika_ocr { 60 } else { 30 }).max(1)
+    /// The editors' place (`OFFICE_EDITOR_URL`), when it is a plain http(s)
+    /// URL without user, query or fragment on another origin than Rave's
+    /// (`WEBAUTHN_RP_ORIGIN`, when set); `None` otherwise (`load` logs why).
+    /// Only with Files on.
+    pub fn office_editor(&self) -> Option<OfficeEditor> {
+        if !self.files_enabled {
+            return None;
+        }
+        self.check_office_editor().ok().flatten()
+    }
+
+    /// `OFFICE_EDITOR_URL` checked: `Ok(None)` when unset, `Err` with the
+    /// reason when it cannot be used. The editors run third-party code on
+    /// untrusted documents, so they must never share Rave's origin (its
+    /// cookies, storage and API with the user's session).
+    fn check_office_editor(&self) -> Result<Option<OfficeEditor>, &'static str> {
+        let Some(raw) = self.office_editor_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else { return Ok(None) };
+        let u = match url::Url::parse(raw) {
+            Ok(u) if matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.query().is_none()
+                && u.fragment().is_none() => u,
+            _ => return Err("OFFICE_EDITOR_URL is not a plain http(s) URL; the editors are off"),
+        };
+        let rave = self.webauthn_rp_origin.as_deref().and_then(|o| url::Url::parse(o.trim()).ok());
+        if rave.is_some_and(|r| r.origin() == u.origin()) {
+            return Err("OFFICE_EDITOR_URL is on Rave's own origin (WEBAUTHN_RP_ORIGIN); the editors must have an origin of their own (another host name), so they are off");
+        }
+        Ok(Some(OfficeEditor { url: u.as_str().trim_end_matches('/').to_string(), origin: u.origin().ascii_serialization() }))
+    }
+
+    /// `FILES_DIR` when set (not blank).
+    pub fn files_dir(&self) -> Option<&str> {
+        self.files_dir.as_deref().map(str::trim).filter(|d| !d.is_empty())
+    }
+
+    /// Public links to files (`FILES_ENABLED` and `FILES_PUBLIC_LINKS`).
+    pub fn files_public_links_on(&self) -> bool {
+        self.files_enabled && self.files_public_links && !self.demo.mode
+    }
+
+    /// Notes (`NOTES_ENABLED`). In the demo the seed fills the notebook and
+    /// `crate::demo` lets through only the changes that add no new bytes.
+    pub fn notebook_on(&self) -> bool {
+        self.notes_enabled
+    }
+
+    /// Sharing files with other users (`FILES_ENABLED` and `FILES_SHARING`).
+    pub fn files_sharing_on(&self) -> bool {
+        self.files_enabled && self.files_sharing && !self.demo.mode
+    }
+
+    /// At start, with `FILES_DIR` set: it must be an absolute path that is
+    /// neither `DATA_DIR` nor inside it (the point is another place) nor
+    /// inside or around what Rave serves (`STATIC_DIR`); checked with Files
+    /// off too (deleting or exporting a user still reaches it). With Files
+    /// on, when it is there, it must be a directory Rave can write to. An
+    /// error stops the server: Files would otherwise write where nobody
+    /// expects it. It is never made here: a missing `FILES_DIR` (the share
+    /// not mounted) or one that is not this `DATA_DIR`'s
+    /// (`files::marker`) is logged, and Files refused until that is fixed.
+    pub fn check_files_dir(&self) -> Result<(), String> {
+        let Some(dir) = self.files_dir() else { return Ok(()) };
+        let path = std::path::Path::new(dir);
+        if !path.is_absolute() {
+            return Err(format!("FILES_DIR must be an absolute path, not {dir}"));
+        }
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let inside = |a: &std::path::Path, b: &std::path::Path| a.starts_with(b);
+        // Compared as given and resolved (symlinks, `..`), the parent for a
+        // FILES_DIR that is not there.
+        let resolved = match path.parent() {
+            Some(parent) if !path.exists() => canon(parent).join(path.file_name().unwrap_or_default()),
+            _ => canon(path),
+        };
+        let data = canon(std::path::Path::new(&self.data_dir));
+        if inside(&resolved, &data) || inside(path, std::path::Path::new(&self.data_dir)) {
+            return Err(format!("FILES_DIR ({dir}) must not be DATA_DIR or inside it; unset it to keep the files in DATA_DIR"));
+        }
+        if inside(&data, &resolved) {
+            return Err(format!("FILES_DIR ({dir}) must not contain DATA_DIR ({})", self.data_dir));
+        }
+        let served = canon(std::path::Path::new(&self.static_dir));
+        if inside(&resolved, &served) || inside(&served, &resolved) {
+            return Err(format!("FILES_DIR ({dir}) must not be inside or around STATIC_DIR, which Rave serves"));
+        }
+        if !self.files_enabled {
+            tracing::warn!(files_dir = dir, "FILES_DIR is set but Files is off (FILES_ENABLED); it is only used to delete or export users' files");
+            return Ok(());
+        }
+        if std::fs::symlink_metadata(path).is_err() {
+            // Not made: an empty folder in place of an unmounted share
+            // would take the uploads on the wrong disk.
+            tracing::error!(files_dir = dir, "FILES_DIR is not there (is the share mounted?); Files is refused until it is. It is not made by Rave");
+            return Ok(());
+        }
+        if !path.is_dir() {
+            return Err(format!("FILES_DIR ({dir}) is not a directory"));
+        }
+        // Writable: a file made and removed again.
+        let probe = path.join(format!(".rave-write-test-{}", std::process::id()));
+        std::fs::write(&probe, b"").map_err(|e| format!("FILES_DIR ({dir}) is not writable for Rave: {e}"))?;
+        let _ = std::fs::remove_file(&probe);
+        // This DATA_DIR's, or made so on first use; otherwise logged and
+        // Files refused (`files::check_placement`).
+        if let Err(p) = crate::files::marker::adopt(std::path::Path::new(&self.data_dir), path) {
+            tracing::error!("{}", p.log_message());
+        }
+        Ok(())
+    }
+
+    /// At start: an `OFFICE_EDITOR_URL` that cannot be used is logged once
+    /// and dropped, so the editors are off.
+    fn settle_office_editor(&mut self) {
+        if let Err(why) = self.check_office_editor() {
+            tracing::error!("{why}");
+            self.office_editor_url = None;
+        }
+    }
+}
+
+fn default_ocr_concurrency() -> usize {
+    1
+}
+
+fn default_ocr_timeout_secs() -> u64 {
+    60
+}
+
+fn default_ocr_memory_mb() -> u64 {
+    1024
+}
+
+fn default_ocr_max_pages() -> u32 {
+    20
+}
+
+impl AppConfig {
+    /// `EXTRACT_MAX_BYTES`, or 20 MB.
+    pub fn extract_max_bytes(&self) -> u64 {
+        self.extract_max_bytes.unwrap_or_else(default_extract_max_bytes)
+    }
+
+    /// `FETCH_POLL_MINUTES` as the interval of the checks that do not wait
+    /// for IDLE: `None` for 0 (no such check while IDLE works), else 1 to
+    /// `FETCH_POLL_MAX_MINUTES` minutes.
+    pub fn fetch_poll(&self) -> Option<std::time::Duration> {
+        match self.fetch_poll_minutes {
+            0 => None,
+            m => Some(std::time::Duration::from_secs(u64::from(m.min(FETCH_POLL_MAX_MINUTES)) * 60)),
+        }
     }
 }
 
@@ -923,6 +1320,13 @@ fn default_fetch_import_daily_mb() -> u32 {
     2048
 }
 
+fn default_fetch_poll_minutes() -> u32 {
+    5
+}
+
+/// Longest `FETCH_POLL_MINUTES` (a day); larger values are cut to it.
+pub const FETCH_POLL_MAX_MINUTES: u32 = 1440;
+
 fn default_lmtp_port() -> u16 {
     24
 }
@@ -933,6 +1337,10 @@ fn default_lmtp_recipient() -> String {
 
 fn default_pgp_enabled() -> bool {
     true
+}
+
+fn default_pgp_keyservers() -> String {
+    "keys.openpgp.org".to_string()
 }
 
 fn default_push_subject() -> String {
@@ -1008,6 +1416,23 @@ fn default_password_change_timeout_secs() -> u64 {
 }
 
 impl AppConfig {
+    /// Whether `/dav/calendars/` answers (`CALDAV_SERVER_ENABLED`, never in the demo).
+    pub fn caldav_server_on(&self) -> bool {
+        self.caldav_server_enabled && !self.demo.mode
+    }
+}
+
+#[cfg(test)]
+impl AppConfig {
+    /// Every setting at its default, as an install without environment
+    /// variables has it: the serde defaults [`AppConfig::load`] starts from.
+    /// Tests change what they need on top (`..AppConfig::test_defaults()`).
+    pub fn test_defaults() -> Self {
+        Figment::new().extract().expect("AppConfig defaults")
+    }
+}
+
+impl AppConfig {
     /// Load configuration by layering serde defaults with environment variables.
     ///
     /// Environment variables are read without a prefix and mapped directly to
@@ -1019,6 +1444,7 @@ impl AppConfig {
             .extract()?;
         config.demo = Figment::new().merge(Env::prefixed("DEMO_")).extract()?;
         config.apply_demo_mode();
+        config.settle_office_editor();
         Ok(config)
     }
 
@@ -1076,6 +1502,26 @@ impl AppConfig {
             && tls == self.tls_enabled
     }
 
+    /// Whether `host`:`port` (with TLS or not) is the configured SMTP server
+    /// (SMTP_HOST, else IMAP_HOST): host, SMTP_PORT and TLS_ENABLED all match.
+    pub fn is_configured_smtp(&self, host: &str, port: u16, tls: bool) -> bool {
+        self.smtp_host
+            .as_deref()
+            .or(self.imap_host.as_deref())
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case(host.trim()))
+            && port == self.smtp_port
+            && tls == self.tls_enabled
+    }
+
+    /// Whether the bundled-Dovecot SSO mailbox path is configured: the
+    /// internal introspection listener has a bind address and a shared-secret
+    /// file. Without it, SSO sign-in is not offered (the browser login and
+    /// mailbox XOAUTH2 need this path).
+    pub fn sso_mailbox_enabled(&self) -> bool {
+        self.sso_introspect_bind.as_deref().is_some_and(|v| !v.trim().is_empty())
+            && self.sso_introspect_secret_file.as_deref().is_some_and(|v| !v.trim().is_empty())
+    }
+
     /// A user directory (USER_DIRECTORY_COMMAND) names the people who may
     /// sign in to the configured server; custom mail servers would let
     /// anyone else in, so the two together stop Rave at start.
@@ -1086,6 +1532,20 @@ impl AppConfig {
                 .to_string());
         }
         Ok(())
+    }
+
+    /// The key servers PGP_KEYSERVERS names, in order; none without PGP.
+    pub fn pgp_keyservers(&self) -> Vec<crate::pgp_keyserver::KeyServer> {
+        if !self.pgp_enabled {
+            return Vec::new();
+        }
+        crate::pgp_keyserver::parse_list(&self.pgp_keyservers).unwrap_or_default()
+    }
+
+    /// An unknown name in PGP_KEYSERVERS stops the server: a typo would
+    /// otherwise turn the lookups off without a word.
+    pub fn check_pgp_keyservers(&self) -> Result<(), String> {
+        crate::pgp_keyserver::parse_list(&self.pgp_keyservers).map(|_| ())
     }
 
     /// LOGIN_CASE=lower (see `login_case`). Checked at start by
@@ -1161,6 +1621,7 @@ mod tests {
         assert_eq!(config.environment, "development");
         assert!(!config.allow_custom_mail_servers, "off unless turned on");
         assert!(config.csp_enabled);
+        assert!(!config.mcp_oauth_enabled, "OAuth for agents is off unless turned on (beta)");
         assert_eq!(config.db_pool_max_connections_per_user, 4);
         assert_eq!(config.db_pool_idle_timeout_secs, 600);
         assert_eq!(config.db_pool_max_users, 500);
@@ -1171,16 +1632,14 @@ mod tests {
         assert_eq!((config.fetch_max_message_mb, config.fetch_max_accounts, config.fetch_max_parallel_downloads), (50, 10, 4));
         assert_eq!(config.fetch_allowed_ports, "993,143");
         assert_eq!(config.fetch_import_daily_mb, 2048);
+        assert_eq!(config.fetch_poll(), Some(std::time::Duration::from_secs(5 * 60)));
         assert!(!config.fetch_allow_private_hosts);
         assert!(!config.fetch_allow_plain_imap);
         assert!(config.lmtp_host.is_none());
         assert_eq!(config.lmtp_port, 24);
         assert_eq!(config.lmtp_recipient, "{login}");
-        assert!(config.tika_url.is_none());
-        assert_eq!(config.tika_max_bytes, 20 * 1024 * 1024);
-        assert_eq!(config.tika_timeout(), 30);
-        assert!(!config.tika_ocr);
-        assert_eq!((config.tika_min_image_bytes, config.tika_generation), (30 * 1024, 0));
+        assert_eq!(config.extract_max_bytes(), 20 * 1024 * 1024);
+        assert_eq!(config.ocr_min_image_bytes, 30 * 1024);
         assert!(config.office_converter_url.is_none());
         assert_eq!((config.office_preview_max_mb, config.office_preview_timeout_secs), (25, 60));
         assert_eq!((config.office_preview_cache_mb, config.office_preview_concurrency), (500, 2));
@@ -1191,19 +1650,31 @@ mod tests {
         assert!(config.rave_admin_require_2fa);
         assert_eq!(config.user_delete_grace_days, 30);
         assert!(config.doveadm_api_url.is_none());
+        assert!(!config.files_public_links, "public links are off unless an administrator turns them on");
+        assert!(config.files_sharing, "sharing between users is on with Files");
         assert!(!config.lower_logins() && config.check_login_case().is_ok());
+        assert_eq!(config.pgp_keyservers(), vec![crate::pgp_keyserver::KeyServer::OpenPgp]);
+        assert!(config.check_pgp_keyservers().is_ok());
     }
 
     #[test]
-    fn tika_timeout_defaults_to_60_with_ocr() {
-        let plain: AppConfig = Figment::new().extract().unwrap();
-        assert_eq!(plain.tika_timeout(), 30);
-        let ocr: AppConfig = Figment::new().merge(("tika_ocr", true)).extract().unwrap();
-        assert_eq!(ocr.tika_timeout(), 60);
-        let set: AppConfig = Figment::new().merge(("tika_ocr", true)).merge(("tika_timeout_secs", 90)).extract().unwrap();
-        assert_eq!(set.tika_timeout(), 90);
-        let zero: AppConfig = Figment::new().merge(("tika_timeout_secs", 0)).extract().unwrap();
-        assert_eq!(zero.tika_timeout(), 1);
+    fn pgp_keyservers_setting() {
+        use crate::pgp_keyserver::KeyServer;
+        let both: AppConfig = Figment::new()
+            .merge(("pgp_keyservers", "keys.mailvelope.com,keys.openpgp.org"))
+            .extract()
+            .unwrap();
+        assert_eq!(both.pgp_keyservers(), vec![KeyServer::Mailvelope, KeyServer::OpenPgp]);
+        let off: AppConfig = Figment::new().merge(("pgp_keyservers", "off")).extract().unwrap();
+        assert!(off.pgp_keyservers().is_empty() && off.check_pgp_keyservers().is_ok());
+        // Env::raw() turns PGP_KEYSERVERS=false into a boolean.
+        let off: AppConfig = Figment::new().merge(("pgp_keyservers", false)).extract().unwrap();
+        assert!(off.pgp_keyservers().is_empty() && off.check_pgp_keyservers().is_ok());
+        let no_pgp: AppConfig = Figment::new().merge(("pgp_enabled", false)).extract().unwrap();
+        assert!(no_pgp.pgp_keyservers().is_empty(), "no lookups without PGP");
+        let typo: AppConfig = Figment::new().merge(("pgp_keyservers", "keys.opengpg.org")).extract().unwrap();
+        assert!(typo.check_pgp_keyservers().is_err());
+        assert!(typo.pgp_keyservers().is_empty());
     }
 
     #[test]
@@ -1367,6 +1838,25 @@ mod tests {
     }
 
     #[test]
+    fn the_fetch_poll_interval() {
+        use std::time::Duration;
+        let poll = |m: Option<u32>| {
+            let f = match m {
+                Some(m) => Figment::new().merge(("fetch_poll_minutes", m)),
+                None => Figment::new(),
+            };
+            f.extract::<AppConfig>().unwrap().fetch_poll()
+        };
+        assert_eq!(poll(None), Some(Duration::from_secs(300)), "5 minutes by default");
+        assert_eq!(poll(Some(1)), Some(Duration::from_secs(60)), "1 is the shortest");
+        assert_eq!(poll(Some(30)), Some(Duration::from_secs(1800)));
+        assert_eq!(poll(Some(1440)), Some(Duration::from_secs(1440 * 60)));
+        assert_eq!(poll(Some(100_000)), Some(Duration::from_secs(1440 * 60)), "cut to a day");
+        assert_eq!(poll(Some(0)), None, "0: no check while IDLE works");
+        assert!(Figment::new().merge(("fetch_poll_minutes", -1i64)).extract::<AppConfig>().is_err(), "not negative");
+    }
+
+    #[test]
     fn port_lists_and_the_smtp_ports() {
         assert_eq!(parse_ports("993, 143,1143"), vec![993, 143, 1143]);
         assert_eq!(parse_ports("587,,x,70000, 1025"), vec![587, 1025], "junk is skipped");
@@ -1401,5 +1891,90 @@ mod tests {
             std::env::remove_var("IMAP_HOST");
             std::env::remove_var("DATA_DIR");
         }
+    }
+
+    #[test]
+    fn files_dir_is_checked_at_start_and_never_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::test_defaults();
+        config.data_dir = tmp.path().join("data").to_string_lossy().into_owned();
+        config.static_dir = tmp.path().join("static").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        std::fs::create_dir_all(&config.static_dir).unwrap();
+        assert_eq!(config.files_dir(), None);
+        assert!(config.check_files_dir().is_ok(), "unset: nothing to check");
+        config.files_dir = Some("  ".into());
+        assert_eq!(config.files_dir(), None, "blank is unset");
+
+        let files = tmp.path().join("share/files");
+        config.files_dir = Some(files.to_string_lossy().into_owned());
+        // Files off: the path is still checked (users are deleted there), nothing else.
+        assert!(config.check_files_dir().is_ok());
+        config.files_dir = Some(format!("{}/files", config.data_dir));
+        assert!(config.check_files_dir().is_err(), "with Files off too");
+        config.files_dir = Some(files.to_string_lossy().into_owned());
+        config.files_enabled = true;
+        // Not there (the share not mounted): Rave starts, Files is refused, nothing is made.
+        std::fs::create_dir_all(tmp.path().join("share")).unwrap();
+        config.check_files_dir().unwrap();
+        assert!(!files.exists(), "never made");
+        std::fs::create_dir(&files).unwrap();
+        config.check_files_dir().unwrap();
+        assert!(crate::files::marker::files_dir_marked(&files), "first use: made this DATA_DIR's");
+        assert!(crate::files::marker::data_dir_marked(std::path::Path::new(&config.data_dir)));
+        let names: Vec<_> = std::fs::read_dir(&files).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, [std::ffi::OsString::from(crate::files::marker::IN_FILES_DIR)], "the write test leaves nothing");
+
+        for bad in [
+            "relative/files".to_string(),
+            config.data_dir.clone(),
+            format!("{}/files", config.data_dir),
+            tmp.path().to_string_lossy().into_owned(),
+            format!("{}/files", config.static_dir),
+        ] {
+            config.files_dir = Some(bad.clone());
+            assert!(config.check_files_dir().is_err(), "{bad}");
+        }
+        let plain = tmp.path().join("a-file");
+        std::fs::write(&plain, b"x").unwrap();
+        config.files_dir = Some(plain.to_string_lossy().into_owned());
+        assert!(config.check_files_dir().unwrap_err().contains("not a directory"));
+    }
+
+    #[test]
+    fn the_office_editor_url_must_be_a_plain_http_url() {
+        let mut config = crate::config::AppConfig::test_defaults();
+        config.office_editor_url = Some("https://office.example.com/".into());
+        assert_eq!(config.office_editor(), None, "only with Files on");
+        config.files_enabled = true;
+        let e = config.office_editor().unwrap();
+        assert_eq!((e.url.as_str(), e.origin.as_str()), ("https://office.example.com", "https://office.example.com"));
+        config.office_editor_url = Some(" http://10.0.0.5:3104/editors/ ".into());
+        let e = config.office_editor().unwrap();
+        assert_eq!((e.url.as_str(), e.origin.as_str()), ("http://10.0.0.5:3104/editors", "http://10.0.0.5:3104"));
+        for bad in ["ftp://office.example.com", "https://u:p@office.example.com", "https://office.example.com/?x=1", "https://office.example.com/#a", "not a url", "  "] {
+            config.office_editor_url = Some(bad.into());
+            assert_eq!(config.office_editor(), None, "{bad}");
+        }
+        // Never on Rave's own origin: third-party code on untrusted documents
+        // would run with Rave's cookies and storage.
+        config.webauthn_rp_origin = Some("https://mail.example.com".into());
+        for same in ["https://mail.example.com/editors/", "https://mail.example.com:443/office"] {
+            config.office_editor_url = Some(same.into());
+            assert_eq!(config.office_editor(), None, "{same}");
+            config.settle_office_editor();
+            assert_eq!(config.office_editor_url, None, "dropped at start: {same}");
+        }
+        config.office_editor_url = Some("https://mail.example.com:8443".into());
+        assert!(config.office_editor().is_some(), "another port is another origin");
+        config.office_editor_url = Some("https://office.example.com".into());
+        config.settle_office_editor();
+        assert!(config.office_editor().is_some());
+        // In the demo too (read-only: the guard refuses every save).
+        config.office_editor_url = Some("https://office.demo.example.com".into());
+        config.demo.mode = true;
+        config.demo.user = Some("demo".into());
+        config.apply_demo_mode();
+        assert_eq!(config.office_editor().map(|e| e.origin), Some("https://office.demo.example.com".to_string()));
     }
 }

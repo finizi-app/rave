@@ -15,17 +15,24 @@ holds everything.
 
 - **Month, week and day views**, with week numbers if you want them and stickers on days
   (birthdays, holidays).
-- **Rave's own calendar**: events stored on your Rave server, with recurrence (daily, weekly,
+- **Rave's own calendars**: events stored on your Rave server, in one calendar or several of your
+  own (Family, Work…, see [Your own calendars](#your-own-calendars)), with recurrence (daily, weekly,
   monthly, yearly and the usual rules), all-day events, location, a meeting link and a description.
   Repeating events can be created and changed one occurrence at a time, from one occurrence on, or
   all at once, in Rave's own calendar and in Google calendars alike. See
   [Repeating events](#repeating-events).
 - **Google calendars** from one or more Google accounts, shown side by side with their own colours.
   Events can be created, changed and deleted from Rave and are written back to Google. Turning a
-  calendar off hides it without touching it in Google. Setting up the Google connection:
-  [Google calendars](google-calendar.md).
+  calendar off takes it out of Rave without touching it in Google. Setting up the Google connection:
+  [Google calendars](#google-calendars).
 - **Invitations in mail**: an invitation shows as a card with *Accept*, *Maybe* and *Decline*; the
   answer goes back to the organizer and the event lands in your calendar.
+- **Invitations you send**: guests of an event in Rave's own calendars (and in CalDAV calendars
+  whose server does not send invitations) get the invitation, its changes and its cancellation by
+  mail from your address, and their answers show in the event. See [Invitations](#invitations).
+- **Tasks with a due date** show on their day, with a checkbox to tick them. A list can be left out
+  of the calendar under Settings → Calendars → *Tasks in the calendar*, or with *Show in calendar*
+  in the list's settings in Tasks (see [Tasks](tasks.md#lists)).
 - **Reminders** arrive as notifications in the browser, the installed app and the Android app, for
   Rave's own events and for Google events alike (see [Browser, PWA and Android app](apps.md)).
 - **Calendar & contacts accounts** (CalDAV/CardDAV: Nextcloud, iCloud, Fastmail, Radicale, Baïkal
@@ -41,10 +48,254 @@ holds everything.
   address in iCal format" (Google, Outlook, Proton). Rave fetches it on a schedule (every 6 hours
   unless you choose otherwise, from hourly to weekly) and asks the server only for what changed.
   See [Subscribing to a calendar](#subscribing-to-a-calendar).
-- **Import** an `.ics` file (an export from another calendar, a booking confirmation) into Rave's
-  own calendar. Very large or hostile files are capped (2 MB, 5,000 events) so an import cannot
+- **Import** an `.ics` file (an export from another calendar, a booking confirmation) into one of
+  Rave's own calendars. Very large or hostile files are capped (2 MB, 5,000 events) so an import cannot
   overload the server.
 - **Meeting templates** for events you create often.
+- A dot on the Calendar icon (the left rail, the phone's bottom bar) while a meeting is in
+  progress (filled) or starts within 15 minutes (a ring); its tooltip names the meeting. All-day,
+  cancelled and declined events don't count. Right-click or long-press the icon to open the
+  meeting, or join it when it has a meeting link.
+
+## Showing and hiding calendars
+
+There are two levels:
+
+- **Off in Settings** (the checkbox or switch at the calendar in Settings → My account →
+  **Accounts**, or under *Tasks in the calendar* in Settings → Calendars for task lists): the
+  calendar is not in Rave at all. Its events are not in the calendar views, the *Calendars* list
+  below, search (the calendar's and *Search everything*), reminders, the meeting dot on the Calendar
+  icon or what agents see through the MCP server, and it is not offered as a calendar for new events.
+  What happens to its copy: a Google calendar's events are removed from Rave and no longer synced
+  (turning it on fetches them again); a CalDAV or Microsoft calendar is no longer synced, its last
+  copy kept hidden and brought up to date as soon as it is on again; a subscription keeps being
+  refreshed on its schedule, but a failing refresh no longer shows in the calendar's warning bar.
+  Rave's own calendars cannot be turned off.
+- **Hidden for now** with **Calendars** in the calendar's toolbar (on phones and narrow windows: in
+  the ☰ drawer). It lists the calendars that are on, grouped as *My calendars* (Rave's own), each
+  Google, CalDAV and Microsoft account, *Subscriptions* and *Tasks* (the task lists shown in the
+  calendar), each with its colour and a checkbox; each of your own calendars has a row of its own. A click hides or shows that calendar's events at
+  once. ⋯ → *Show only this* hides all the others; *Show all* at the bottom brings them back. The
+  choice is saved with your account, so your other devices show the same. Hiding is a view choice
+  only: the calendar keeps syncing, its events are still found by search, its reminders still
+  come and agents still see it. An event that is in two calendars (the same meeting in two Google
+  accounts, say) stays shown while one of them is.
+
+## Your own calendars
+
+Everyone starts with one calendar on the Rave server, shown as *Rave* until you name it; your
+events from before there could be several are in it. You can add more (up to 50) for family,
+work or a club, each with a name and a colour:
+
+- **New calendar** under *My calendars* in **Calendars** (the calendar's toolbar) makes one.
+- ⋯ at a calendar → **Rename or recolour…** changes its name and colour. Events that have no
+  colour of their own follow their calendar's colour, so recolouring a calendar recolours them;
+  an event you gave another colour keeps it.
+- ⋯ → **Use for new events** makes it the calendar new events go into unless you choose another.
+  That calendar cannot be deleted.
+- ⋯ → **Delete calendar…** asks first and says how many events go with it: the events are deleted
+  together with the calendar, at once and for good (there is no trash for them). Make another
+  calendar the one for new events first if you want to delete the current one.
+
+With more than one calendar, the new-event form has a **Calendar** choice (next to your Google,
+CalDAV and Microsoft calendars, if any), and an event of one of your calendars can be moved to
+another from its edit form; a repeating event moves with all its occurrences. Changes show at once
+on your other open devices. An `.ics` import (`POST /api/calendar/events/import-ics`) goes into the
+calendar new events go into, or into the one named with `?calendar=<id>`. Agents (MCP) see which
+calendar each event is in (`rave` for the one new events go into, `rave:<id>` for the others) and
+can create events in any of them.
+
+Answering a meeting invitation in a mail (*Going?* on the invitation card) keeps an accepted meeting
+in your calendar: with more than one calendar, a choice next to the answers says which one (an
+updated invitation stays where you had it unless you choose another). *Add to calendar* under an
+`.ics` attachment has the same choice, which also offers the calendars others share with you with
+*Read and edit*.
+
+## Sharing your calendars
+
+Each of your own calendars can be shared with other users of the same Rave server; the events stay
+in your calendar, nothing is copied.
+
+- ⋯ at the calendar in **Calendars** → **Share…** opens its members. Type the login of the user
+  you want to add (Rave does not list its users to you; a login that is not on this server is
+  refused, and many failed tries in a row are slowed down), choose **Free/busy only**, **Read** or
+  **Read and edit**, and **Add**. A calendar can have up to 20 members, and a user can be in up to 50 calendars
+  shared with them.
+- **Free/busy only** members see when you are busy, nothing else (see [Free/busy](#freebusy)
+  below).
+- **Read** members see **every event** of the calendar, with its notes, place and guests; there is
+  no private event yet. **Read and edit** members can also add, change and delete events. In a
+  meeting with guests, only its organizer (whoever made it) changes the time, the guests or the
+  repetition, or deletes it; others can still change its title, place and notes.
+- Changing a member's role or removing them takes effect at once, on their open devices too.
+  The **Log** tab lists who added, changed, removed or left, kept for a year. A calendar you
+  share shows a people icon in the list.
+- Deleting a shared calendar removes it for its members first.
+
+Calendars shared with you are under **Shared with me** in **Calendars**, with the owner's name
+below each. ⋯ there has **My colour** (yours only; the owner and other members keep theirs),
+**Reminders** (as each event says, off, or a fixed time before every event, again only for you)
+and **Leave…**. Writable ones are offered in the new-event form's **Calendar** choice; their
+events show who changed them last. Their events are in the calendar views, *Search everything*
+and reminders like your own. A read-only calendar's events open read-only.
+
+When the owner's account is disabled, the calendar stays in your list as *Unavailable* with no
+events; when the owner is deleted, it goes. An account that signs in to another mail server
+(a custom server) cannot share its calendars, but it can be a member.
+
+Agents (MCP) see only your own calendars, never ones shared with you. An export of your data
+holds your own calendars' events and lists the calendars shared with you (owner and role), not
+their events.
+
+### Free/busy
+
+Shared **Free/busy only**, a calendar shows its members when its owner is busy, never what for:
+
+- It is listed under **Shared with me** as *Availability* with the owner's name below, and its
+  events show as hatched grey blocks titled *Busy* (or *Tentative* for an event marked tentative).
+  Opening one shows its times and who shared it, nothing more; it cannot be changed or deleted.
+- Members get the times only: no title, place, notes, guests, links, colour, repetition or ids
+  reach them, in the calendar views, single events or on their phone. Back-to-back and
+  overlapping events of the same kind show as one block.
+- What counts as busy: every event with times, unless it is cancelled or marked *free*
+  (*transparent*, as calendar apps on phones can set). All-day events are free unless a calendar
+  app marked them *busy*, as Apple Calendar and Google do for new all-day events, so birthdays
+  and holidays do not block whole days.
+- Free/busy calendars are not in *Search everything*, give no reminders, are never seen by
+  agents (MCP), and are not offered as calendars on the member's phone.
+- Raising a member to **Read** shows them every event at once; lowering a member to **Free/busy
+  only** hides the details at once, on their open devices and on their phone at its next request.
+
+## Invitations
+
+When an event in one of Rave's own calendars has guests, Rave emails them the invitation, then its
+changes, and a cancellation when you delete it. The mail carries the event in the standard
+calendar format (iMIP), so Gmail, Outlook, Apple Calendar, Thunderbird and Rave itself show it with
+*Accept* and *Decline*. The same goes for a CalDAV calendar whose server does not send invitations
+itself (Radicale, Baïkal). Servers that do (Nextcloud, iCloud, Fastmail), Google and Outlook mail
+their guests themselves, and Rave leaves it to them, so nobody gets two invitations.
+
+- **Before you save**, the event form says *Rave will email invitations to 3 guests from
+  alice@example.com*. Untick *Email the guests* to save without telling them this time (fixing a
+  typo in the notes, say).
+- **Before you delete**, the confirmation says *Rave will email a cancellation to 3 guests from
+  alice@example.com*, with the same *Email the guests* box. Untick it to delete the meeting (one
+  occurrence, the following ones or the whole series) without telling the guests: a meeting that
+  was never sent, or one you already called off in person. The box is ticked again each time.
+  Where Google, Outlook or the calendar server mail the guests, the confirmation says nothing and
+  they decide.
+- **From which address**: the calendar's organizer address, chosen under ⋯ at the calendar in
+  *Calendars* → *Rename or recolour…* → *Send invitations as*, else your default address. The
+  address of a shared mailbox never sends invitations. The mail goes through the outbox like any
+  other (and through that address's own mail server, if it has one); it is not copied to Sent.
+- **What the guests get**: a new time, place or repetition asks them again (their answers go back
+  to *No answer yet* once the update is emailed; a change you keep to yourself leaves them as
+  they are); a new title or notes only informs them. A guest you remove gets a cancellation (the
+  form says so, also when you remove every guest), and deleting one occurrence of a repeating
+  meeting cancels only that one and keeps the answers. Someone never emailed about a meeting is
+  never emailed its cancellation.
+- **Answers**: when a guest answers, *Accepted*, *Declined* or *Maybe* shows next to their address
+  in the event. Rave applies answers as the mail arrives (when Settings → Search → *Search
+  indexing* is *Full text*, as it is for new users), else when you open the mail. Only an answer
+  whose From is the guest's own address (one address, not a name that looks like one; a
+  `Sender:` header does not count) counts, and one that fails the sender check (DMARC at a server
+  you trust, see [Sender check](privacy-security.md#sender-check)) is ignored. Without a trusted
+  server (`TRUSTED_AUTHSERV_IDS`, or one you trusted yourself) a forged From is not caught, so
+  the From address alone decides.
+- **Meetings you are invited to**: once an invitation is in your calendar (you answered it with
+  the card's buttons), an update from its organizer moves the event and a cancellation marks it
+  cancelled, in the same way. Only mail from the organizer's address does that, and an
+  invitation never adds an event to your calendar by itself.
+- **Limits**: at most 100 guests per event, and per user 200 guests mailed an hour and 1,000 a
+  day (each guest of each message counts; an administrator can change these with
+  `ITIP_MAX_PER_HOUR` and `ITIP_MAX_PER_DAY`). Past a limit the event is saved and Rave says the
+  guests were not emailed; save it again later to send the change.
+- What was sent and what came back shows under Settings → Server → Activity (*Invitations*,
+  *Calendar replies*).
+- **Shared calendars**: a meeting belongs to whoever made it (changing it never makes it yours).
+  When you make one in a calendar someone shares with you, Rave mails its guests from your own
+  address (your outbox, your limits), and the answers that come to you show on the event in the
+  shared calendar. Nobody else mails for it: not the calendar's owner and not another member, even
+  when they change its title or notes; the same goes the other way for the owner's meetings. Once
+  its maker may no longer change the calendar (removed, or made a reader), the meeting is the
+  owner's. The owner may always delete an event of their calendar.
+- Agents (MCP) tell guests the same way, but only with the scope `mail.send`.
+- Not in the public demo: events keep their guests, nobody is mailed.
+
+## Calendars on your phone (CalDAV)
+
+Rave is a CalDAV server too: your own calendars, and the calendars other users share with you,
+sync both ways with DAVx⁵ on Android, Calendar on iPhone, iPad and Mac, Thunderbird and other
+CalDAV apps. Events you add, change or delete on the phone are in Rave at once, and the other way
+round at the phone's next sync.
+
+**Set it up** under Settings → Security → *Calendars on your phone*:
+
+1. *Create app password*, name it after the device (*My phone*) and copy the password: it is
+   shown only once. Tick *Also for Files (WebDAV)* if the same app should also reach
+   [Files](files.md#mount-on-your-computer-webdav) (DAVx⁵ with a file app, say). Creating one asks
+   for your password again.
+2. In the app, sign in with the server address shown there (`https://mail.example.com/dav/`), your
+   Rave login as the user name, and the app password. Your account password never works there, so
+   two-step verification still holds.
+   - **DAVx⁵** (Android): *Add account* → *Login with URL and user name*, then tick the calendars to
+     sync.
+   - **iPhone, iPad, Mac**: Settings → Calendar → Accounts → Add Account → Other → *Add CalDAV
+     Account*; Server is the address (just `mail.example.com` usually works too).
+   - **Thunderbird**: *New Calendar* → *On the Network*, the user name and the address; it lists
+     your calendars to pick from.
+
+**What syncs**
+
+- Your calendars, each with its name and colour. Renaming or recolouring one in the app changes it
+  in Rave; a calendar made in the app (iOS, Thunderbird) becomes a new Rave calendar, and deleting
+  one in the app deletes it with its events (not the calendar new events go into).
+- Calendars shared with you, named *Family (Alice)*. With *Read* they are read-only in the app
+  too; with *Read and edit* you can add and change events, and the same rule as in Rave holds: only
+  a meeting's organizer changes its time or guests or deletes it. Your colour for a shared calendar
+  is your own. Removing you from a calendar takes it off the phone at its next sync.
+- Everything the app keeps in an event (attachments' links, several reminders, categories, a
+  repetition Rave's form cannot edit) is kept as the app wrote it, also when you change the event
+  in Rave. Extra dates an app adds to a repeating event, or an event that repeats only on chosen
+  dates (as Apple Calendar and Outlook write them), show on each of those dates in Rave, with their
+  reminders and as busy time; changing the repetition in Rave's form replaces those dates.
+- Only events: tasks (VTODO) and contacts (CardDAV) are not offered here.
+- **Free/busy**: apps can ask when one of your calendars, or one shared with you, is busy (the
+  CalDAV *free-busy-query*). When you add guests on an iPhone or Mac, Calendar shows their
+  *Availability* for those who are users of this Rave and share at least one calendar with you
+  (any role, *Free/busy only* too), and your own; anyone else shows as unknown, so the phone
+  never learns who has an account here. A calendar shared with you *Free/busy only* is not
+  synced as a calendar to the phone.
+- **Invitations**: meetings you make, change or delete on the phone are mailed to their guests by
+  Rave, as if you had done it in Rave (see [Invitations](#invitations)), so the phone does not send
+  its own. They go out with the mail login Rave keeps for background work, as for
+  [agents](mcp.md#the-mail-login), which it has while you used Rave lately. Without it they
+  **wait for your next sign-in**: when you sign in to Rave (or open it again while signed in) they
+  go into the outbox, and opening the calendar says *Invitations from your phone waited for you to
+  sign in and are now in the outbox*. While they wait:
+  - a meeting changed several times is sent once, as it is at the end; one made and deleted
+    before anything went sends nothing at all;
+  - the limits count them when they go, not before; past a limit the rest waits for the next
+    time and the calendar says how many guests are still waiting;
+  - after 14 days without a sign-in they are dropped and never sent (Settings → Server → Activity
+    says so, and the calendar tells you once);
+  - a meeting in a calendar shared with you goes only while you may still change that calendar.
+
+  Apps that show it say per guest what became of the invitation (the server's *SCHEDULE-STATUS*):
+  *pending* (1.0) while it waits, *sent* (1.1) once it is in the outbox, *not delivered* (5.1)
+  when it was refused or dropped after 14 days, and *no permission* (3.8) when the shared
+  calendar no longer lets you change it.
+- An app password stops working when you change your password, when you revoke it, and after 90
+  days without use (`FILES_WEBDAV_IDLE_DAYS`). Each app password may make 300 requests per 5
+  minutes and 4 at once, more than a phone's sync needs.
+- **Size limits**: one event (with its changed occurrences) up to 512 kB as the app sends it; up to
+  20,000 events and 50 MB of events from apps per calendar (a full calendar refuses new events but
+  still takes changes that do not make an event bigger); at most 16 MB of events in one answer. Apps fetch events a few at a time, so they never meet the
+  last one; an app that asks for a whole calendar with its events in one sync gets it in parts.
+
+An administrator turns this off with `CALDAV_SERVER_ENABLED=false`. It is never on in the public
+demo. Behind a reverse proxy, `/.well-known/caldav` and the DAV methods must reach Rave: see
+[Reverse proxy](reverse-proxy.md#caldav-calendars-on-your-phone).
 
 ## Repeating events
 
@@ -100,8 +351,9 @@ Good to know:
 The list shows when each subscription was last updated, how many events it has, and in words what
 went wrong if a refresh failed (the address is gone, it gives a sign-in page instead of a calendar,
 it is larger than 10 MB, …); the last good copy stays shown meanwhile. *Refresh now* fetches at
-once (at most once a minute). The switch hides a subscription without removing it; removing it
-changes nothing at the source.
+once (at most once a minute). The switch turns a subscription off without removing it (see
+[Showing and hiding calendars](#showing-and-hiding-calendars)); removing it changes nothing at the
+source.
 
 Good to know:
 
@@ -119,6 +371,15 @@ Good to know:
   does not know are shown in UTC, with a note in the list.
 - Not available in the public demo (it would fetch from other servers).
 
+## When a sync fails
+
+A subscription or a calendar account (CalDAV, Microsoft) that has not synced for 6 hours, or
+has never synced, shows a yellow bar at the top of the calendar naming it and since when; one
+that needs you to sign in again (a refused password, Microsoft asking for consent) shows at
+once. *Details* or *Fix* opens its card in Settings → Accounts; a failing one can be dismissed
+until it has worked and fails again. The bar goes by itself once the sync works. Contacts and
+tasks have the same bar in their views. Google calendars are not covered yet.
+
 ## Calendar & contacts accounts (CalDAV/CardDAV: Nextcloud, iCloud, Fastmail, Radicale)
 
 1. Settings → My account → **Accounts** → *Connected accounts* → **Add calendar & contacts account**.
@@ -128,7 +389,7 @@ Good to know:
    says why in words (wrong password, no CalDAV calendars at the address, a certificate the
    server does not trust, ...).
 3. The account appears as a card among your connected accounts. Its calendars are listed with a
-   checkbox to show or hide each one and a colour; task lists and other calendars without events
+   checkbox to turn each one on or off and a colour; task lists and other calendars without events
    are left out; a calendar the server does not let you change is marked *read-only*. The events
    appear in the calendar within a few seconds, marked *From ‹account› · ‹calendar›*.
 4. **New events** can go into any shown calendar you may change: pick it under *Calendar* in the
@@ -207,7 +468,8 @@ Changing events (two-way):
   put into a calendar of yours (from the invitation mail's card) sets your answer in that event;
   a server that handles invitations itself (Nextcloud, iCloud, Fastmail) tells the organizer, and
   for others (Radicale, Baïkal) Rave also mails the reply. Guests you add to an event are written
-  into it; a server that handles invitations sends them, Rave does not mail them.
+  into it; a server that handles invitations sends them, and for one that does not (Radicale,
+  Baïkal) Rave mails them itself (see [Invitations](#invitations)).
 - Writes go only to the account's server, like everything else: a server that answers a change
   with a redirect is refused, not followed.
 - Removing the account removes its calendars from Rave; nothing is deleted on the server.
@@ -229,7 +491,8 @@ The same account can bring its **address books** into Rave's contacts, both ways
    the message says why. The card lists the address books with their number of contacts; one the
    server does not let you change is marked *read-only*. Each address book has its own switch: one turned off stays
    listed but is not synced, and its contacts leave Rave (nothing changes on the server); turned on
-   again, it is synced at once.
+   again, it is synced at once, and its contacts come back as the same contacts: people in chats
+   linked to them stay linked.
 2. Every card with an email address becomes a contact: its name, the preferred address as the
    contact's address and the others as *more email addresses*, phone numbers, company and notes.
    Numbers and addresses keep their kind: *Mobile*, *Home*, *Work*, *Main*, *Home fax*,
@@ -254,7 +517,10 @@ The same account can bring its **address books** into Rave's contacts, both ways
    again and makes your change on it; a second clash asks you to check and try again.
    **New contacts** go into an address book you choose in the form (*Save in*; the first one by
    default, or *Rave only*). **Deleting** a contact deletes the card on the server. Favourites
-   and groups stay in Rave only.
+   and groups stay in Rave only (CardDAV has no favourite of its own): any contact can be starred,
+   also one of a read-only address book, and the star stays through syncs and when the address
+   book is switched off and on. Google's contacts are starred at Google too
+   ([Google Contacts](contacts.md#google-contacts)).
 4. Address books sync with the account's calendars (only what changed). A card deleted on the
    server removes its contact from Rave; a contact you had in Rave before goes back to being
    Rave's own, with its own details and the changes you made while it was linked. An address
@@ -294,6 +560,46 @@ Limits: 100 task lists per account, 20 000 tasks per list, 50 MB of tasks per ac
 
 With Tasks on, *Calendars*, *Contacts* and *Tasks* can each be off as long as one stays on.
 
+## Google calendars
+
+Rave can show and edit the calendars, [tasks](tasks.md) and [contacts](contacts.md#google-contacts) of one or more Google
+accounts (Settings → My account → Accounts, the Google account's card). Rave only calls Google;
+it needs no public address.
+
+Google requires each installation to have its own OAuth client:
+
+1. In Google Cloud Console, create a project and enable the **Google Calendar API**. For Google
+   Tasks enable the **Google Tasks API** too, for Google Contacts the **People API**, and for
+   importing a Google Drive into Files the **Google Drive API**.
+2. Configure the OAuth consent screen: *External*, and **publish** it. Add the scopes
+   `https://www.googleapis.com/auth/calendar`, and for the switches you want to offer
+   `https://www.googleapis.com/auth/tasks` (Tasks) and
+   `https://www.googleapis.com/auth/contacts` (Contacts), and
+   `https://www.googleapis.com/auth/drive.readonly` (importing a Drive into Files). Unpublished apps lose access after
+   7 days; an unverified app shows a warning on consent, which is fine for your own server.
+3. Create an OAuth client of type **Web application** with the redirect URI
+   `https://<your host>/api/calendar/google/callback`.
+4. Set in `.env`:
+
+   ```
+   GOOGLE_CLIENT_ID=...
+   GOOGLE_CLIENT_SECRET=...
+   GOOGLE_REDIRECT_URI=https://<your host>/api/calendar/google/callback
+   ```
+
+   All three are needed, and the redirect URI must be https with a host (or http to
+   `localhost`). If one is missing or the URI is wrong (`https:///api/...` when `RAVE_DOMAIN` is
+   empty), neither Google calendars nor *Sign in with Google* for mail is offered: Rave logs a
+   warning at start naming the missing variable or the problem, and administrators see the
+   reason under Settings → Status, *Sign in with Google / Microsoft* (see
+   [other accounts](other-accounts.md#sign-in-with-google--microsoft-oauth-20)).
+
+What else the same client offers (Google Tasks and Contacts, which Google asks for only when
+used, and importing a Google Drive into Files): [Google accounts](other-accounts.md#google-tasks-contacts-and-drive).
+
+Google Workspace accounts may need the admin to trust the client under Security → API controls.
+Refresh tokens are stored encrypted in the user's database.
+
 ## Outlook.com and Microsoft 365 calendars
 
 For a connected **Microsoft** account (Outlook.com, Hotmail, Live or Microsoft 365, signed in with
@@ -303,7 +609,7 @@ For a connected **Microsoft** account (Outlook.com, Hotmail, Live or Microsoft 3
 2. Microsoft asks you to sign in once more and to allow Rave to *read and write your calendars*
    (the mail permissions you gave before are kept). Sign in as the same account: another account
    is refused.
-3. Back in Rave the card lists the account's calendars with a checkbox to show or hide each one
+3. Back in Rave the card lists the account's calendars with a checkbox to turn each one on or off
    and a colour; the default calendar is marked *primary*, calendars Outlook does not let you
    change (birthdays, holidays, calendars shared with you read-only) *read-only*. The events
    appear within a few seconds, marked *From ‹account› · ‹calendar›*.
@@ -360,7 +666,5 @@ How it works and what to know:
 
 ## Coming next
 
-More calendar work is on the [roadmap](../ROADMAP.md), in this order:
+More calendar work is on the [roadmap](https://rave.sensnology.se/roadmap).
 
-1. **Invitations from CalDAV calendars**: Rave mailing invitations and updates to guests for
-   servers that do not send them themselves, and applying updates that arrive by mail.

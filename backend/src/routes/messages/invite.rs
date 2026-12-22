@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use std::sync::Arc;
 
-use super::{build_creds, cipher_for};
+use super::build_creds;
 use crate::auth::session::SessionState;
 use crate::calendar::invite::{build_reply, calendar_text, parse_invite, Invite, PartStat};
 use crate::db;
@@ -43,30 +43,12 @@ impl MailGate {
     }
 }
 
-/// The addresses in a From or Sender header value (`Name <a@b>, c@d`).
-fn header_addresses(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .filter_map(|part| {
-            let part = part.trim();
-            let addr = match (part.rfind('<'), part.rfind('>')) {
-                (Some(a), Some(b)) if a < b => &part[a + 1..b],
-                _ => part,
-            };
-            let addr = addr.trim().trim_matches('"');
-            addr.contains('@').then(|| addr.to_lowercase())
-        })
-        .collect()
-}
-
-/// Whether `organizer` sent the mail (its From or Sender): an invitation
-/// whose ORGANIZER is someone else would have the reply go to an address the
-/// sender chose.
+/// Whether `organizer` sent the mail: its one From mailbox, parsed as a
+/// header (`calendar::scheduling::incoming::from_mailbox`; `Sender:` does
+/// not count). An invitation whose ORGANIZER is someone else would have the
+/// reply go to an address the sender chose.
 fn organizer_sent_it(raw_headers: &str, organizer: &str) -> bool {
-    let organizer = organizer.trim().to_lowercase();
-    ["From", "Sender"].iter().any(|h| {
-        crate::mcp::reply_identity::extract_header(raw_headers, h).is_some_and(|v| header_addresses(&v).contains(&organizer))
-    })
+    crate::calendar::scheduling::incoming::from_mailbox(raw_headers).is_some_and(|f| f == organizer.trim().to_lowercase())
 }
 
 async fn load(services: &AppServices, session: &SessionState, folder_id: &FolderId, uid: u32) -> Result<(String, Invite), AppError> {
@@ -80,7 +62,7 @@ async fn load_with_headers(
     folder_id: &FolderId,
     uid: u32,
 ) -> Result<(String, Invite, String), AppError> {
-    let folder = cipher_for(session).decrypt(folder_id)?;
+    let folder = super::folder_for(session, folder_id)?;
     let creds = build_creds(session);
     let body = services
         .imap_client
@@ -180,6 +162,10 @@ async fn remember_answer(services: &AppServices, session: &SessionState, uid: &s
 pub struct ReplyBody {
     /// ACCEPTED, TENTATIVE or DECLINED.
     pub response: String,
+    /// The user's own calendar a kept meeting goes into (`None`: where an
+    /// earlier copy was, else the default). Only Rave's own calendars.
+    #[serde(default)]
+    pub calendar: Option<i64>,
 }
 
 pub async fn reply_invite(
@@ -190,6 +176,13 @@ pub async fn reply_invite(
     Json(body): Json<ReplyBody>,
 ) -> Result<Response, AppError> {
     let answer = PartStat::parse(&body.response).ok_or_else(|| AppError::BadRequest("Unknown response".to_string()))?;
+    if let Some(id) = body.calendar {
+        db::pool::with_user_db(&services.db_pool_manager, &session.user_hash, move |conn| {
+            db::calendars::resolve(conn, Some(id)).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| AppError::BadRequest("Unknown calendar".to_string()))?;
+    }
     let (ics, invite, raw_headers) = load_with_headers(&services, &session, &folder_id, uid).await?;
     if invite.method != "REQUEST" {
         return Err(AppError::BadRequest(format!("This is not an invitation ({})", invite.method)));
@@ -328,7 +321,7 @@ pub async fn reply_invite(
     // Not in a synced calendar: keep the meeting in Rave's own calendar (an
     // accepted or tentative one), or take it out again when declined.
     if !in_caldav {
-        keep_in_local_calendar(&services, &session, &ics, &invite.uid, answer).await;
+        keep_in_local_calendar(&services, &session, &ics, &invite.uid, answer, body.calendar).await;
     }
     remember_answer(&services, &session, &invite.uid, answer).await;
 
@@ -376,44 +369,114 @@ pub(crate) async fn mail_reply(
     Ok(organizer)
 }
 
-async fn keep_in_local_calendar(services: &AppServices, session: &SessionState, ics: &str, uid: &str, answer: PartStat) {
+async fn keep_in_local_calendar(
+    services: &AppServices,
+    session: &SessionState,
+    ics: &str,
+    uid: &str,
+    answer: PartStat,
+    chosen: Option<i64>,
+) {
     let events = crate::calendar::ics::parse_ics(ics).unwrap_or_default();
+    // The organizer's SEQUENCE and DTSTAMP, so a later update or
+    // cancellation by mail can be told from an older one.
+    let stamp = crate::calendar::scheduling::Object::parse(ics, Some(uid)).map(|o| (o.sequence(), o.dtstamp()));
     let uid = uid.to_string();
     let result = db::pool::with_user_db(&services.db_pool_manager, &session.user_hash, move |conn| {
-        // Replace an earlier copy (an updated invitation moves the time).
-        if let Some(old) = db::calendar::find_event_by_source_uid(conn, &uid)? {
-            db::calendar::delete_event(conn, &old.id)?;
+        let kept = keep_copy(conn, events, &uid, answer, chosen)?;
+        if let Some((sequence, dtstamp)) = &stamp {
+            conn.execute(
+                "UPDATE calendar_events SET sequence = ?2, dtstamp = ?3 WHERE source = 'invite' AND source_uid = ?1",
+                rusqlite::params![uid, sequence, dtstamp],
+            )
+            .map_err(|e| e.to_string())?;
         }
-        if answer == PartStat::Declined {
-            return Ok(());
-        }
-        for mut ev in events.into_iter().take(1) {
-            ev.source = "invite".to_string();
-            ev.source_uid = Some(uid.clone());
-            // The organizer's alarms are theirs: no reminder unless the user sets one.
-            ev.reminder_minutes = None;
-            if answer == PartStat::Tentative {
-                ev.status = "tentative".to_string();
-            }
-            db::calendar::create_event(conn, &ev)?;
-        }
-        Ok(())
+        Ok(kept)
     })
     .await;
-    if let Err(e) = result {
-        tracing::warn!(error = %e, "Keeping the answered invitation in the calendar failed");
+    match result {
+        Ok((calendar, also)) => crate::routes::calendar::notify(services, &session.user_hash, calendar, also).await,
+        Err(e) => tracing::warn!(error = %e, "Keeping the answered invitation in the calendar failed"),
     }
+}
+
+/// Replaces the user's copy of the invitation `uid` (an updated invitation
+/// moves the time) with the answered one: in the calendar the user chose,
+/// else the one they had it in, else the default; a declined one only goes.
+/// Returns the calendar it is in now and the one it left, if another.
+fn keep_copy(
+    conn: &rusqlite::Connection,
+    events: Vec<db::calendar::CreateEvent>,
+    uid: &str,
+    answer: PartStat,
+    chosen: Option<i64>,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    let mut was = None;
+    if let Some(old) = db::calendar::find_event_by_source_uid(conn, uid)? {
+        db::calendar::delete_event(conn, &old.id)?;
+        was = old.calendar_id;
+    }
+    if answer == PartStat::Declined {
+        return Ok((was, None));
+    }
+    let mut calendar = chosen.or(was);
+    for mut ev in events.into_iter().take(1) {
+        ev.source = "invite".to_string();
+        ev.source_uid = Some(uid.to_string());
+        // The organizer's alarms are theirs: no reminder unless the user sets one.
+        ev.reminder_minutes = None;
+        if answer == PartStat::Tentative {
+            ev.status = "tentative".to_string();
+        }
+        calendar = db::calendar::create_event_in(conn, &ev, calendar)?.calendar_id;
+    }
+    Ok((calendar, was.filter(|w| Some(*w) != calendar)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:meet-1@example.com\r\nDTSTART:20270105T090000Z\r\nDTEND:20270105T100000Z\r\nSUMMARY:Planning\r\nORGANIZER:mailto:bob@example.com\r\nATTENDEE:mailto:alice@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn an_answered_invitation_goes_into_the_calendar_the_user_picks() {
+        let conn = db::pool::open_test_db();
+        let default = db::calendars::default_id(&conn).unwrap();
+        let work = db::calendars::create(&conn, "Work", "red").unwrap().id;
+        let family = db::calendars::create(&conn, "Family", "green").unwrap().id;
+        let events = || crate::calendar::ics::parse_ics(ICS).unwrap();
+        let uid = "meet-1@example.com";
+        let home = |conn: &rusqlite::Connection| db::calendar::find_event_by_source_uid(conn, uid).unwrap().map(|e| e.calendar_id);
+
+        // No choice: the default.
+        assert_eq!(keep_copy(&conn, events(), uid, PartStat::Accepted, None).unwrap(), (Some(default), None));
+        // A choice moves it, and the calendar it left hears of it.
+        assert_eq!(keep_copy(&conn, events(), uid, PartStat::Accepted, Some(work)).unwrap(), (Some(work), Some(default)));
+        assert_eq!(home(&conn), Some(Some(work)));
+        // An updated invitation answered without a choice stays where it was.
+        assert_eq!(keep_copy(&conn, events(), uid, PartStat::Tentative, None).unwrap(), (Some(work), None));
+        assert_eq!(home(&conn), Some(Some(work)));
+        keep_copy(&conn, events(), uid, PartStat::Accepted, Some(family)).unwrap();
+        assert_eq!(home(&conn), Some(Some(family)));
+        // Declining takes it out.
+        assert_eq!(keep_copy(&conn, events(), uid, PartStat::Declined, Some(work)).unwrap(), (Some(family), None));
+        assert_eq!(home(&conn), None);
+        // A calendar that is not the user's is refused (the route checks it first too).
+        assert!(keep_copy(&conn, events(), uid, PartStat::Accepted, Some(9999)).is_err());
+    }
+
     #[test]
     fn the_organizer_has_to_be_the_sender() {
         let raw = "From: \"Bob Organizer\" <Bob@example.com>\r\nSender: calendar@example.org\r\nTo: alice@example.com\r\n";
         assert!(organizer_sent_it(raw, "bob@example.com"));
-        assert!(organizer_sent_it(raw, "calendar@example.org"), "Sender counts");
+        assert!(!organizer_sent_it(raw, "calendar@example.org"), "Sender does not count");
+        // A display name that looks like an address is not the sender.
+        assert!(!organizer_sent_it("From: \"bob@example.com,\" <mallory@example.net>\r\n", "bob@example.com"));
+        assert!(!organizer_sent_it("From: \"bob@example.com, x\" <mallory@example.net>\r\n", "bob@example.com"));
+        // More than one From mailbox or header: nobody.
+        assert!(!organizer_sent_it("From: bob@example.com, mallory@example.net\r\n", "bob@example.com"));
+        assert!(!organizer_sent_it("From: bob@example.com\r\nFrom: mallory@example.net\r\n", "bob@example.com"));
         assert!(!organizer_sent_it(raw, "alice@example.com"), "a recipient is not the sender");
         assert!(!organizer_sent_it(raw, "mallory@example.net"));
         assert!(!organizer_sent_it("Subject: x\r\n", "bob@example.com"), "no From");

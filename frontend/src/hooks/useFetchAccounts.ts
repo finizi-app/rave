@@ -1,8 +1,11 @@
 "use client";
 
 import { isNativeApp } from "@/lib/nativeBridge";
+import { createContext, useContext } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiDelete, apiGet, apiPost, apiPut } from "@/lib/api";
+import { adminCall } from "@/hooks/useAdmin";
+import { timeZoneQuery } from "@/lib/timeZoneQuery";
 import { useAuthStore } from "@/stores/useAuthStore";
 
 /** An other account as the server shows it (backend routes/fetch_accounts.rs); never its password. */
@@ -29,11 +32,23 @@ export interface FetchAccount {
   fetched_today: number;
   /** Local folder fetched mail goes into (IMAP name); null: the Inbox. */
   deliver_folder?: string | null;
+  /** Delete at the source too: what is deleted here goes to the source's trash on the next run. */
+  mirror_deletes?: MirrorLevel;
+  /** Why deletions are not passed on at the source (they wait): no trash folder there, the picked one gone, or no safe move. */
+  mirror_blocked?: MoveBlocked | null;
+  /** The folder at the source (IMAP name) picked as its trash, for a server that marks none; null: none picked. */
+  trash_folder?: string | null;
+  /** Its dot's colour on message rows where the inbox mixes accounts (lib/accountColours.ts): "auto", "none" or a colour. */
+  colour?: string;
   /** Left at the source, not delivered here (refused here, or too large), and the latest reason. */
   not_delivered: number;
   last_not_delivered: string | null;
-  /** "Import the whole account" (Gmail): its progress; null/absent when never asked for. */
+  /** When the last of those was fetched (Unix seconds); null: none (older servers leave it out). */
+  last_not_delivered_at?: number | null;
+  /** "Import the whole account": its progress; null/absent when never asked for. */
   import?: ImportJob | null;
+  /** Imported mail being (or last) removed at the source; absent when never. */
+  source_cleanup?: SourceCleanupBatch | null;
   /** The signed-in mailbox itself (the server hands this login on to the account): receiving stays off. */
   own_mailbox?: boolean;
 }
@@ -45,9 +60,19 @@ export interface ImportCounts {
   already_here: number;
   deleted_here: number;
   drafts: number;
+  /** Folders import: marked deleted at the source, not imported. */
+  deleted_at_source?: number;
   too_large: number;
   failed: number;
   bytes: number;
+}
+
+/** A source folder a folders import left out (backend db/fetch_import.rs `LeftOut`). */
+export interface ImportLeftOut {
+  display: string;
+  /** "here": the folder here could not be made or opened; "source": the account's server refused to open it. */
+  reason: "here" | "source";
+  detail: string | null;
 }
 
 /** An account's import (backend fetch/import.rs `ImportView`). */
@@ -57,23 +82,47 @@ export interface ImportJob {
   finished_at: number | null;
   total_estimate: number | null;
   bytes_estimate: number | null;
-  /** Tags could be stored here; else labels are only in the X-Gmail-Labels header. */
+  /** Tags could be stored here; else labels are only in the X-Gmail-Labels header (Gmail), or keywords are left out (folders). */
   tags_ok: boolean | null;
   wait_until: number | null;
-  wait_reason: "budget" | "lockout" | "backoff" | "login" | "sign_in" | "indexing" | null;
+  wait_reason: "budget" | "lockout" | "throttled" | "backoff" | "login" | "sign_in" | "indexing" | null;
+  /** null: Gmail's import (All Mail); "folders": the chosen folders of any IMAP server. */
+  kind?: "folders" | null;
   last_error: string | null;
   last_error_code: string | null;
   counts: ImportCounts;
   /** The latest reasons messages failed. */
   failures: string[];
+  /** Folders import: source folders left out so far; the import is not complete while there are any (also once done). */
+  left_out?: ImportLeftOut[];
   /** Downloaded from the account in the last 24 hours, and the daily budget. */
   bytes_today: number;
   daily_bytes: number;
 }
 
+/** A folder of the account as the import plans it (backend fetch/import_plan.rs `PlanFolder`). */
+export interface ImportPlanFolder {
+  /** As the server lists it: sent back to say whether it is chosen. */
+  name: string;
+  /** Decoded, its levels joined by "/". */
+  display: string;
+  role: "inbox" | "sent" | "archive" | "drafts" | "junk" | "trash" | "other";
+  /** The folder here (raw name); null for Drafts (not imported). */
+  target: string | null;
+  target_display: string | null;
+  messages: number | null;
+  /** Its messages' size in bytes, when looked at (Drafts: not). */
+  bytes?: number | null;
+  chosen: boolean;
+  /** The folder here is made by the import. */
+  new_here: boolean;
+}
+
 /** What importing the whole account would take (backend `Estimate`). */
 export interface ImportEstimate {
-  /** All Mail's (localised) name. */
+  /** "gmail": All Mail; "folders": any other IMAP server, folder by folder. */
+  kind?: "gmail" | "folders";
+  /** All Mail's (localised) name; empty for folders. */
   folder: string;
   messages: number;
   bytes: number;
@@ -84,6 +133,17 @@ export interface ImportEstimate {
   /** Free space in the mailbox here, when it has a quota. */
   local_free: number | null;
   disk_warning: boolean;
+  /** Folders: the account's folders, where each goes here and whether it is chosen. */
+  folders?: ImportPlanFolder[];
+  /** Folders: where the source's own folders go here. */
+  prefix?: string | null;
+}
+
+/** What starting an import may say: the folders chosen (any IMAP server but Gmail). */
+export interface ImportStartArgs {
+  id: number;
+  folders?: { name: string; chosen: boolean }[];
+  prefix?: string;
 }
 
 export type FetchSecurity = "tls" | "starttls" | "plain";
@@ -96,6 +156,26 @@ export interface FetchAccountsResponse {
   allow_plain: boolean;
   /** OAuth sign-in offered for these providers. */
   oauth?: string[];
+}
+
+/**
+ * Delete at the source too: "off"; "deleted" for mail deleted for good here
+ * (Delete forever, the Trash emptied); "trash" also for mail moved to the Trash here.
+ */
+export type MirrorLevel = "off" | "deleted" | "trash";
+
+/**
+ * Why nothing is moved at the source: "no_trash" (no folder marked as its
+ * trash and none picked; mail there is never deleted outright),
+ * "trash_missing" (the folder picked as its trash is gone there) or
+ * "no_move" (the server offers neither MOVE nor UIDPLUS, so a move could
+ * delete other messages).
+ */
+export type MoveBlocked = "no_trash" | "trash_missing" | "no_move";
+
+/** Whether nothing is moved for want of a trash folder (one can be picked). */
+export function needsTrash(blocked: MoveBlocked | null | undefined): boolean {
+  return blocked === "no_trash" || blocked === "trash_missing";
 }
 
 /** What the settings form sends. A missing password keeps the stored one. */
@@ -113,6 +193,8 @@ export interface FetchAccountInput {
   backfill_days: number | null;
   /** Local folder for fetched mail (IMAP name); null or "": the Inbox. */
   deliver_folder?: string | null;
+  /** Delete at the source too; left out, the saved level stays (off for a new account). */
+  mirror_deletes?: MirrorLevel;
   /** New accounts: also send through the account as its address. */
   send?: boolean;
   /** New accounts: the sender name of the account's identity. */
@@ -149,6 +231,8 @@ export interface FetchReport {
 
 export interface CleanupPlan {
   trash: string | null;
+  /** Nothing is cleaned up, and why. */
+  blocked?: MoveBlocked | null;
   folders: string[];
   /** Fetched by Rave and still here. */
   by_ledger: number;
@@ -172,23 +256,132 @@ export interface CleanupPlan {
   }[];
   capped: boolean;
   moved: number;
+  /** Deletions here that go at the source on the next run; absent when that is off. */
+  mirror?: MirrorPlan;
+}
+
+/** What "delete at the source too" would do (or did). */
+export interface MirrorPlan {
+  level: MirrorLevel;
+  trash: string | null;
+  /** Nothing is passed on (the deletions wait), and why. */
+  blocked?: MoveBlocked | null;
+  /** To go: deleted for good here. */
+  deleted: number;
+  /** To go: in the Trash here. */
+  trashed: number;
+  /** Already gone at the source. */
+  gone: number;
+  /** Another message with that Message-ID at the source: left there. */
+  different: number;
+  /** Several messages at the source match the one deleted here: all left there. */
+  ambiguous?: number;
+  /** A copy is still here after all: left for now. */
+  still_here: number;
+  items: { folder: string; date: string; from: string; subject: string; reason: "deleted" | "trash" }[];
+  capped: boolean;
+  moved: number;
 }
 
 const KEY = "fetch-accounts";
+
+/**
+ * Whose connected accounts the hooks below manage: the user's own (null), or
+ * a shared mailbox's (its id; Administration → Shared mailboxes), through the
+ * administrator's routes for it, which ask for the password again as other
+ * admin calls do.
+ */
+export const AccountsScope = createContext<number | null>(null);
+
+/** The API of the scope's accounts: the same paths, the shared mailbox's when it is one. */
+export function useAccountsApi() {
+  const mailbox = useContext(AccountsScope);
+  const path = (p: string) =>
+    mailbox == null ? p : `/admin/shared-mailbox-accounts${p}${p.includes("?") ? "&" : "?"}mailbox=${mailbox}`;
+  const call = <T,>(fn: () => Promise<T>) => (mailbox == null ? fn() : adminCall(fn));
+  return {
+    mailbox,
+    get: <T,>(p: string) => call(() => apiGet<T>(path(p))),
+    post: <T,>(p: string, body: Record<string, unknown>) => call(() => apiPost<T>(path(p), body)),
+    put: <T,>(p: string, body: Record<string, unknown>) => call(() => apiPut<T>(path(p), body)),
+    del: <T,>(p: string) => call(() => apiDelete<T>(path(p))),
+  };
+}
 
 /**
  * The connected accounts. Settings polls them for their status; elsewhere
  * (`poll: false`) they are only read, and `enabled: false` skips the request
  * on a server without the feature.
  */
-export function useFetchAccounts({ enabled = true, poll = true }: { enabled?: boolean; poll?: boolean } = {}) {
+export function useFetchAccounts({ enabled = true, poll = true }: { enabled?: boolean; poll?: boolean | number } = {}) {
+  const api = useAccountsApi();
   const account = useAuthStore((s) => s.activeAccountId);
+  // `poll`: true = every minute (Settings); a number = every that many ms.
+  const every = poll === true ? 60_000 : poll || false;
   return useQuery({
-    queryKey: [KEY, account],
-    queryFn: () => apiGet<FetchAccountsResponse>("/fetch-accounts"),
+    queryKey: [KEY, account, api.mailbox],
+    // The browser's zone: "fetched today" counts from local midnight.
+    queryFn: () => api.get<FetchAccountsResponse>(`/fetch-accounts${timeZoneQuery()}`),
     enabled: !!account && enabled,
-    refetchInterval: poll ? 60_000 : false,
-    staleTime: poll ? 0 : 5 * 60_000,
+    refetchInterval: every,
+    staleTime: poll === true ? 0 : 5 * 60_000,
+  });
+}
+
+/** Error codes of a fetch that only a new sign-in fixes (backend fetch::codes). */
+const SIGN_IN_CODES = ["FETCH_AUTH_FAILED", "FETCH_PASSWORD_REQUIRED"];
+
+/**
+ * Accounts whose fetching stopped because their sign-in failed (an expired
+ * or revoked OAuth grant, a changed password): turned on, and the failure is
+ * newer than the last fetch that worked.
+ */
+export function signInFailures(accounts: FetchAccount[]): FetchAccount[] {
+  return accounts.filter(
+    (a) =>
+      a.enabled &&
+      !a.own_mailbox &&
+      !!a.last_error_code &&
+      SIGN_IN_CODES.includes(a.last_error_code) &&
+      (!a.last_ok_at || (a.last_error_at ?? 0) >= a.last_ok_at),
+  );
+}
+
+/** How long a connected account may go unfetched, failing, before the mail view says so. */
+export const STALLED_AFTER_SECONDS = 6 * 3600;
+
+/**
+ * Accounts that have not been fetched for a while for another reason than
+ * their sign-in (the server unreachable, a certificate, timeouts): turned
+ * on, failing since the last fetch that worked, and that was over
+ * STALLED_AFTER_SECONDS ago (or there never was one). Sign-in failures are
+ * `signInFailures`'.
+ */
+export function stalledAccounts(accounts: FetchAccount[], now: number): FetchAccount[] {
+  return accounts.filter(
+    (a) =>
+      a.enabled &&
+      !a.own_mailbox &&
+      !!(a.last_error || a.last_error_code) &&
+      !(a.last_error_code && SIGN_IN_CODES.includes(a.last_error_code)) &&
+      (!a.last_ok_at || (a.last_error_at ?? 0) >= a.last_ok_at) &&
+      (!a.last_ok_at || now - a.last_ok_at > STALLED_AFTER_SECONDS),
+  );
+}
+
+/** Not-delivered mail older than this is history, not news. */
+const NOT_DELIVERED_NEWS_SECONDS = 14 * 86400;
+
+/**
+ * Accounts with mail that was fetched but could not be delivered here (a
+ * full mailbox, a message too large) since the user last dismissed it
+ * (`seen`: account id → the time dismissed, Unix seconds), in the last two
+ * weeks.
+ */
+export function notDelivered(accounts: FetchAccount[], seen: Record<string, number>, now: number): FetchAccount[] {
+  return accounts.filter((a) => {
+    const at = a.last_not_delivered_at;
+    return a.not_delivered > 0 && !!at && now - at < NOT_DELIVERED_NEWS_SECONDS && at > (seen[String(a.id)] ?? 0);
   });
 }
 
@@ -204,25 +397,28 @@ function useInvalidate() {
 }
 
 export function useAutoconfig() {
+  const api = useAccountsApi();
   return useMutation({
-    mutationFn: (email: string) => apiGet<AutoconfigResult>(`/fetch-accounts/autoconfig?email=${encodeURIComponent(email)}`),
+    mutationFn: (email: string) => api.get<AutoconfigResult>(`/fetch-accounts/autoconfig?email=${encodeURIComponent(email)}`),
   });
 }
 
 export function useTestFetchAccount() {
+  const api = useAccountsApi();
   return useMutation({
     mutationFn: (input: FetchAccountInput & { id?: number }) =>
-      apiPost<FetchTestResult>("/fetch-accounts/test", input as unknown as Record<string, unknown>),
+      api.post<FetchTestResult>("/fetch-accounts/test", input as unknown as Record<string, unknown>),
   });
 }
 
 export function useSaveFetchAccount() {
+  const api = useAccountsApi();
   const invalidate = useInvalidate();
   return useMutation({
     mutationFn: ({ id, input }: { id?: number; input: FetchAccountInput }) =>
       id === undefined
-        ? apiPost<CreatedFetchAccount>("/fetch-accounts", input as unknown as Record<string, unknown>)
-        : apiPut<CreatedFetchAccount>(`/fetch-accounts/${id}`, input as unknown as Record<string, unknown>),
+        ? api.post<CreatedFetchAccount>("/fetch-accounts", input as unknown as Record<string, unknown>)
+        : api.put<CreatedFetchAccount>(`/fetch-accounts/${id}${timeZoneQuery()}`, input as unknown as Record<string, unknown>),
     onSuccess: invalidate,
   });
 }
@@ -238,10 +434,11 @@ export interface RemoveOptions {
 }
 
 export function useDeleteFetchAccount() {
+  const api = useAccountsApi();
   const invalidate = useInvalidate();
   return useMutation({
     mutationFn: ({ id, identity = "keep", calendar = "keep", tasks = "keep", contacts = "keep" }: { id: number } & Partial<RemoveOptions>) =>
-      apiDelete<{ deleted: boolean; unrouted?: string[] }>(
+      api.del<{ deleted: boolean; unrouted?: string[] }>(
         `/fetch-accounts/${id}?identity=${identity}&calendar=${calendar}${tasks === "remove" ? "&tasks=remove" : ""}${contacts === "remove" ? "&contacts=remove" : ""}`,
       ),
     onSuccess: invalidate,
@@ -262,18 +459,20 @@ export interface SendResult {
 
 /** Send as the account's address through its own server (tried first), or stop. */
 export function useSetSend() {
+  const api = useAccountsApi();
   const invalidate = useInvalidate();
   return useMutation({
     mutationFn: ({ id, enabled, host, port, security }: { id: number; enabled: boolean; host?: string; port?: number; security?: string }) =>
-      apiPut<SendResult>(`/fetch-accounts/${id}/send`, { enabled, host, port, security }),
+      api.put<SendResult>(`/fetch-accounts/${id}/send`, { enabled, host, port, security }),
     onSuccess: invalidate,
   });
 }
 
 export function useFetchNow() {
+  const api = useAccountsApi();
   const invalidate = useInvalidate();
   return useMutation({
-    mutationFn: (id: number) => apiPost<FetchReport>(`/fetch-accounts/${id}/fetch`, {}),
+    mutationFn: (id: number) => api.post<FetchReport>(`/fetch-accounts/${id}/fetch`, {}),
     onSettled: invalidate,
   });
 }
@@ -297,28 +496,93 @@ export interface OAuthOptions {
   import_whole?: boolean;
 }
 
+/** sessionStorage: the shared mailbox (id) whose account a provider's sign-in was for. */
+export const SHARED_OAUTH_KEY = "rave.sharedMailboxOAuth";
+
 /** Start "Sign in with Google / Microsoft": the browser goes to the provider and comes back to Settings. */
 export function useOAuthStart() {
+  const api = useAccountsApi();
   return useMutation({
     mutationFn: ({ provider, options }: { provider: string; options: OAuthOptions }) =>
             // In the Android app the provider opens in a Custom Tab, which hands the
       // callback back to the app (`app=1`, see backend routes/oauth_bounce.rs).
-      apiPost<{ url: string }>(
+      api.post<{ url: string }>(
         `/fetch-accounts/oauth/${provider}/start${isNativeApp() ? "?app=1" : ""}`,
         options as unknown as Record<string, unknown>,
       ),
     onSuccess: ({ url }) => {
+      // Back from the provider the page opens Settings → Accounts; a shared
+      // mailbox's sign-in goes on to Administration → Shared mailboxes.
+      if (api.mailbox != null) sessionStorage.setItem(SHARED_OAUTH_KEY, String(api.mailbox));
+      else sessionStorage.removeItem(SHARED_OAUTH_KEY);
       window.location.href = url;
     },
   });
 }
 
 export function useCleanup() {
+  const api = useAccountsApi();
   const invalidate = useInvalidate();
   return useMutation({
-    mutationFn: ({ id, days, execute }: { id: number; days: number; execute: boolean }) =>
-      apiPost<CleanupPlan>(`/fetch-accounts/${id}/cleanup`, { days, execute }),
+    mutationFn: ({ id, days, execute, mirrorOnly }: { id: number; days: number; execute: boolean; mirrorOnly?: boolean }) =>
+      api.post<CleanupPlan>(`/fetch-accounts/${id}/cleanup`, mirrorOnly ? { days, execute, mirror_only: true } : { days, execute }),
     onSettled: invalidate,
+  });
+}
+
+/** The folders at the source that may be picked as its trash (backend fetch/cleanup.rs `TrashChoices`). */
+export interface TrashChoices {
+  /** The folder the server marks as its trash: that one is used, nothing to pick. */
+  marked: string | null;
+  picked: string | null;
+  /** The picked folder is still at the source. */
+  picked_present: boolean;
+  /** IMAP names; `likely`: the name says it holds deleted mail (listed first). */
+  folders: { name: string; likely: boolean }[];
+}
+
+const TRASH_KEY = "fetch-trash-folders";
+
+/** List the folders at the source (a connection to it) while the picker is open. */
+export function useTrashChoices(id: number, enabled: boolean) {
+  const api = useAccountsApi();
+  return useQuery({
+    queryKey: [TRASH_KEY, id, api.mailbox],
+    queryFn: () => api.get<TrashChoices>(`/fetch-accounts/${id}/trash-folders`),
+    enabled,
+    staleTime: 0,
+  });
+}
+
+/** Pick the folder at the source mail is moved to as its trash; null forgets the pick. */
+export function usePickTrashFolder() {
+  const api = useAccountsApi();
+  const invalidate = useInvalidate();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, folder }: { id: number; folder: string | null }) =>
+      api.put<{ trash_folder: string | null }>(`/fetch-accounts/${id}/trash-folder`, { folder }),
+    onSettled: (_data, _error, { id }) => {
+      invalidate();
+      void qc.invalidateQueries({ queryKey: [TRASH_KEY, id] });
+    },
+  });
+}
+
+/** Sets the colour of an account's dot ("auto", "none" or a colour name). */
+export function useSetAccountColour() {
+  const api = useAccountsApi();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, colour }: { id: number; colour: string }) =>
+      api.put<{ colour: string }>(`/fetch-accounts/${id}/colour`, { colour }),
+    onMutate: ({ id, colour }) => {
+      // Shown at once, in the settings and on the rows.
+      qc.setQueriesData<FetchAccountsResponse>({ queryKey: [KEY] }, (old) =>
+        old ? { ...old, accounts: old.accounts.map((a) => (a.id === id ? { ...a, colour } : a)) } : old,
+      );
+    },
+    onSettled: () => void qc.invalidateQueries({ queryKey: [KEY] }),
   });
 }
 
@@ -326,32 +590,38 @@ const IMPORT_KEY = "fetch-import";
 
 /** An account's import, polled while it runs. */
 export function useImportStatus(id: number, running: boolean) {
+  const api = useAccountsApi();
   return useQuery({
-    queryKey: [IMPORT_KEY, id],
-    queryFn: () => apiGet<ImportJob | null>(`/fetch-accounts/${id}/import`),
+    queryKey: [IMPORT_KEY, id, api.mailbox],
+    queryFn: () => api.get<ImportJob | null>(`/fetch-accounts/${id}/import`),
     enabled: running,
     refetchInterval: running ? 5_000 : false,
   });
 }
 
-/** Look at the account: messages, size and days (Gmail only). */
+/** Look at the account: messages, size and days (Gmail's All Mail, or every folder of another server). */
 export function useImportEstimate() {
+  const api = useAccountsApi();
   return useMutation({
-    mutationFn: (id: number) => apiPost<ImportEstimate>(`/fetch-accounts/${id}/import/estimate`, {}),
+    mutationFn: (id: number) => api.post<ImportEstimate>(`/fetch-accounts/${id}/import/estimate`, {}),
   });
 }
 
 function useImportAction(action: "start" | "stop") {
+  const api = useAccountsApi();
   const invalidate = useInvalidate();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: number) => apiPost<ImportJob | null>(`/fetch-accounts/${id}/import/${action}`, {}),
-    onSuccess: (job, id) => qc.setQueryData([IMPORT_KEY, id], job),
+    mutationFn: (arg: number | ImportStartArgs) => {
+      const { id, ...body } = typeof arg === "number" ? { id: arg } : arg;
+      return api.post<ImportJob | null>(`/fetch-accounts/${id}/import/${action}`, body);
+    },
+    onSuccess: (job, arg) => qc.setQueryData([IMPORT_KEY, typeof arg === "number" ? arg : arg.id, api.mailbox], job),
     onSettled: invalidate,
   });
 }
 
-/** Start the import, or resume it after Stop. */
+/** Start the import (with the folders chosen, for any IMAP server but Gmail), or resume it after Stop. */
 export function useImportStart() {
   return useImportAction("start");
 }
@@ -359,4 +629,83 @@ export function useImportStart() {
 /** Stop the import; what was imported stays. */
 export function useImportStop() {
   return useImportAction("stop");
+}
+
+/** A folder here in the preview of removing imported mail at the source (backend db/import_cleanup.rs). */
+export interface SourceCleanupFolder {
+  folder: string;
+  /** Imported, the copy here checked: can go at the source. */
+  verified: number;
+  /** Stay at the source. */
+  skipped: number;
+}
+
+export interface SourceCleanupPreview {
+  folders: SourceCleanupFolder[];
+  verified: number;
+  /** Failed, too large, drafts, deleted here before. */
+  not_imported: number;
+  no_id: number;
+  ambiguous: number;
+  not_here: number;
+  /** Removed at the source by earlier batches. */
+  removed: number;
+  /** Stands for the verified messages shown; confirming sends it back. */
+  token: string;
+}
+
+/** The confirmed batch moving originals to the source's trash. */
+export interface SourceCleanupBatch {
+  state: "running" | "done" | "stopped" | "error";
+  folders: string[];
+  total: number;
+  moved: number;
+  gone: number;
+  skipped: number;
+  trash: string | null;
+  created_at: number;
+  updated_at: number;
+  finished_at: number | null;
+  wait_until: number | null;
+  last_error: string | null;
+  remaining: number;
+}
+
+export interface SourceCleanupView {
+  preview: SourceCleanupPreview;
+  batch: SourceCleanupBatch | null;
+}
+
+const SOURCE_CLEANUP_KEY = "fetch-source-cleanup";
+
+/** The preview (read only) and the batch, polled while one runs. */
+export function useSourceCleanup(id: number, enabled: boolean) {
+  const api = useAccountsApi();
+  return useQuery({
+    queryKey: [SOURCE_CLEANUP_KEY, id, api.mailbox],
+    queryFn: () => api.get<SourceCleanupView>(`/fetch-accounts/${id}/import/source-cleanup`),
+    enabled,
+    refetchInterval: (q) => (q.state.data?.batch?.state === "running" ? 5_000 : false),
+  });
+}
+
+/** Confirm a batch: the verified messages of these folders go to the source's trash. */
+export function useSourceCleanupStart() {
+  const api = useAccountsApi();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, folders, token }: { id: number; folders: string[]; token: string }) =>
+      api.post<SourceCleanupView>(`/fetch-accounts/${id}/import/source-cleanup/start`, { folders, token }),
+    onSuccess: (view, { id }) => qc.setQueryData([SOURCE_CLEANUP_KEY, id, api.mailbox], view),
+  });
+}
+
+/** Stop the batch: the rest stays at the source. */
+export function useSourceCleanupStop() {
+  const api = useAccountsApi();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => api.post<SourceCleanupView>(`/fetch-accounts/${id}/import/source-cleanup/stop`, {}),
+    onSuccess: (view, id) => qc.setQueryData([SOURCE_CLEANUP_KEY, id, api.mailbox], view),
+  });
 }

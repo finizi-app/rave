@@ -1,7 +1,10 @@
 "use client";
 
 import { create } from "zustand";
+import type { DraftPgp } from "@/lib/pgp/draftPgp";
 import { useUiStore } from "@/stores/useUiStore";
+import { stripHtml } from "@/components/mail/ComposeDialog/utils";
+import { signatureNeedsHtml, sanitizeSignatureHtml } from "@/lib/sanitize";
 
 export interface ReplyParams {
   to: string;
@@ -17,6 +20,8 @@ export interface ReplyParams {
   references: string | null;
   fromIdentityId?: number | null;
   isHtml?: boolean;
+  /** Answering a message with inline PGP: OpenPGP goes inline too (when turned on). */
+  pgpInline?: boolean;
 }
 
 export interface ForwardParams {
@@ -44,6 +49,8 @@ export interface DraftResumeParams {
   source?: { folder: string; uid: number } | null;
   /** The draft's From address: compose picks the identity with it (else the default). */
   fromAddress?: string | null;
+  /** OpenPGP as the draft was left (its X-Rave-Pgp header, see `parseDraftPgp`). */
+  pgp?: DraftPgp | null;
 }
 
 export interface ComposeAttachment {
@@ -81,10 +88,16 @@ interface ComposeState {
   fromIdentityId: number | null;
   /** A reopened draft's From address, until compose has picked its identity. */
   draftFrom: string | null;
+  /** A reply just opened with the identity it is answered from: compose puts that identity's signature in once. */
+  replySignaturePending: boolean;
   isHtml: boolean;
   signatureHtml: string;
   signatureEnabled: boolean;
   pgpMode: 'off' | 'sign' | 'encrypt';
+  /** OpenPGP as inline PGP (armored text, files one by one) instead of PGP/MIME. */
+  pgpInline: boolean;
+  /** "Remind me if no reply in N days" for this message; null: no reminder. */
+  followUpDays: number | null;
 
   openCompose: () => void;
   openReply: (params: ReplyParams) => void;
@@ -102,19 +115,49 @@ interface ComposeState {
   setSignatureHtml: (html: string) => void;
   setSignatureEnabled: (enabled: boolean) => void;
   setPgpMode: (mode: 'off' | 'sign' | 'encrypt') => void;
+  setPgpInline: (inline: boolean) => void;
+  setFollowUpDays: (days: number | null) => void;
   addAttachments: (atts: ComposeAttachment[]) => void;
   removeAttachment: (id: string) => void;
   reset: () => void;
 }
 
-/** Wraps signature HTML in the standard signature block marker. */
+/**
+ * Wraps signature HTML (cleaned, as saved) in the standard signature block
+ * marker. An HTML signature (`signatureNeedsHtml`, the rule by which Settings
+ * edits it as HTML) is marked `data-html`, so the editor keeps it as one
+ * locked block; a plain one is edited in the mail.
+ */
 export function wrapSignatureHtml(signatureHtml: string): string {
   if (!signatureHtml) return "";
-  return `<div class="email-signature" data-signature="true"><p>-- </p>${signatureHtml}</div>`;
+  const clean = sanitizeSignatureHtml(signatureHtml);
+  const html = signatureNeedsHtml(clean) ? ' data-html="true"' : "";
+  return `<div class="email-signature" data-signature="true"${html}><p>-- </p>${clean}</div>`;
 }
 
-/** Injects a signature block into body HTML, before any quoted content or at the end. */
-export function injectSignature(body: string, signatureHtml: string): string {
+/** The signature for a plain-text body: the "-- " delimiter line and the signature's text. */
+export function signatureAsText(signatureHtml: string): string {
+  const text = signatureHtml ? stripHtml(signatureHtml).trim() : "";
+  return text ? `-- \n${text}` : "";
+}
+
+/** Where a plain-text body's signature starts (its last "-- " line), or -1. */
+function textSignatureStart(body: string): number {
+  const at = body.lastIndexOf("\n-- \n");
+  if (at !== -1) return at + 1;
+  return body.startsWith("-- \n") ? 0 : -1;
+}
+
+/**
+ * Injects a signature into the body: in HTML a signature block before any
+ * quoted content or at the end; in a plain-text body (`isHtml` false) its text
+ * after an empty line.
+ */
+export function injectSignature(body: string, signatureHtml: string, isHtml = true): string {
+  if (!isHtml) {
+    const text = signatureAsText(signatureHtml);
+    return text ? `${body.replace(/\s+$/, "")}\n\n${text}` : body;
+  }
   const sigBlock = wrapSignatureHtml(signatureHtml);
   if (!sigBlock) return body;
 
@@ -136,8 +179,13 @@ function findSignature(doc: Document): Element | null {
   return blocks.find((block) => !block.closest("blockquote")) ?? null;
 }
 
-/** Replaces or removes the signature block in the body HTML. */
-export function replaceSignatureInBody(body: string, newSignatureHtml: string): string {
+/** Replaces or removes the signature in the body (its block in HTML, its "-- " text in plain text). */
+export function replaceSignatureInBody(body: string, newSignatureHtml: string, isHtml = true): string {
+  if (!isHtml) {
+    const start = textSignatureStart(body);
+    const rest = start === -1 ? body : body.slice(0, start).replace(/\s+$/, "");
+    return newSignatureHtml ? injectSignature(rest, newSignatureHtml, false) : rest;
+  }
   const doc = new DOMParser().parseFromString(body, "text/html");
   const existing = findSignature(doc);
 
@@ -154,9 +202,9 @@ export function replaceSignatureInBody(body: string, newSignatureHtml: string): 
   return doc.body.innerHTML;
 }
 
-/** Removes the signature block from the body HTML. */
-export function removeSignatureFromBody(body: string): string {
-  return replaceSignatureInBody(body, "");
+/** Removes the signature from the body (its block in HTML, its "-- " text in plain text). */
+export function removeSignatureFromBody(body: string, isHtml = true): string {
+  return replaceSignatureInBody(body, "", isHtml);
 }
 
 /** Visible text (without whitespace) and image sources of an HTML fragment. */
@@ -204,11 +252,14 @@ const initialState = {
   showBcc: false,
   attachments: [] as ComposeAttachment[],
   fromIdentityId: null as number | null,
+  replySignaturePending: false,
   draftFrom: null as string | null,
   isHtml: true,
   signatureHtml: "",
   signatureEnabled: true,
   pgpMode: 'off' as 'off' | 'sign' | 'encrypt',
+  pgpInline: false,
+  followUpDays: null as number | null,
 };
 
 export const useComposeStore = create<ComposeState>((set) => ({
@@ -236,7 +287,9 @@ export const useComposeStore = create<ComposeState>((set) => ({
       references: params.references,
       showCc: params.cc.length > 0,
       fromIdentityId: params.fromIdentityId ?? null,
+      replySignaturePending: params.fromIdentityId != null,
       isHtml: params.isHtml ?? true,
+      pgpInline: params.pgpInline ?? false,
     }),
 
   openForward: (params) =>
@@ -270,6 +323,8 @@ export const useComposeStore = create<ComposeState>((set) => ({
       quotedText: params.quotedText ?? null,
       draftFrom: params.fromAddress ?? null,
       mode: params.inReplyTo ? "reply" : "new",
+      pgpMode: params.pgp?.mode ?? "off",
+      pgpInline: params.pgp?.inline ?? false,
     }),
 
   closeCompose: () => set({ isOpen: false }),
@@ -291,6 +346,10 @@ export const useComposeStore = create<ComposeState>((set) => ({
   setSignatureEnabled: (enabled) => set({ signatureEnabled: enabled }),
 
   setPgpMode: (mode) => set({ pgpMode: mode }),
+
+  setPgpInline: (inline) => set({ pgpInline: inline }),
+
+  setFollowUpDays: (days) => set({ followUpDays: days }),
 
   addAttachments: (atts) =>
     set((state) => ({ attachments: [...state.attachments, ...atts] })),

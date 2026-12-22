@@ -4,8 +4,8 @@
  * (hooks/useKeyboardShortcuts) and the ? dialog both read these, so the dialog
  * always shows the keys that work. Binding syntax: lib/shortcuts/engine.ts.
  *
- * An action Rave has no feature for is left out of every set (mute,
- * importance, chat). A set without a key for an action simply has none.
+ * An action Rave has no feature for is left out of every set (importance,
+ * chat). A set without a key for an action simply has none.
  */
 import type { BindingMap } from "./engine";
 
@@ -23,6 +23,7 @@ export const SHORTCUT_ACTIONS = [
   "prevInThread",
   "open",
   "backToList",
+  "globalSearch",
   "search",
   "commandPalette",
   "help",
@@ -40,6 +41,7 @@ export const SHORTCUT_ACTIONS = [
   "moveTo",
   "label",
   "snooze",
+  "mute",
   "makeTask",
   // Selection
   "select",
@@ -59,6 +61,12 @@ export const SHORTCUT_ACTIONS = [
   "goContacts",
   "goCalendar",
   "goMail",
+  // Notes
+  "noteTabClose",
+  "noteTabNext",
+  "noteTabPrev",
+  "noteTabReopen",
+  "noteJump",
 ] as const;
 
 export type ShortcutAction = (typeof SHORTCUT_ACTIONS)[number];
@@ -74,9 +82,28 @@ export function isShortcutPreset(v: unknown): v is ShortcutPresetId {
 export type ShortcutBindings = BindingMap<ShortcutAction>;
 
 /**
+ * The Notes view's keys, the same in every set. The tabs of open notes: Ctrl+W,
+ * Ctrl+Tab and Ctrl+Shift+T belong to the browser (a page cannot take them,
+ * or should not), so Alt it is, as in Trilium's web version's spirit:
+ * Alt+W closes, Alt+←/→ switch (on a Mac not while typing, where ⌥+arrow
+ * moves by word), Alt+Shift+T reopens the last closed tab. Ctrl/⌘+J opens
+ * the jump box, as in Trilium (the browser's Downloads key gives way to it
+ * in Notes only; no set uses it elsewhere).
+ */
+const NOTE_TAB_KEYS: ShortcutBindings = {
+  noteTabClose: ["Alt+w"],
+  noteTabNext: ["Alt+ArrowRight"],
+  noteTabPrev: ["Alt+ArrowLeft"],
+  noteTabReopen: ["Alt+Shift+T"],
+  noteJump: ["Mod+j"],
+};
+
+/**
  * Gmail (support.google.com/mail/answer/6594), as far as Rave has the
- * feature. Ctrl/⌘+K and Ctrl/⌘+P (search, command palette) and the arrow keys
- * are Rave's own and in every set.
+ * feature. Ctrl/⌘+K and / (global search), Ctrl/⌘+P (command palette) and
+ * the arrow keys are Rave's own and in every set. Gmail's / (its search box)
+ * opens the global search, which searches mail too ("Show all in Mail" goes
+ * on to the mail search); the mail search field itself has no key here.
  */
 const GMAIL: ShortcutBindings = {
   compose: ["c"],
@@ -90,7 +117,7 @@ const GMAIL: ShortcutBindings = {
   prevInThread: ["p"],
   open: ["o", "Enter"],
   backToList: ["u", "Escape"],
-  search: ["/", "Mod+k"],
+  globalSearch: ["Mod+k", "/"],
   commandPalette: ["Mod+p"],
   help: ["?"],
   archive: ["e"],
@@ -106,6 +133,7 @@ const GMAIL: ShortcutBindings = {
   moveTo: ["v"],
   label: ["l"],
   snooze: ["b"],
+  mute: ["m"],
   // Gmail: Shift+T adds the conversation to Tasks.
   makeTask: ["Shift+T"],
   select: ["x"],
@@ -123,6 +151,7 @@ const GMAIL: ShortcutBindings = {
   goArchive: ["g a"],
   goContacts: ["g c"],
   goCalendar: ["g k"],
+  ...NOTE_TAB_KEYS,
 };
 
 /**
@@ -141,7 +170,8 @@ const OUTLOOK: ShortcutBindings = {
   prev: ["ArrowUp", "Ctrl+,"],
   open: ["Enter"],
   backToList: ["Escape"],
-  search: ["Alt+q", "Mod+k"],
+  globalSearch: ["Mod+k", "/"],
+  search: ["Alt+q"],
   commandPalette: ["Mod+p"],
   help: ["?"],
   archive: ["e"],
@@ -158,6 +188,7 @@ const OUTLOOK: ShortcutBindings = {
   goMail: ["Ctrl+Alt+1"],
   goCalendar: ["Ctrl+Alt+2"],
   goContacts: ["Ctrl+Alt+4"],
+  ...NOTE_TAB_KEYS,
 };
 
 /**
@@ -175,7 +206,8 @@ const THUNDERBIRD: ShortcutBindings = {
   prev: ["b", "ArrowUp"],
   open: ["Enter"],
   backToList: ["Escape"],
-  search: ["Ctrl+Shift+K", "Mod+k"],
+  globalSearch: ["Mod+k", "/"],
+  search: ["Ctrl+Shift+K"],
   commandPalette: ["Mod+p"],
   help: ["?"],
   archive: ["a"],
@@ -184,11 +216,14 @@ const THUNDERBIRD: ShortcutBindings = {
   undo: ["Ctrl+z"],
   star: ["s"],
   toggleRead: ["m"],
+  // Thunderbird's Ignore Thread (K): new replies in it are not shown as new.
+  mute: ["k"],
   // Thunderbird has no default key for a task from a message (its new-task
   // key, Ctrl+D, bookmarks the page in a browser); Shift+T as in Gmail.
   makeTask: ["Shift+T"],
   selectAll: ["Ctrl+a"],
   goContacts: ["Ctrl+Shift+B"],
+  ...NOTE_TAB_KEYS,
 };
 
 const PRESETS: Record<ShortcutPresetId, ShortcutBindings> = {
@@ -198,27 +233,74 @@ const PRESETS: Record<ShortcutPresetId, ShortcutBindings> = {
   off: {},
 };
 
-/** Per-action changes to a set (for rebinding later): [] removes an action's keys. */
+/** The user's own keys for some actions of a set ([] = the action has no key). */
 export type ShortcutOverrides = Partial<Record<ShortcutAction, readonly string[]>>;
+/** The user's own keys, per set (saved with the account; "off" has none). */
+export type ShortcutOverridesBySet = Partial<Record<ShortcutPresetId, ShortcutOverrides>>;
+
+export function isShortcutAction(v: unknown): v is ShortcutAction {
+  return typeof v === "string" && (SHORTCUT_ACTIONS as readonly string[]).includes(v);
+}
+
+/** A set's own keys, without the user's changes. */
+export function presetBindings(preset: ShortcutPresetId): ShortcutBindings {
+  return PRESETS[preset] ?? PRESETS[DEFAULT_SHORTCUT_PRESET];
+}
+
+/**
+ * The overrides as the server gave them, kept to what this app knows: sets
+ * that can be changed, actions it has, lists of key text. Anything else (an
+ * action of a newer version, a value written by hand) is left out.
+ */
+export function parseShortcutOverrides(raw: unknown): ShortcutOverridesBySet {
+  const out: ShortcutOverridesBySet = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [preset, actions] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isShortcutPreset(preset) || preset === "off" || !actions || typeof actions !== "object") continue;
+    const set: Partial<Record<ShortcutAction, readonly string[]>> = {};
+    for (const [action, keys] of Object.entries(actions as Record<string, unknown>)) {
+      if (!isShortcutAction(action) || !Array.isArray(keys)) continue;
+      set[action] = keys.filter((k): k is string => typeof k === "string" && k.trim() !== "");
+    }
+    if (Object.keys(set).length > 0) out[preset] = set;
+  }
+  return out;
+}
 
 /** The keys of a set, with the user's own changes on top. */
 export function resolveBindings(preset: ShortcutPresetId, overrides?: ShortcutOverrides): ShortcutBindings {
-  const base = PRESETS[preset] ?? PRESETS[DEFAULT_SHORTCUT_PRESET];
   if (preset === "off") return {};
-  return { ...base, ...(overrides ?? {}) };
+  const base = presetBindings(preset);
+  const out: ShortcutBindings = { ...base };
+  for (const [action, keys] of Object.entries(overrides ?? {}) as [ShortcutAction, readonly string[] | undefined][]) {
+    if (isShortcutAction(action) && keys) out[action] = keys;
+  }
+  return out;
 }
 
-/** Actions that may run from a text field (with Ctrl/⌘/Alt): search and the command palette. */
-export const ALLOWED_WHILE_TYPING: ReadonlySet<ShortcutAction> = new Set<ShortcutAction>(["search", "commandPalette"]);
+/** Actions that may run from a text field (with Ctrl/⌘/Alt): the searches, the command palette and the Notes keys (writing in a note). */
+export const ALLOWED_WHILE_TYPING: ReadonlySet<ShortcutAction> = new Set<ShortcutAction>([
+  "globalSearch",
+  "search",
+  "commandPalette",
+  "noteTabClose",
+  "noteTabNext",
+  "noteTabPrev",
+  "noteTabReopen",
+  "noteJump",
+]);
 
-export type ShortcutGroupId = "compose" | "navigation" | "actions" | "selection" | "jumping";
+/** Actions of the Notes view only (and its group in the ? dialog, shown there). */
+export const NOTES_ONLY: ReadonlySet<ShortcutAction> = new Set<ShortcutAction>(["noteTabClose", "noteTabNext", "noteTabPrev", "noteTabReopen", "noteJump"]);
+
+export type ShortcutGroupId = "compose" | "navigation" | "actions" | "selection" | "jumping" | "notes";
 
 /** How the ? dialog groups the actions (like Gmail's own list). */
 export const SHORTCUT_GROUPS: { id: ShortcutGroupId; actions: ShortcutAction[] }[] = [
   { id: "compose", actions: ["compose", "reply", "replyAll", "forward", "send"] },
   {
     id: "navigation",
-    actions: ["next", "prev", "nextInThread", "prevInThread", "open", "backToList", "search", "commandPalette", "help"],
+    actions: ["next", "prev", "nextInThread", "prevInThread", "open", "backToList", "globalSearch", "search", "commandPalette", "help"],
   },
   {
     id: "actions",
@@ -236,6 +318,7 @@ export const SHORTCUT_GROUPS: { id: ShortcutGroupId; actions: ShortcutAction[] }
       "moveTo",
       "label",
       "snooze",
+      "mute",
       "makeTask",
     ],
   },
@@ -247,4 +330,5 @@ export const SHORTCUT_GROUPS: { id: ShortcutGroupId; actions: ShortcutAction[] }
     id: "jumping",
     actions: ["goInbox", "goStarred", "goSnoozed", "goSent", "goDrafts", "goArchive", "goMail", "goContacts", "goCalendar"],
   },
+  { id: "notes", actions: ["noteJump", "noteTabClose", "noteTabNext", "noteTabPrev", "noteTabReopen"] },
 ];

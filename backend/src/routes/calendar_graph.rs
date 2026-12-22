@@ -113,3 +113,16 @@ pub async fn refresh(
     }
     view(&pool, svc, &session.user_hash, id).await
 }
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::{get, post, put, delete};
+
+    Routes::new()
+        .route("/calendar/microsoft", get(list))
+        .route("/calendar/microsoft/{id}", delete(remove))
+        .route("/calendar/microsoft/{id}/refresh", post(refresh))
+        .route("/calendar/microsoft/{id}/calendars/{cal}", put(update_calendar))
+        .authed()
+}

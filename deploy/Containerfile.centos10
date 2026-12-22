@@ -21,6 +21,9 @@ RUN npm install -g bun
 COPY frontend/package.json frontend/bun.lock ./
 RUN bun install
 
+# The frontend unit tests import rave-office's bridge modules from deploy/office,
+# and Next's build type-checks them.
+COPY deploy/office /app/deploy/office
 COPY frontend/ .
 RUN if [ -f public/stickers/manifest.json ]; then export NEXT_PUBLIC_FEATURE_STICKERS=true; else export NEXT_PUBLIC_FEATURE_STICKERS=false; fi && bun run build
 

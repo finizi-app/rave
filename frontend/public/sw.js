@@ -4,23 +4,38 @@ const BASE = new URL(self.registration.scope).pathname.replace(/\/$/, "");
 // Android and in the installed app, and keeps the app shell so it starts without
 // waiting for the network:
 // - build files (/_next/static/, hashed and never changed) and icons: from the
-//   cache, fetched once;
-// - pages: from the network, the cached copy only when the network fails or is
-//   slow (so a new deploy is picked up at once);
+//   cache, fetched once. Not worker scripts: a worker reads its chunk list
+//   from its own address (Turbopack's "#params=…"), the cache ignores that
+//   part, and a cached answer keeps the address it was stored under, so the
+//   worker started with an older build's chunks, which the server no longer
+//   has (#185);
+// - pages: from the network. The cached copy only when the network fails, or
+//   when it is slow (a phone waking up) and the copy belongs to the build the
+//   server sent last: a page of an older build would load chunks the server no
+//   longer has. When a page from the network shows a new build, the pages of
+//   older builds are dropped and open tabs are told (they reload into it);
 // - the API is never touched (mail data is kept by the app in IndexedDB).
-const STATIC_CACHE = "rave-static-v1";
-const PAGE_CACHE = "rave-pages-v1";
+// v2: drops v1, which could hold worker scripts with an older build's address
+// and the HTML page an older server sent for a missing chunk.
+const STATIC_CACHE = "rave-static-v2";
+// v3: pages carry the build they belong to (BUILD_HEADER).
+const PAGE_CACHE = "rave-pages-v3";
+// The build the server sent last (one entry, BUILD_KEY).
+const META_CACHE = "rave-meta-v1";
 // Things shared to the installed app (Web Share Target, see the manifest's
 // share_target) wait here until the app has put them in a new message.
 const SHARE_CACHE = "rave-share-v1";
 const MAX_STATIC = 300;
+const MAX_PAGES = 40;
 const PAGE_TIMEOUT_MS = 3000;
+const BUILD_HEADER = "x-rave-build";
+const BUILD_KEY = `${self.registration.scope}__build`;
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) =>
   event.waitUntil(
     (async () => {
-      const keep = new Set([STATIC_CACHE, PAGE_CACHE, SHARE_CACHE]);
+      const keep = new Set([STATIC_CACHE, PAGE_CACHE, META_CACHE, SHARE_CACHE]);
       for (const name of await caches.keys()) {
         if (name.startsWith("rave-") && !keep.has(name)) await caches.delete(name);
       }
@@ -37,19 +52,101 @@ function isStatic(path) {
   );
 }
 
+/** Worker scripts are left to the browser (see the top). */
+function isWorkerScript(request, url) {
+  return request.destination === "worker" || request.destination === "sharedworker" || url.hash !== "";
+}
+
 function isPage(request, path) {
   const rest = path.slice(BASE.length);
   // API responses (an attachment opened in a frame or tab is a navigation too)
   // are never cached here, and are left to the network and the app shell.
   if (rest.startsWith("/api/")) return false;
+  // A public link's page (/s/<token>) and the SSO onboarding page (whose
+  // address carries an invitation token): never kept, so no token stays in
+  // this cache.
+  if (rest.startsWith("/s/")) return false;
+  // WebDAV files and well-known responses are not app shells.
+  if (rest === "/dav" || rest.startsWith("/dav/")) return false;
+  if (rest.startsWith("/.well-known/")) return false;
+  if (rest === "/onboarding" || rest === "/onboarding.html" || rest === "/onboarding.txt" || rest.startsWith("/onboarding/")) return false;
   if (request.mode === "navigate") return true;
   // Next's static export: page HTML and the .txt payloads client navigation loads.
   return !rest.startsWith("/api/") && !rest.startsWith("/_next/") && (/\.(html|txt)$/.test(rest) || rest === "/manifest.webmanifest");
 }
 
-async function trim(cache) {
+async function trim(cache, max) {
   const keys = await cache.keys();
-  for (let i = 0; i < keys.length - MAX_STATIC; i++) await cache.delete(keys[i]);
+  for (let i = 0; i < keys.length - max; i++) await cache.delete(keys[i]);
+}
+
+/** Pages are kept by origin and pathname only: query strings can carry tokens. */
+function pageCacheKey(request) {
+  const url = new URL(request.url);
+  return url.origin + url.pathname;
+}
+
+/**
+ * The build id in a page of the app (Next puts it in the page's data as
+ * "b":"rave-…", see next.config.ts), or null (not an app page, or a .txt
+ * payload, which has none).
+ */
+function buildOf(text) {
+  const m = /\\?"b\\?"\s*:\s*\\?"(rave-[0-9a-z]+-[0-9a-z]+)\\?"/.exec(text);
+  return m ? m[1] : null;
+}
+
+/**
+ * Whether a cached page may answer while the network has not (yet). When the
+ * network failed (offline, the server restarting): any copy, better than
+ * nothing. When it is only slow: a copy of the build the server sent last,
+ * never one of an older build (its chunks are gone from the server).
+ */
+function mayServeCached({ networkFailed, cachedBuild, currentBuild }) {
+  if (networkFailed) return true;
+  return !!cachedBuild && cachedBuild === currentBuild;
+}
+
+let currentBuildMemo;
+async function currentBuild() {
+  if (currentBuildMemo === undefined) {
+    const res = await (await caches.open(META_CACHE)).match(BUILD_KEY);
+    currentBuildMemo = res ? (await res.text()) || null : null;
+  }
+  return currentBuildMemo;
+}
+
+/** Tell open tabs which build the server has now (they reload into a new one). */
+async function announceBuild(build, client) {
+  const targets = client ? [client] : await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const c of targets) c.postMessage({ type: "rave-build", build });
+}
+
+/**
+ * Keep a page from the network, marked with its build. A page of a new build
+ * drops the pages of older builds (a slow network must not bring them back)
+ * and is announced to open tabs.
+ */
+async function storePage(cache, key, res) {
+  const text = await res.text();
+  const build = buildOf(text);
+  const headers = new Headers(res.headers);
+  // The text is already decoded: no encoding or length of the wire copy.
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  if (build) headers.set(BUILD_HEADER, build);
+  await cache.put(key, new Response(text, { status: res.status, statusText: res.statusText, headers }));
+  if (build && build !== (await currentBuild())) {
+    currentBuildMemo = build;
+    await (await caches.open(META_CACHE)).put(BUILD_KEY, new Response(build));
+    for (const req of await cache.keys()) {
+      if (req.url === key) continue;
+      const old = await cache.match(req);
+      if (!old || old.headers.get(BUILD_HEADER) !== build) await cache.delete(req);
+    }
+    await announceBuild(build);
+  }
+  void trim(cache, MAX_PAGES);
 }
 
 async function cacheFirst(request) {
@@ -57,32 +154,47 @@ async function cacheFirst(request) {
   const hit = await cache.match(request);
   if (hit) return hit;
   const res = await fetch(request);
-  if (res.ok && res.type === "basic") {
+  // Never an HTML page as a build file (an older server answered a missing
+  // chunk with the app's page).
+  const type = res.headers?.get("content-type") || "";
+  if (res.ok && res.type === "basic" && !type.startsWith("text/html")) {
     await cache.put(request, res.clone());
-    void trim(cache);
+    void trim(cache, MAX_STATIC);
   }
   return res;
 }
 
-async function networkFirst(request) {
-  const cache = await caches.open(PAGE_CACHE);
+function networkFirst(event) {
+  const request = event.request;
+  const key = pageCacheKey(request);
+  const cacheP = caches.open(PAGE_CACHE);
+  // Stored (and a new build announced) even after a cached copy has answered:
+  // the worker is kept alive until then.
   const network = fetch(request).then(async (res) => {
-    if (res.ok && res.type === "basic") await cache.put(request, res.clone());
+    if (res.ok && res.type === "basic") await storePage(await cacheP, key, res.clone());
     return res;
   });
-  // A slow network (a phone waking up) falls back to the cached page after a
-  // moment; the fresh copy is still stored for next time.
-  const timeout = new Promise((resolve) => setTimeout(resolve, PAGE_TIMEOUT_MS));
-  try {
-    const res = await Promise.race([network, timeout.then(() => undefined)]);
-    if (res) return res;
-    const cached = await cache.match(request);
-    return cached || (await network);
-  } catch {
-    const cached = await cache.match(request, { ignoreSearch: true });
-    if (cached) return cached;
-    throw new Error("offline and not cached");
-  }
+  event.waitUntil(network.catch(() => {}));
+  return (async () => {
+    const cache = await cacheP;
+    const cachedIf = async (networkFailed) => {
+      const cached = await cache.match(key);
+      if (!cached) return undefined;
+      const cachedBuild = cached.headers?.get(BUILD_HEADER) || null;
+      return mayServeCached({ networkFailed, cachedBuild, currentBuild: await currentBuild() }) ? cached : undefined;
+    };
+    const timeout = new Promise((resolve) => setTimeout(resolve, PAGE_TIMEOUT_MS));
+    try {
+      const res = await Promise.race([network, timeout.then(() => undefined)]);
+      if (res) return res;
+      // Slow: a copy of the current build, else keep waiting.
+      return (await cachedIf(false)) || (await network);
+    } catch {
+      const cached = await cachedIf(true);
+      if (cached) return cached;
+      throw new Error("offline and not cached");
+    }
+  })();
 }
 
 self.addEventListener("fetch", (event) => {
@@ -94,11 +206,24 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (request.method !== "GET") return;
+  if (isWorkerScript(request, url)) return;
   if (isStatic(url.pathname)) {
     event.respondWith(cacheFirst(request));
   } else if (isPage(request, url.pathname)) {
-    event.respondWith(networkFirst(request));
+    event.respondWith(networkFirst(event));
   }
+});
+
+// A tab asks which build the server sent last (it may have started from a
+// cached page before the announcement could reach it).
+self.addEventListener("message", (event) => {
+  if (event.data?.type !== "rave-build?") return;
+  event.waitUntil(
+    (async () => {
+      const build = await currentBuild();
+      if (build && event.source) await announceBuild(build, event.source);
+    })(),
+  );
 });
 
 // --- Web Share Target ---
@@ -134,7 +259,7 @@ function shareText(value) {
 }
 
 // Some apps share a file without a type (or as octet-stream): its name decides.
-const SHARE_EXTENSIONS = /\.(pdf|zip|docx?|xlsx?|pptx?|od[tsp]|rtf|txt|csv|eml|ics|vcf)$/i;
+const SHARE_EXTENSIONS = /\.(pdf|zip|docx?|xlsx?|pptx?|od[tsp]|rtf|txt|csv|eml|ics|vcf|vcard)$/i;
 
 function shareTypeAllowed(type, name) {
   return SHARE_TYPES.some((re) => re.test((type || "").toLowerCase())) || SHARE_EXTENSIONS.test(name || "");
@@ -240,6 +365,8 @@ self.addEventListener("push", (event) => {
       }
       // Count-only updates are for the Android app; nothing to show.
       if (data.kind === "badge") return;
+      // Started now, while the rest is worked out.
+      const avatar = pushAvatar(data.avatar);
       const reminder = data.kind === "reminder";
       const test = data.kind === "test";
       // Mail: the open Rav window shows its own toast. Calendar reminders are
@@ -248,20 +375,79 @@ self.addEventListener("push", (event) => {
         const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
         if (windows.some((c) => c.focused && c.visibilityState === "visible")) return;
       }
-      await self.registration.showNotification(data.title || "New email", {
-        body: reminder ? reminderBody(data) : data.body || "",
-        tag: data.tag || "rav",
+      const tag = data.tag || "rav";
+      let title = data.title || "New email";
+      let body = reminder ? reminderBody(data) : data.body || "";
+      // New mail onto the folder's notification still showing: it says how
+      // many came since (not the unread count, which is for the icon badge).
+      const count = typeof data.count === "number" && data.count > 0 ? data.count : 0;
+      let newCount = count;
+      if (count && !data.kind) {
+        const earlier = await shownNewCount(tag);
+        if (earlier > 0) {
+          newCount = Math.min(earlier + count, 9999);
+          // The latest mail: its sender and subject (the body of a push of several).
+          const latest = count > 1 ? data.body : data.title;
+          title = `${newCount} new emails`;
+          body = latest || body;
+        }
+      }
+      await self.registration.showNotification(title, {
+        body,
+        tag,
         renotify: true,
         requireInteraction: reminder,
         // The user's notification sound is off (Settings → Notifications).
         silent: data.silent === true,
-        icon: BASE + (data.icon || "/icon-192.png"),
+        // The sender's picture as the icon, and a chat picture's thumbnail
+        // (Chrome and Edge show `image`; others leave it out): short-lived
+        // signed paths on this server, fetched by the browser without cookies.
+        icon: (await avatar) || BASE + (data.icon || "/icon-192.png"),
+        image: pushPicture(data.image),
         badge: BASE + (data.badge || "/icon-badge.png"),
-        data: { hash: data.hash || "" },
+        data: { hash: data.hash || "", newCount },
       });
     })(),
   );
 });
+
+// A picture's signed path from the payload (`/api/push/img/…`, see the
+// server's push_images) as a URL under BASE; anything else is ignored.
+const PUSH_PICTURE = /^\/api\/push\/img\/[A-Za-z0-9_\-/]+$/;
+function pushPicture(path) {
+  return typeof path === "string" && PUSH_PICTURE.test(path) && !path.includes("..") ? BASE + path : undefined;
+}
+
+// The sender's picture as the icon only once it loads (within AVATAR_WAIT_MS):
+// a path whose picture cannot be made (a slow homeserver, an SVG avatar) would
+// otherwise leave the notification with no icon instead of the app's. The
+// server sends it with a 15-minute cache life, so the notification's own fetch
+// takes it from the HTTP cache.
+const AVATAR_WAIT_MS = 3000;
+async function pushAvatar(path) {
+  const url = pushPicture(path);
+  if (!url) return undefined;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), AVATAR_WAIT_MS);
+  try {
+    const res = await fetch(url, { credentials: "omit", signal: ctrl.signal });
+    return res.ok ? url : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The new mails a notification still showing with this tag stands for (0: none showing).
+async function shownNewCount(tag) {
+  try {
+    const shown = (await self.registration.getNotifications?.({ tag })) || [];
+    return shown.reduce((n, s) => Math.max(n, (s.data && s.data.newCount) || 0), 0);
+  } catch {
+    return 0;
+  }
+}
 
 // "In 10 min · 09:30 · Room 3", in the device's own time zone and language.
 function reminderBody(data) {

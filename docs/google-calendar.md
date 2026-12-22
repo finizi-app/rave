@@ -1,62 +1,8 @@
 # Google calendars, tasks and contacts
 
-Rave can show and edit the calendars, [tasks](tasks.md) and contacts of one or more Google
-accounts (Settings → My account → Accounts, the Google account's card). Rave only calls Google;
-it needs no public address.
+This page has moved:
 
-Google requires each installation to have its own OAuth client:
-
-1. In Google Cloud Console, create a project and enable the **Google Calendar API**. For Google
-   Tasks enable the **Google Tasks API** too, for Google Contacts the **People API**.
-2. Configure the OAuth consent screen: *External*, and **publish** it. Add the scopes
-   `https://www.googleapis.com/auth/calendar`, and for the switches you want to offer
-   `https://www.googleapis.com/auth/tasks` (Tasks) and
-   `https://www.googleapis.com/auth/contacts` (Contacts). Unpublished apps lose access after
-   7 days; an unverified app shows a warning on consent, which is fine for your own server.
-3. Create an OAuth client of type **Web application** with the redirect URI
-   `https://<your host>/api/calendar/google/callback`.
-4. Set in `.env`:
-
-   ```
-   GOOGLE_CLIENT_ID=...
-   GOOGLE_CLIENT_SECRET=...
-   GOOGLE_REDIRECT_URI=https://<your host>/api/calendar/google/callback
-   ```
-
-**Tasks and contacts are asked for only when used.** Connecting an account asks Google for the
-calendar only. When a user turns on *Sync tasks* or *Sync contacts* on a Google account's card,
-Rave asks Google once more for that scope alone (*Approve access at Google*, an incremental
-grant): the calendar access stays as it is, and accounts connected before keep working without
-it. An installation set up for calendars alone therefore needs, before its users turn either
-switch on: the Tasks API and/or the People API enabled in the same Cloud project, and the
-`.../auth/tasks` and/or `.../auth/contacts` scopes added to the consent screen. Until an API is
-enabled, the account's card says so in words and links to the console page that enables it.
-
-## What Google Contacts does
-
-- The account's **My Contacts** become an address book named *My Contacts*, both ways (Other
-  contacts are not synced). Names, email addresses, phone numbers and postal addresses with their
-  kinds, company, notes, birthdays and photos (fetched from Google's photo hosts only, never
-  Google's placeholder) are read; changes made in Rave go back with only the changed fields,
-  new contacts can be saved into it, and deleting a contact deletes it at Google.
-- A contact of Rave's own with any of a Google contact's email addresses is **linked** to it
-  instead of doubled: it shows the Google contact's details while linked (keeping its favourite
-  mark and counts) and gets its own back if the link ends. When one Google contact matches
-  several of your contacts, the one with its earliest address in Google's order is linked; the
-  others stay as they are. The first sync's result ("1,840 linked to your contacts, 312 added")
-  is shown on the account's card until dismissed.
-- If Google changed a contact meanwhile, Rave applies your change on top of Google's copy; when
-  you both changed the same field, Google's version is kept and Rave says so.
-- Switching *Sync contacts* off, or removing the account, asks whether its contacts stay in
-  Rave as Rave's own (the default, with their photos) or leave Rave. Nothing is ever deleted at
-  Google by that.
-- Synced with the calendars (and when the Contacts view opens, at most once a minute), with
-  Google's sync tokens; at most 20,000 contacts and 50 MB per account, stored in batches.
-- **Contacts without an email address** (a phone number, a name or a company is enough) are
-  synced both ways like the others, each as a contact of its own (found by the Google contact,
-  never matched to another contact); they are not offered as recipients.
-
-## Good to know
-
-Google Workspace accounts may need the admin to trust the client under Security → API controls.
-Refresh tokens are stored encrypted in the user's database.
+- Setting up the Google connection (the OAuth client): [Google calendars](calendar.md#google-calendars).
+- Google Tasks, Google Contacts and Drive import, asked for only when used:
+  [Google: tasks, contacts and Drive](other-accounts.md#google-tasks-contacts-and-drive).
+- What Google Contacts does: [Google Contacts](contacts.md#google-contacts).

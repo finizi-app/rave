@@ -8,8 +8,8 @@ import { refreshLayout } from "@/lib/layout";
 // header (the phone's top bar), and the actions run per source folder. That
 // the results reload afterwards: hooks/__tests__/searchRefresh.test.tsx.
 
-// The chat block over the results has its own tests (ChatSearch.test.tsx).
-vi.mock("@/components/chat/ChatSearchSection", () => ({ ChatSearchSection: () => null }));
+vi.mock("@/hooks/useMute", async () => (await import("@/test/muteFollowUpMocks")).muteModule);
+vi.mock("@/hooks/useFollowUps", async () => (await import("@/test/muteFollowUpMocks")).followUpModule);
 vi.mock("framer-motion", async () => {
   const React = await import("react");
   return {
@@ -41,6 +41,14 @@ const data = vi.hoisted(() => ({ results: [] as ReturnType<typeof hit>[] }));
 const flags = vi.hoisted(() => vi.fn(async () => ({ failed_uids: [] })));
 const bulkMove = vi.hoisted(() => vi.fn(async () => ({ failed_uids: [] })));
 const bulkDelete = vi.hoisted(() => vi.fn(async () => ({ failed_uids: [] })));
+const exportMbox = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("@/hooks/useExportMbox", () => ({ useExportMbox: () => exportMbox }));
+// Notes' Save as note: not part of these tests (it reads the server's capabilities).
+vi.mock("@/components/notebook/NoteFromMail", () => ({ useNoteFromMail: () => ({ actions: null, dialog: null }) }));
+vi.mock("@/components/shared/DemoLocked", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/shared/DemoLocked")>()),
+  useDemo: () => false,
+}));
 
 vi.mock("@/hooks/useSearch", () => ({
   useSearch: () => ({
@@ -62,11 +70,20 @@ vi.mock("@/hooks/useMessages", () => ({
   useBulkDeleteMessages: () => ({ mutateAsync: bulkDelete }),
 }));
 vi.mock("@/hooks/useFolders", () => ({
-  useFolders: () => ({ data: { folders: [{ name: "INBOX" }, { name: "Work" }, { name: "Archive" }, { name: "Trash" }] } }),
+  useFolders: () => ({
+    data: { folders: ["INBOX", "Work", "Archive", "Trash"].map((name) => ({ name, id: `${name}-id` })) },
+  }),
+}));
+vi.mock("@/hooks/useSpamReport", () => ({ useReportSpam: () => ({ mutate: vi.fn() }) }));
+vi.mock("@/hooks/useBulkJobs", () => ({
+  useCurrentMatchingSet: () => null,
+  useMatchingCount: () => ({ data: undefined }),
+  useStartBulkJob: () => ({ mutate: vi.fn() }),
 }));
 vi.mock("@/hooks/useTags", () => ({
   useTags: () => ({ data: { tags: [] } }),
   useBulkAddTag: () => ({ mutate: vi.fn() }),
+  useBulkRemoveTag: () => ({ mutate: vi.fn() }),
   useTagMessages: () => ({ data: undefined }),
 }));
 vi.mock("@/hooks/useFolderSources", () => ({ useListScope: () => undefined, useListTitle: () => "Inbox" }));
@@ -115,6 +132,19 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("mail search is mail only", () => {
+  it("lists the mail hits and no chat messages (those are in global search and the chat's own search)", () => {
+    const fetchMock = vi.fn<(input: RequestInfo | URL) => Promise<Response>>(async () => new Response("{}", { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<SearchResults />);
+    expect(document.querySelectorAll("[data-search-result-uid]")).toHaveLength(4);
+    expect(screen.queryByTestId("chat-search-section")).toBeNull();
+    expect(screen.queryByTestId("chat-search-hit")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Chats" })).toBeNull();
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/chat/search"))).toBe(false);
+  });
+});
 
 describe("selecting search results", () => {
   it("selects with the row's box, by folder (the same UID in two folders is two hits)", () => {
@@ -191,6 +221,18 @@ describe("selecting search results", () => {
     expect(bulkMove).toHaveBeenCalledWith({ fromFolder: "Work", toFolder: "Trash", uids: [1, 3] });
     expect(bulkDelete).not.toHaveBeenCalled();
     expect(selected()).toEqual([]);
+  });
+
+  it("exports the selected hits across folders as one mbox, by folder id", () => {
+    render(<SearchResults />);
+    act(() => useUiStore.getState().selectAllMessages(["1:INBOX", "3:Work"]));
+    fireEvent.click(screen.getByRole("button", { name: "Export as mbox" }));
+    expect(exportMbox).toHaveBeenCalledWith({
+      kind: "messages",
+      messages: [{ folder: "INBOX-id", uid: 1 }, { folder: "Work-id", uid: 3 }],
+    });
+    // Nothing changed: the selection stays.
+    expect(selected()).toEqual(["1:INBOX", "3:Work"]);
   });
 
   it("marks read, archives and moves each hit in its own folder", async () => {

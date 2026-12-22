@@ -1,28 +1,47 @@
 name: AIO image
 
-# The all-in-one image (deploy/aio: Rave + Dovecot in one container, for
-# Unraid and TrueNAS SCALE), published as ghcr.io/<owner>/rave-aio:
+# The all-in-one image (deploy/aio: Rave, Dovecot and the chat in one
+# container, for Unraid, TrueNAS SCALE and Synology), published as
+# ghcr.io/<owner>/rave-aio in two variants:
 #
-#   <version>   e.g. 0.11.0, the release's Rave with the Dovecot pinned in it
-#   <minor>     e.g. 0.11
-#   latest      the newest release
+#   default                    full (+ every bridge)
+#   <version>   e.g. 0.11.0    <version>-full   e.g. 0.11.0-full
+#   <minor>     e.g. 0.11      <minor>-full     e.g. 0.11-full
+#   latest      the newest     full             the newest release
 #
-# Built from the published Rave image of that release (nothing is compiled
-# here) on top of the Dovecot image deploy/aio/Dockerfile pins, so Rave and
-# Dovecot move in lockstep: a Dovecot upgrade comes with a Rave release.
+# Built from the published Rave and rave-office images of that release
+# (nothing of Rave or its Office converter is compiled here) on top of the
+# Dovecot image deploy/aio/Dockerfile pins, with the chat binaries
+# deploy/lxc/rave-admin pins, so they move in lockstep with the stack: an
+# upgrade of any of them comes with a Rave release.
 #
-#   - On a release: called by ci.yml once the release's Rave image is pushed.
+#   - On a release candidate: called by ci.yml (a "Release X.Y.Z" commit on
+#     develop) with `candidate: <sha>`, from the candidate's Rave and
+#     rave-office images; pushed as candidate-<sha> and candidate-<sha>-full.
+#     release.yml gives those images the release tags; nothing is built then.
 #   - Weekly: the newest release is built again from scratch (fresh base
-#     image, Debian's security updates applied) under the same tags, so an
-#     install that pulls `latest` or its version tag gets them.
+#     image, Debian's security updates applied, ffmpeg rebuilt from Debian's
+#     current source) under the same tags, so an install that pulls
+#     `latest`/`full` or its version tag gets them.
 #   - By hand (workflow_dispatch): any release, e.g. after a Dovecot image
-#     rebuild; `latest` moves only for the newest release.
+#     rebuild; `latest` and `full` move only for the newest release.
+#
+# One native runner per architecture (no QEMU: ffmpeg is compiled in the
+# build), each variant built, tested with
+# deploy/aio/test.sh on that architecture and pushed by digest; the
+# `manifest` job joins the two architectures under the tags once all four
+# builds passed.
 
 on:
   workflow_call:
     inputs:
       version:
         description: Release tag (v0.11.0); empty for the newest
+        type: string
+        required: false
+        default: ""
+      candidate:
+        description: A release candidate's commit (full sha) on develop, instead of a release
         type: string
         required: false
         default: ""
@@ -42,14 +61,22 @@ permissions:
   packages: write
 
 concurrency:
-  group: aio-${{ inputs.version || 'newest' }}
+  group: aio-${{ inputs.candidate || inputs.version || 'newest' }}
   cancel-in-progress: false
 
 jobs:
-  aio:
-    name: AIO image (build, test, push)
+  release:
+    name: Which release
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
+      version: ${{ steps.rel.outputs.version }}
+      minor: ${{ steps.rel.outputs.minor }}
+      latest: ${{ steps.rel.outputs.latest }}
+      # The Rave and rave-office image tag it is built from.
+      from: ${{ steps.rel.outputs.from }}
+      dovecot: ${{ steps.dovecot.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,8 +86,22 @@ jobs:
         id: rel
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          CANDIDATE: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
+          if [[ -n $CANDIDATE ]]; then
+            git rev-parse -q --verify "$CANDIDATE^{commit}" >/dev/null || { echo "::error::no commit $CANDIDATE"; exit 1; }
+            version=$(git show "$CANDIDATE:backend/Cargo.toml" | grep -m1 '^version' | sed -E 's/version = "(.*)"/\1/')
+            {
+              echo "tag=$CANDIDATE"
+              echo "version=$version"
+              echo "minor=$(cut -d. -f1-2 <<<"$version")"
+              echo "latest=false"
+              echo "from=candidate-$CANDIDATE"
+            } >> "$GITHUB_OUTPUT"
+            echo "Building rave-aio $version, release candidate $CANDIDATE"
+            exit 0
+          fi
           newest=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
           tag=${INPUT_VERSION:-$newest}
           [[ $tag == v* ]] || tag="v$tag"
@@ -71,6 +112,7 @@ jobs:
             echo "version=$version"
             echo "minor=$(cut -d. -f1-2 <<<"$version")"
             echo "latest=$([[ $tag == "$newest" ]] && echo true || echo false)"
+            echo "from=$version"
           } >> "$GITHUB_OUTPUT"
           echo "Building rave-aio $version (newest release: $newest)"
 
@@ -84,73 +126,212 @@ jobs:
         id: dovecot
         run: |
           pin=$(sed -n 's/^ARG DOVECOT_IMAGE=//p' deploy/aio/Dockerfile)
+          pin=${pin%@*}
           version=${pin#*:}
-          echo "image=$pin" >> "$GITHUB_OUTPUT"
           echo "version=${version%-root}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: AIO ${{ matrix.variant }} ${{ matrix.arch }} (build, test, push)
+    needs: [release]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, full]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      BUILD_ARGS: |
+        AIO_VARIANT=${{ matrix.variant }}
+        RAVE_IMAGE=ghcr.io/${{ github.repository }}:${{ needs.release.outputs.from }}
+        OFFICE_IMAGE=ghcr.io/${{ github.repository }}-office:${{ needs.release.outputs.from }}
+        RAVE_VERSION=${{ needs.release.outputs.version }}
+        DOVECOT_VERSION=${{ needs.release.outputs.dovecot }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      # Releases before the chat came to the AIO image have no full variant.
+      - name: Variants of this release
+        id: has
+        run: |
+          if [[ ${{ matrix.variant }} == default ]] || grep -q '^ARG AIO_VARIANT=' deploy/aio/Dockerfile; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "${{ needs.release.outputs.tag }} has no ${{ matrix.variant }} variant"
+          fi
 
       - name: Image name
         run: echo "AIO_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-aio" >> "$GITHUB_ENV"
 
-      - name: Set up QEMU (arm64)
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
+        if: steps.has.outputs.build == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
+        if: steps.has.outputs.build == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.AIO_IMAGE }}
-          tags: |
-            type=raw,value=${{ steps.rel.outputs.version }}
-            type=raw,value=${{ steps.rel.outputs.minor }}
-            type=raw,value=latest,enable=${{ steps.rel.outputs.latest }}
-          labels: |
-            org.opencontainers.image.title=rave-aio
-            org.opencontainers.image.version=${{ steps.rel.outputs.version }}
-
       # No cache and a fresh pull: the point of the weekly run is the newest
-      # Debian packages and Dovecot image. Only an apt upgrade and copies, so
-      # it is quick even for arm64 under QEMU.
-      - name: Build (amd64, for the test)
+      # Debian packages and base images.
+      - name: Build (for the test)
+        if: steps.has.outputs.build == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/aio/Dockerfile
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           pull: true
           no-cache: true
           load: true
           tags: rave-aio:ci
-          build-args: |
-            RAVE_IMAGE=ghcr.io/${{ github.repository }}:${{ steps.rel.outputs.version }}
-            RAVE_VERSION=${{ steps.rel.outputs.version }}
-            DOVECOT_VERSION=${{ steps.dovecot.outputs.version }}
+          build-args: ${{ env.BUILD_ARGS }}
+
+      - name: Size
+        if: steps.has.outputs.build == 'true'
+        run: |
+          docker image inspect -f '{{.Size}}' rave-aio:ci | awk '{ printf "rave-aio ${{ matrix.variant }} ${{ matrix.arch }}: %.0f MB\n", $1 / 1e6 }'
+
+      # The test script of this workflow's commit, in the release's checkout
+      # (it reads that release's Dockerfile and rave-aio beside it): a fix to
+      # the test reaches a release built again by hand.
+      - name: Test script from this commit
+        if: steps.has.outputs.build == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: workflow-src
+          sparse-checkout: deploy/aio/test.sh
+          sparse-checkout-cone-mode: false
 
       - name: Test (deploy/aio/test.sh)
-        run: RAVE_AIO_TEST_IMAGE=rave-aio:ci bash deploy/aio/test.sh
+        if: steps.has.outputs.build == 'true'
+        run: |
+          cp workflow-src/deploy/aio/test.sh deploy/aio/test.sh
+          rm -rf workflow-src
+          RAVE_AIO_TEST_IMAGE=rave-aio:ci bash deploy/aio/test.sh
 
-      - name: Build and push (amd64, arm64)
+      # The same build again, from the builder's cache of the one tested.
+      - name: Push by digest
+        if: steps.has.outputs.build == 'true'
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/aio/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            RAVE_IMAGE=ghcr.io/${{ github.repository }}:${{ steps.rel.outputs.version }}
-            RAVE_VERSION=${{ steps.rel.outputs.version }}
-            DOVECOT_VERSION=${{ steps.dovecot.outputs.version }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.AIO_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.title=rave-aio
+            org.opencontainers.image.version=${{ needs.release.outputs.version }}
+          build-args: ${{ env.BUILD_ARGS }}
+
+      - name: Export digest
+        if: steps.has.outputs.build == 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.push.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: steps.has.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aio-digests-${{ matrix.variant }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    name: AIO ${{ matrix.variant }} (tags)
+    needs: [release, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, full]
+    steps:
+      - name: Download digests
+        # None for a release without the full variant.
+        continue-on-error: ${{ matrix.variant != 'default' }}
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: aio-digests-${{ matrix.variant }}-*
+          merge-multiple: true
+
+      - name: Tags
+        id: tags
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          MINOR: ${{ needs.release.outputs.minor }}
+          FROM: ${{ needs.release.outputs.from }}
+          LATEST: ${{ needs.release.outputs.latest }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-aio"
+          if [[ $FROM == candidate-* ]]; then
+            # A candidate: only its own tag; release.yml adds the release tags.
+            if [[ $VARIANT == full ]]; then tags="$image:$FROM-full"; else tags="$image:$FROM"; fi
+          elif [[ $VARIANT == full ]]; then
+            tags="$image:$VERSION-full $image:$MINOR-full"
+            [[ $LATEST != true ]] || tags="$tags $image:full"
+          else
+            tags="$image:$VERSION $image:$MINOR"
+            [[ $LATEST != true ]] || tags="$tags $image:latest"
+          fi
+          n=$(find "$RUNNER_TEMP/digests" -type f 2>/dev/null | wc -l)
+          echo "$VARIANT: $n digests; tags: $tags"
+          if [[ $n -ne 2 ]]; then
+            [[ $VARIANT != default ]] || { echo "::error::expected 2 digests (amd64, arm64), got $n"; exit 1; }
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "push=true"
+            echo "image=$image"
+            echo "tags=$tags"
+            echo "first=${tags%% *}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: steps.tags.outputs.push == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: steps.tags.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the manifest list and push
+        if: steps.tags.outputs.push == 'true'
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ steps.tags.outputs.image }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          args=()
+          for t in $TAGS; do args+=(-t "$t"); done
+          refs=()
+          for d in *; do refs+=("$IMAGE@sha256:$d"); done
+          docker buildx imagetools create "${args[@]}" "${refs[@]}"
 
       - name: Inspect
-        run: docker buildx imagetools inspect "$AIO_IMAGE:${{ steps.rel.outputs.version }}"
+        if: steps.tags.outputs.push == 'true'
+        env:
+          FIRST: ${{ steps.tags.outputs.first }}
+        run: docker buildx imagetools inspect "$FIRST"

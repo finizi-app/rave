@@ -171,8 +171,9 @@ pub enum IdleState {
     Connecting,
     /// Connected and idling since (Unix seconds).
     Connected { since: i64 },
-    /// The last attempt failed; retried after a back-off.
-    Failed { at: i64, error: String },
+    /// The last attempt failed (at), failing since the first failure after the
+    /// last connection (since); retried after a back-off.
+    Failed { at: i64, since: i64, error: String },
 }
 
 static IDLE_STATE: std::sync::LazyLock<DashMap<(String, String), IdleState>> = std::sync::LazyLock::new(DashMap::new);
@@ -186,6 +187,17 @@ fn unix_now() -> i64 {
 
 fn set_state(user_hash: &str, folder: &str, state: IdleState) {
     IDLE_STATE.insert((user_hash.to_string(), folder.to_string()), state);
+}
+
+/// A failed attempt: the time it has been failing since carries over from
+/// the attempts before it (the mail view warns when that gets long).
+fn set_failed(user_hash: &str, folder: &str, error: String) {
+    let now = unix_now();
+    let since = match IDLE_STATE.get(&(user_hash.to_string(), folder.to_string())).map(|s| s.clone()) {
+        Some(IdleState::Failed { since, .. }) => since,
+        _ => now,
+    };
+    set_state(user_hash, folder, IdleState::Failed { at: now, since, error });
 }
 
 /// The state of the user's IDLE connection (INBOX), or None when none runs.
@@ -235,7 +247,7 @@ async fn idle_loop(
                 break;
             }
             Err(e) if e == AUTH_FAILED => {
-                set_state(user_hash, folder, IdleState::Failed { at: unix_now(), error: "The mail server rejected the login".to_string() });
+                set_failed(user_hash, folder, "The mail server rejected the login".to_string());
                 // The password no longer works (changed elsewhere). Retrying
                 // every minute would get the server's address banned by auth
                 // penalties or fail2ban: drop a background login that uses it,
@@ -247,7 +259,7 @@ async fn idle_loop(
                 tokio::time::sleep(AUTH_RETRY).await;
             }
             Err(e) => {
-                set_state(user_hash, folder, IdleState::Failed { at: unix_now(), error: e.clone() });
+                set_failed(user_hash, folder, e.clone());
                 tracing::warn!(
                     user_hash = %user_hash,
                     folder = %folder,
@@ -276,7 +288,8 @@ async fn run_idle_session(
 ) -> Result<(), String> {
     use imap::client::connect;
 
-    let mut session = connect(creds, transport.imap_connect_host_for(&creds.host), &transport.imap_connector)
+    let target = transport.imap_connect_target(&creds.host, creds.port, creds.tls).await.map_err(|e| e.to_string())?;
+    let mut session = connect(creds, &target, &transport.imap_connector)
         .await
         .map_err(|e| match e {
             crate::imap::error::ImapError::AuthenticationFailed => AUTH_FAILED.to_string(),
@@ -395,6 +408,7 @@ async fn run_idle_session(
 /// must be `'static`, so it can't hold borrows into `new_messages`).
 struct OwnedMessageContext {
     from_address: String,
+    from_name: String,
     to_addresses: String,
     cc_addresses: String,
     subject: String,
@@ -418,12 +432,24 @@ pub(crate) struct MessageProcessingCtx<'a> {
     pub db_pool_manager: &'a db::pool::DbPoolManager,
 }
 
+/// New mail is handled this many messages at a time, the new-mail mark moving
+/// after each chunk: a batch cut short (the worker's time limit, a body rule
+/// waiting on a slow server, a restart) resumes after the last chunk done
+/// instead of repeating forwards, webhooks and notifications for its start.
+pub(crate) const NEW_MAIL_CHUNK: usize = 5;
+
 /// Apply vacation responder and filter rules to messages with uid > max_uid_before in INBOX.
 /// Runs as a background task - any error is logged and silently dropped.
-pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_before: u32) {
+///
+/// Returns the highest INBOX UID it looked at (mail it skipped included), for
+/// the new-mail mark ([`super::new_mail_mark`]); `None` when it could not read
+/// the new mail at all. With `mark` (the INBOX UIDVALIDITY) the mark also
+/// moves after each chunk of [`NEW_MAIL_CHUNK`] messages handled.
+pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_before: u32, mark: Option<u32>) -> Option<u32> {
     let MessageProcessingCtx { user_hash, config, creds, smtp_client, imap_client, transport, event_bus, db_pool_manager } = ctx;
     struct InitialData {
         new_messages: Vec<db::messages::CachedMessage>,
+        max_uid: Option<u32>,
         vacation: db::vacation::VacationResponder,
         rules: Vec<db::filters::FilterRule>,
     }
@@ -432,12 +458,19 @@ pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_
     let initial = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
         // Fetch new messages from the DB cache.
         let mut new_messages = db::messages::get_messages_after_uid(conn, "INBOX", max_uid_before)?;
+        let max_uid = new_messages.iter().map(|m| m.uid).max();
         // Mail back from snooze is not new: no filter rules, vacation reply or notification.
         new_messages.retain(|m| !crate::snooze::was_returned(&owner, m.message_id.as_deref()));
         // Nor is mail brought by "Import the whole account" (crate::fetch::import).
         new_messages.retain(|m| !db::fetch_import::is_quiet(conn, "INBOX", m.uid, m.message_id.as_deref()));
+        // Nor mail of a muted conversation (the sync archives it; this is
+        // for what could not be moved): no rules, vacation reply,
+        // notification or webhook (crate::mute).
+        if db::mute::has_any(conn) {
+            new_messages.retain(|m| !db::mute::is_muted(conn, m.message_id.as_deref(), m.in_reply_to.as_deref(), m.references_header.as_deref(), None));
+        }
         if new_messages.is_empty() {
-            return Ok(InitialData { new_messages, vacation: db::vacation::VacationResponder {
+            return Ok(InitialData { new_messages, max_uid, vacation: db::vacation::VacationResponder {
                 enabled: false,
                 subject: String::new(),
                 body: String::new(),
@@ -461,192 +494,254 @@ pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_
             Vec::new()
         });
 
-        Ok(InitialData { new_messages, vacation, rules })
+        Ok(InitialData { new_messages, max_uid, vacation, rules })
     })
     .await;
 
-    let InitialData { new_messages, vacation, rules } = match initial {
+    let InitialData { new_messages, max_uid, vacation, rules } = match initial {
         Ok(data) => data,
         Err(e) => {
             tracing::warn!(error = %e, "process_new_messages: failed to open DB or query new messages");
-            return;
+            return None;
         }
     };
 
     if new_messages.is_empty() {
-        return;
+        return max_uid;
+    }
+    // Not the inbox's first load (all its mail looks new then).
+    if max_uid_before > 0 {
+        db_pool_manager.stats().messages(user_hash, crate::internal_stats::Key::MailReceived, crate::internal_stats::Key::MailReceivedBytes, new_messages.len() as u64, new_messages.iter().map(|m| u64::from(m.size)).sum());
     }
 
     // --- Vacation responder ---
-    if vacation.enabled {
-        let today = chrono_today();
-        let in_range = vacation_in_date_range(&vacation, &today);
-        if in_range {
-            // Replies go out like mail sent from the user's own address: through
-            // its Send through server (e.g. a connected account) when it has one,
-            // else SMTP_HOST with the user's login, else not at all.
-            let own = match crate::smtp::identity::credentials(
-                db_pool_manager,
-                user_hash,
-                None,
-                &creds.email,
-                config,
-                crate::fetch::global().map(|f| f.as_ref()),
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(error = %e, "vacation: the address's Send through server cannot be used");
-                    None
-                }
-            };
-            // The configured SMTP server only for a login to the configured
-            // IMAP server (the SMTP server of another one is not known here).
-            let smtp_creds = own.or_else(|| {
-                transport.smtp_login(config, &ServerEndpoint::of_imap(creds), None, &creds.email, &creds.password)
-            });
-            if let Some(smtp_creds) = smtp_creds {
-                for msg in &new_messages {
-                    // Don't reply to own address, empty sender, or automated mail.
-                    if msg.from_address.is_empty()
-                        || msg.from_address.eq_ignore_ascii_case(&creds.email)
-                        || is_automated_sender(&msg.from_address)
-                    {
-                        continue;
-                    }
-                    let should_reply = db::pool::with_user_db(db_pool_manager, user_hash, {
-                        let from_address = msg.from_address.clone();
-                        let reply_interval_hours = vacation.reply_interval_hours;
-                        move |conn| db::vacation::should_reply_and_record(conn, &from_address, reply_interval_hours)
-                    })
-                    .await;
-                    match should_reply {
-                        Ok(true) => {
-                            let reply = SendableMessage {
-                                from: creds.email.clone(),
-                                to: vec![msg.from_address.clone()],
-                                cc: vec![],
-                                bcc: vec![],
-                                subject: vacation.subject.clone(),
-                                text_body: vacation.body.clone(),
-                                html_body: None,
-                                in_reply_to: None,
-                                reply_to: None,
-                                references: None,
-                                attachments: vec![],
-                                auto_submitted: true,
-                                filter_forward: false,
-                                pgp: None,
-                                calendar: None,
-                            };
-                            if let Err(e) = smtp_client.send_message(&smtp_creds, &reply).await {
-                                tracing::warn!(
-                                    error = %e,
-                                    to = %msg.from_address,
-                                    "vacation: failed to send reply"
-                                );
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(e) => tracing::warn!(error = %e, "vacation: DB error"),
-                    }
-                }
-                let _ = db::pool::with_user_db(db_pool_manager, user_hash, {
-                    let reply_interval_hours = vacation.reply_interval_hours;
-                    move |conn| db::vacation::purge_old_replies(conn, reply_interval_hours)
-                })
-                .await;
+    // Replies go out like mail sent from the user's own address: through
+    // its Send through server (e.g. a connected account) when it has one,
+    // else SMTP_HOST with the user's login, else not at all.
+    let vacation_smtp = if vacation.enabled && vacation_in_date_range(&vacation, &chrono_today()) {
+        let own = match crate::smtp::identity::credentials(
+            db_pool_manager,
+            user_hash,
+            None,
+            &creds.email,
+            config,
+            crate::fetch::global().map(|f| f.as_ref()),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "vacation: the address's Send through server cannot be used");
+                None
             }
+        };
+        // The configured SMTP server only for a login to the configured
+        // IMAP server (the SMTP server of another one is not known here).
+        match own {
+            Some(c) => Some(c),
+            None => transport
+                .smtp_login(config, &ServerEndpoint::of_imap(creds), None, &creds.email, &creds.password)
+                .await
+                .ok()
+                .flatten(),
         }
-    }
+    } else {
+        None
+    };
 
     // --- Filter rules ---
-    // UIDs that a filter moved or deleted out of INBOX - excluded from the
-    // NewMail notification below since they're no longer there to see.
-    let mut removed_uids: HashSet<u32> = HashSet::new();
+    // Delete files into the account's trash folder (not a literal "Trash").
+    let trash = db::pool::with_user_db(db_pool_manager, user_hash, |conn| Ok(crate::routes::filters::trash_folder(conn)))
+        .await
+        .unwrap_or_else(|_| "Trash".to_string());
 
-    // The server's Sieve filters only mail of the configured server.
-    let sieve_active = config.sieve_host.is_some()
-        && crate::mail_transport::is_configured_imap(config, &ServerEndpoint::of_imap(creds));
+    // The server's Sieve filters only mail of the configured server, and only
+    // with the rules Rave pushed there: when the last push failed (or none was
+    // made since a restart), push now; if that fails too, Rave runs every rule.
+    let imap = ServerEndpoint::of_imap(creds);
+    let mut sieve_active = crate::sieve::pushes_filters(config, &imap) && !rules.is_empty();
+    if sieve_active && !crate::sieve::pushed(&creds.email, &rules, &trash) {
+        sieve_active = crate::sieve::push_filters(config, &imap, &creds.email, &creds.password, &rules, &trash, None).await.is_ok();
+    }
 
     // With a server-side script as the source of truth the server filters new mail;
     // applying rules here too would act on it twice.
-    if !rules.is_empty() && !crate::sieve::server_mode(config) {
-    let mut forward_guard = crate::routes::filters::ForwardGuard::new(config, &creds.email, user_hash);
-    'msg: for msg in &new_messages {
-        let matched = db::pool::with_user_db(db_pool_manager, user_hash, {
-            let ctx = OwnedMessageContext {
-                from_address: msg.from_address.clone(),
-                to_addresses: msg.to_addresses.clone(),
-                cc_addresses: msg.cc_addresses.clone(),
-                subject: msg.subject.clone(),
-                body_snippet: msg.snippet.clone(),
-                size: msg.size,
-                has_attachments: msg.has_attachments,
-                is_reply: msg.in_reply_to.is_some(),
-            };
-            move |conn| db::filters::matching_rules(
-                conn,
-                &db::filters::MessageContext {
-                    from_address: &ctx.from_address,
-                    to_addresses: &ctx.to_addresses,
-                    cc_addresses: &ctx.cc_addresses,
-                    subject: &ctx.subject,
-                    body_snippet: &ctx.body_snippet,
-                    size: ctx.size,
-                    has_attachments: ctx.has_attachments,
-                    is_reply: ctx.is_reply,
-                },
-            )
-        })
-        .await;
-        let matched = match matched {
-            Ok(m) => m,
-            Err(e) => { tracing::warn!(error = %e, "filters: matching_rules error"); continue; }
-        };
+    let mut run_rules = (!rules.is_empty() && !crate::sieve::server_mode(config))
+        .then(|| crate::routes::filters::ForwardGuard::new(config, &creds.email, user_hash));
+    // A rule Rave runs itself that looks at the body needs the body: the
+    // cached preview is often empty for new mail and at most 200 characters.
+    let needs_body = rules.iter().any(|r| {
+        r.enabled
+            && r.raw.is_none()
+            && !(sieve_active && crate::sieve::is_sieve_capable(r))
+            && r.conditions.iter().any(|c| matches!(c.field.as_str(), "body" | "subject_or_body"))
+    });
 
-        for rule in matched {
-            if sieve_active && crate::sieve::is_sieve_capable(&rule) {
+    // In chunks, the new-mail mark moving after each one (see NEW_MAIL_CHUNK).
+    // Announced once for the whole batch, so a backlog is one notice (and
+    // over the push limit none), not one per chunk.
+    let mut announced: u32 = 0;
+    let mut latest: Option<&db::messages::CachedMessage> = None;
+    for new_messages in new_messages.chunks(NEW_MAIL_CHUNK) {
+    if let Some(smtp_creds) = &vacation_smtp {
+        for msg in new_messages {
+            // Don't reply to own address, empty sender, or automated mail.
+            if msg.from_address.is_empty()
+                || msg.from_address.eq_ignore_ascii_case(&creds.email)
+                || is_automated_sender(&msg.from_address)
+            {
                 continue;
             }
-            for action in &rule.actions {
-                match action.action_type.as_str() {
-                    "mark_read" => {
-                        if let Err(e) = imap_client
-                            .add_flags(creds, "INBOX", msg.uid, &["\\Seen"])
-                            .await
-                        {
-                            tracing::warn!(error = %e, uid = msg.uid, "filter mark_read failed");
-                        } else {
-                            let uid = msg.uid;
-                            let _ = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
-                                db::messages::update_message_flags(conn, "INBOX", uid, "\\Seen")
-                            })
-                            .await;
-                        }
+            let should_reply = db::pool::with_user_db(db_pool_manager, user_hash, {
+                let from_address = msg.from_address.clone();
+                let reply_interval_hours = vacation.reply_interval_hours;
+                move |conn| db::vacation::should_reply_and_record(conn, &from_address, reply_interval_hours)
+            })
+            .await;
+            match should_reply {
+                Ok(true) => {
+                    let reply = SendableMessage {
+                        from: creds.email.clone(),
+                        to: vec![msg.from_address.clone()],
+                        cc: vec![],
+                        bcc: vec![],
+                        subject: vacation.subject.clone(),
+                        text_body: vacation.body.clone(),
+                        html_body: None,
+                        in_reply_to: None,
+                        reply_to: None,
+                        references: None,
+                        attachments: vec![],
+                        auto_submitted: true,
+                        filter_forward: false,
+                        pgp: None,
+                        calendar: None,
+                    };
+                    if let Err(e) = smtp_client.send_message(smtp_creds, &reply).await {
+                        tracing::warn!(
+                            error = %e,
+                            to = %msg.from_address,
+                            "vacation: failed to send reply"
+                        );
                     }
-                    "mark_starred" => {
-                        if let Err(e) = imap_client
-                            .add_flags(creds, "INBOX", msg.uid, &["\\Flagged"])
-                            .await
-                        {
-                            tracing::warn!(error = %e, uid = msg.uid, "filter mark_starred failed");
-                        } else {
-                            let uid = msg.uid;
-                            let _ = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
-                                db::messages::update_message_flags(conn, "INBOX", uid, "\\Flagged")
-                            })
-                            .await;
-                        }
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, "vacation: DB error"),
+            }
+        }
+        let _ = db::pool::with_user_db(db_pool_manager, user_hash, {
+            let reply_interval_hours = vacation.reply_interval_hours;
+            move |conn| db::vacation::purge_old_replies(conn, reply_interval_hours)
+        })
+        .await;
+    }
+
+    // UIDs that a filter moved or deleted out of INBOX - excluded from the
+    // NewMail notification below since they're no longer there to see.
+    let mut removed_uids: HashSet<u32> = HashSet::new();
+    if let Some(forward_guard) = run_rules.as_mut() {
+        'msg: for msg in new_messages {
+            let body_text = if needs_body {
+                body_for_rules(imap_client.as_ref(), creds, db_pool_manager, user_hash, msg).await
+            } else {
+                None
+            };
+            let matched = db::pool::with_user_db(db_pool_manager, user_hash, {
+                let ctx = OwnedMessageContext {
+                    from_address: msg.from_address.clone(),
+                    from_name: msg.from_name.clone(),
+                    to_addresses: msg.to_addresses.clone(),
+                    cc_addresses: msg.cc_addresses.clone(),
+                    subject: msg.subject.clone(),
+                    body_snippet: body_text.unwrap_or_else(|| msg.snippet.clone()),
+                    size: msg.size,
+                    has_attachments: msg.has_attachments,
+                    is_reply: msg.in_reply_to.is_some(),
+                };
+                move |conn| db::filters::matching_rules(
+                    conn,
+                    &db::filters::MessageContext {
+                        from_address: &ctx.from_address,
+                        from_name: &ctx.from_name,
+                        to_addresses: &ctx.to_addresses,
+                        cc_addresses: &ctx.cc_addresses,
+                        subject: &ctx.subject,
+                        body_snippet: &ctx.body_snippet,
+                        size: ctx.size,
+                        has_attachments: ctx.has_attachments,
+                        is_reply: ctx.is_reply,
+                    },
+                )
+            })
+            .await;
+            let matched = match matched {
+                Ok(m) => m,
+                Err(e) => { tracing::warn!(error = %e, "filters: matching_rules error"); continue; }
+            };
+
+            for rule in matched {
+                if sieve_active && crate::sieve::is_sieve_capable(&rule) {
+                    // The server ran it; its stop holds for the rules after it here too.
+                    if rule.stop_processing {
+                        break;
                     }
-                    "move" => {
-                        if let Some(ref target) = action.action_value {
+                    continue;
+                }
+                for action in &rule.actions {
+                    match action.action_type.as_str() {
+                        "mark_read" => {
                             if let Err(e) = imap_client
-                                .move_message(creds, "INBOX", msg.uid, target)
+                                .add_flags(creds, "INBOX", msg.uid, &["\\Seen"])
                                 .await
                             {
-                                tracing::warn!(error = %e, uid = msg.uid, target = %target, "filter move failed");
+                                tracing::warn!(error = %e, uid = msg.uid, "filter mark_read failed");
+                            } else {
+                                let uid = msg.uid;
+                                let _ = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
+                                    db::messages::update_message_flags(conn, "INBOX", uid, "\\Seen")
+                                })
+                                .await;
+                            }
+                        }
+                        "mark_starred" => {
+                            if let Err(e) = imap_client
+                                .add_flags(creds, "INBOX", msg.uid, &["\\Flagged"])
+                                .await
+                            {
+                                tracing::warn!(error = %e, uid = msg.uid, "filter mark_starred failed");
+                            } else {
+                                let uid = msg.uid;
+                                let _ = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
+                                    db::messages::update_message_flags(conn, "INBOX", uid, "\\Flagged")
+                                })
+                                .await;
+                            }
+                        }
+                        "move" => {
+                            if let Some(ref target) = action.action_value {
+                                if let Err(e) = imap_client
+                                    .move_message(creds, "INBOX", msg.uid, target)
+                                    .await
+                                {
+                                    tracing::warn!(error = %e, uid = msg.uid, target = %target, "filter move failed");
+                                } else {
+                                    let uid = msg.uid;
+                                    let _ = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
+                                        db::messages::delete_message(conn, "INBOX", uid)
+                                    })
+                                    .await;
+                                    removed_uids.insert(msg.uid);
+                                    // Message is no longer in INBOX; skip remaining actions.
+                                    continue 'msg;
+                                }
+                            }
+                        }
+                        "delete" => {
+                            if let Err(e) = imap_client
+                                .move_message(creds, "INBOX", msg.uid, &trash)
+                                .await
+                            {
+                                tracing::warn!(error = %e, uid = msg.uid, "filter delete failed");
                             } else {
                                 let uid = msg.uid;
                                 let _ = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
@@ -654,70 +749,58 @@ pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_
                                 })
                                 .await;
                                 removed_uids.insert(msg.uid);
-                                // Message is no longer in INBOX; skip remaining actions.
                                 continue 'msg;
                             }
                         }
-                    }
-                    "delete" => {
-                        if let Err(e) = imap_client
-                            .move_message(creds, "INBOX", msg.uid, "Trash")
-                            .await
-                        {
-                            tracing::warn!(error = %e, uid = msg.uid, "filter delete failed");
-                        } else {
-                            let uid = msg.uid;
-                            let _ = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
-                                db::messages::delete_message(conn, "INBOX", uid)
-                            })
-                            .await;
-                            removed_uids.insert(msg.uid);
-                            continue 'msg;
-                        }
-                    }
-                    "tag" => {
-                        if let Some(ref tag_id) = action.action_value {
-                            let tag_id = tag_id.clone();
-                            let tag = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
-                                db::tags::get_tag(conn, &tag_id)
-                            })
-                            .await;
-                            if let Ok(Some(tag)) = tag {
-                                let ctx = crate::routes::tags::TagCtx { imap_client: imap_client.as_ref(), creds, db_pool_manager, user_hash };
-                                if let Err(e) = crate::routes::tags::set_tag_on_messages(ctx, &tag, "INBOX", vec![msg.uid], true).await {
-                                    tracing::warn!(error = %e, uid = msg.uid, "filter tag failed");
+                        "tag" => {
+                            if let Some(ref tag_id) = action.action_value {
+                                let tag_id = tag_id.clone();
+                                let tag = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
+                                    db::tags::get_tag(conn, &tag_id)
+                                })
+                                .await;
+                                if let Ok(Some(tag)) = tag {
+                                    let ctx = crate::routes::tags::TagCtx { imap_client: imap_client.as_ref(), creds, db_pool_manager, user_hash };
+                                    if let Err(e) = crate::routes::tags::set_tag_on_messages(ctx, &tag, "INBOX", vec![msg.uid], true).await {
+                                        tracing::warn!(error = %e, uid = msg.uid, "filter tag failed");
+                                    }
                                 }
                             }
                         }
-                    }
-                    "forward" => {
-                        if let Some(ref forward_to) = action.action_value {
-                            let smtp_creds = transport.smtp_login(
-                                config,
-                                &ServerEndpoint::of_imap(creds),
-                                None,
-                                &creds.email,
-                                &creds.password,
-                            );
-                            if let Some(smtp_creds) = smtp_creds
-                                && forward_guard.allows(db_pool_manager, imap_client.as_ref(), creds, msg.uid, &msg.from_address).await
-                            {
-                                let fwd = crate::routes::filters::forward_message(&creds.email, forward_to, msg);
-                                if let Err(e) = smtp_client.send_message(&smtp_creds, &fwd).await {
-                                    tracing::warn!(error = %e, uid = msg.uid, to = %forward_to, "filter forward failed");
+                        "forward" => {
+                            if let Some(ref forward_to) = action.action_value {
+                                let smtp_creds = transport
+                                    .smtp_login(
+                                        config,
+                                        &ServerEndpoint::of_imap(creds),
+                                        None,
+                                        &creds.email,
+                                        &creds.password,
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                if let Some(smtp_creds) = smtp_creds
+                                    && forward_guard.allows(db_pool_manager, imap_client.as_ref(), creds, msg.uid, &msg.from_address).await
+                                {
+                                    let fwd = crate::routes::filters::forward_message(&creds.email, forward_to, msg);
+                                    if let Err(e) = smtp_client.send_message(&smtp_creds, &fwd).await {
+                                        tracing::warn!(error = %e, uid = msg.uid, to = %forward_to, "filter forward failed");
+                                    }
                                 }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            if rule.stop_processing {
-                break;
+                if rule.stop_processing {
+                    break;
+                }
             }
         }
     }
-    }
+
+    db_pool_manager.stats().add(user_hash, crate::internal_stats::Key::FilterMoved, removed_uids.len() as u64);
 
     // --- Notify: only messages that survived filtering count as "new mail" ---
     let survivors: Vec<&db::messages::CachedMessage> = new_messages
@@ -738,6 +821,7 @@ pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_
         let metas = survivors
             .iter()
             .map(|m| crate::webhooks::MailMeta {
+                folder: "INBOX".to_string(),
                 uid: m.uid,
                 uid_validity,
                 message_id: m.message_id.clone(),
@@ -748,18 +832,37 @@ pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_
                 size: m.size,
                 has_attachments: m.has_attachments,
                 account: m.fetched_from.clone(),
+                arrived: None,
             })
             .collect();
         hooks.mail_received(user_hash, &creds.email, metas, max_uid_before == 0).await;
     }
 
-    if let Some(latest) = survivors.last() {
+    announced += survivors.len() as u32;
+    if let Some(last) = survivors.last() {
+        latest = Some(last);
+    }
+
+    // Done with this chunk: a cut-short batch resumes after it.
+    if let (Some(uid_validity), Some(last)) = (mark, new_messages.last()) {
+        let uid = last.uid;
+        let saved = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| {
+            super::new_mail_mark::advance(conn, uid_validity, uid)
+        })
+        .await;
+        if let Err(e) = saved {
+            tracing::warn!(user_hash = %user_hash, error = %e, "new mail: could not save the INBOX mark");
+        }
+    }
+    }
+
+    if let Some(latest) = latest {
         event_bus
             .publish(
                 user_hash,
                 MailEvent::NewMail {
                     folder: "INBOX".to_string(),
-                    count: survivors.len() as u32,
+                    count: announced,
                     latest_sender: Some(latest.from_address.clone()).filter(|s| !s.is_empty()),
                     latest_subject: Some(latest.subject.clone()),
                     latest_from_name: Some(latest.from_name.clone()).filter(|s| !s.is_empty()),
@@ -768,6 +871,48 @@ pub(crate) async fn process_new_messages(ctx: MessageProcessingCtx<'_>, max_uid_
             )
             .await;
     }
+    max_uid
+}
+
+/// Largest message whose body is fetched for a body rule (else its preview).
+const BODY_RULE_MAX_SIZE: u32 = 5 * 1024 * 1024;
+/// Most of a body a rule looks at, in bytes (on a character boundary).
+const BODY_RULE_MAX_TEXT: usize = 256 * 1024;
+
+/// The text of `msg` for body conditions: its cached body, else fetched from
+/// the server (bounded in size and time). `None` (use the preview) when it
+/// cannot be had.
+async fn body_for_rules(
+    imap_client: &dyn ImapClient,
+    creds: &ImapCredentials,
+    db_pool_manager: &db::pool::DbPoolManager,
+    user_hash: &str,
+    msg: &db::messages::CachedMessage,
+) -> Option<String> {
+    let uid = msg.uid;
+    let cached = db::pool::with_user_db(db_pool_manager, user_hash, move |conn| db::messages::cached_body_parts(conn, "INBOX", uid))
+        .await
+        .ok()
+        .flatten();
+    let text = match cached {
+        Some((plain, html)) => crate::snippet::body_text(plain.as_deref(), html.as_deref()),
+        None if msg.size <= BODY_RULE_MAX_SIZE => {
+            let fetched = tokio::time::timeout(std::time::Duration::from_secs(30), imap_client.fetch_body(creds, "INBOX", uid)).await;
+            match fetched {
+                Ok(Ok(body)) => crate::snippet::body_text(body.text_plain.as_deref(), body.text_html.as_deref()),
+                _ => {
+                    tracing::debug!(uid, "filters: body not fetched for a body rule; matching the preview");
+                    return None;
+                }
+            }
+        }
+        None => return None,
+    };
+    let mut end = text.len().min(BODY_RULE_MAX_TEXT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(text[..end].to_string())
 }
 
 fn chrono_today() -> String {
@@ -831,7 +976,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let config: AppConfig = figment::Figment::new().extract().unwrap();
+        let config = crate::config::AppConfig::test_defaults();
         let transport = MailTransport::from_config(&config);
         let smtp: Arc<dyn SmtpClient> = Arc::new(crate::smtp::client::mock::MockSmtpClient::new());
         let imap: Arc<dyn ImapClient> = Arc::new(crate::imap::client::mock::MockImapClient::new());
@@ -839,14 +984,251 @@ mod tests {
         let creds = ImapCredentials { host: "h".into(), port: 993, tls: true, email: "anna@here.example".into(), password: "pw".into() };
         let mut rx = bus.subscribe("u1").await;
         let ctx = || MessageProcessingCtx { user_hash: "u1", config: &config, creds: &creds, smtp_client: &smtp, imap_client: &imap, transport: &transport, event_bus: &bus, db_pool_manager: &dbm };
-        process_new_messages(ctx(), 0).await;
+        process_new_messages(ctx(), 0, None).await;
         match rx.try_recv() {
             Ok(MailEvent::NewMail { count, latest_uid, .. }) => assert_eq!((count, latest_uid), (1, Some(2)), "only the real new mail"),
             other => panic!("{other:?}"),
         }
         db::pool::with_user_db(&dbm, "u1", |c| db::fetch_import::quiet_by_id(c, "INBOX", "<new@x.example>", 1)).await.unwrap();
-        process_new_messages(ctx(), 0).await;
+        process_new_messages(ctx(), 0, None).await;
         assert!(rx.try_recv().is_err(), "only imported mail: no NewMail");
+    }
+
+    /// A body rule (Rave's own filters) reads the message's text, not only
+    /// its preview: new mail has none, and it is at most 200 characters.
+    #[tokio::test]
+    async fn a_body_rule_matches_text_beyond_the_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        crate::auth::user_data::provision_user_data(&dir, "u1").unwrap();
+        let dbm = db::pool::DbPoolManager::new(dir, 2, std::time::Duration::from_secs(60), 10);
+        db::pool::with_user_db(&dbm, "u1", |c| {
+            db::folders::upsert_folder(c, db::folders::UpsertFolderParams { name: "INBOX", delimiter: None, parent: None, flags_csv: "", is_subscribed: true, total_count: 1, unread_count: 1, uid_validity: 1, highest_modseq: 0 })?;
+            db::messages::upsert_message(c, "INBOX", 1, db::messages::UpsertMessageParams { message_id: None, in_reply_to: None, references_header: None, subject: "Your order", from_address: "shop@x.example", from_name: "", to_json: "[]", cc_json: "[]", date: "", date_epoch: 1, flags_csv: "", size: 2000, has_attachments: false, snippet: "", reaction: None })?;
+            db::filters::create_filter(c, &db::filters::CreateFilterRule {
+                name: "Tracking".into(), enabled: true, priority: 0,
+                conditions: vec![db::filters::FilterCondition { field: "body".into(), op: "contains".into(), value: "tracking number".into() }],
+                match_mode: "all".into(),
+                actions: vec![db::filters::FilterAction { action_type: "move".into(), action_value: Some("Receipts".into()) }],
+                stop_processing: false,
+            })
+        })
+        .await
+        .unwrap();
+        let text = format!("{}\nYour tracking number is 123.", "Thanks for your order. ".repeat(40));
+        let imap: Arc<dyn ImapClient> = Arc::new(crate::imap::client::mock::MockImapClient::new().with_bodies(vec![imap::client::ImapMessageBody {
+            uid: 1,
+            text_plain: Some(text),
+            text_html: None,
+            attachments: Vec::new(),
+            raw_headers: String::new(),
+            pgp_status: None,
+        }]));
+        let config = crate::config::AppConfig::test_defaults();
+        let transport = MailTransport::from_config(&config);
+        let smtp: Arc<dyn SmtpClient> = Arc::new(crate::smtp::client::mock::MockSmtpClient::new());
+        let bus = EventBus::new();
+        let creds = ImapCredentials { host: "h".into(), port: 993, tls: true, email: "body-rule@here.example".into(), password: "pw".into() };
+        let ctx = MessageProcessingCtx { user_hash: "u1", config: &config, creds: &creds, smtp_client: &smtp, imap_client: &imap, transport: &transport, event_bus: &bus, db_pool_manager: &dbm };
+        assert_eq!(process_new_messages(ctx, 0, None).await, Some(1));
+        let left = db::pool::with_user_db(&dbm, "u1", |c| db::messages::get_single_message(c, "INBOX", 1)).await.unwrap();
+        assert!(left.is_none(), "moved by the body rule");
+    }
+
+    /// However many chunks, the batch is one NewMail (one push, none over
+    /// the push limit), with its whole count and its last message.
+    #[tokio::test]
+    async fn a_batch_over_several_chunks_is_announced_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        crate::auth::user_data::provision_user_data(&dir, "u1").unwrap();
+        let dbm = db::pool::DbPoolManager::new(dir, 2, std::time::Duration::from_secs(60), 10);
+        let total = NEW_MAIL_CHUNK as u32 + 2;
+        db::pool::with_user_db(&dbm, "u1", move |c| {
+            db::folders::upsert_folder(c, db::folders::UpsertFolderParams { name: "INBOX", delimiter: None, parent: None, flags_csv: "", is_subscribed: true, total_count: total, unread_count: total, uid_validity: 1, highest_modseq: 0 })?;
+            for uid in 1..=total {
+                db::messages::upsert_message(c, "INBOX", uid, db::messages::UpsertMessageParams { message_id: None, in_reply_to: None, references_header: None, subject: "s", from_address: "a@x.example", from_name: "", to_json: "[]", cc_json: "[]", date: "", date_epoch: 1, flags_csv: "", size: 100, has_attachments: false, snippet: "", reaction: None })?;
+            }
+            db::filters::create_filter(c, &db::filters::CreateFilterRule {
+                name: "Body".into(), enabled: true, priority: 0,
+                conditions: vec![db::filters::FilterCondition { field: "body".into(), op: "contains".into(), value: "never there".into() }],
+                match_mode: "all".into(),
+                actions: vec![db::filters::FilterAction { action_type: "move".into(), action_value: Some("Elsewhere".into()) }],
+                stop_processing: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+        let bodies = (1..=total)
+            .map(|uid| imap::client::ImapMessageBody { uid, text_plain: Some("hello".into()), text_html: None, attachments: Vec::new(), raw_headers: String::new(), pgp_status: None })
+            .collect();
+        let mock = Arc::new(crate::imap::client::mock::MockImapClient::new().with_bodies(bodies));
+        let imap: Arc<dyn ImapClient> = mock.clone();
+        let config = crate::config::AppConfig::test_defaults();
+        let transport = MailTransport::from_config(&config);
+        let smtp: Arc<dyn SmtpClient> = Arc::new(crate::smtp::client::mock::MockSmtpClient::new());
+        let bus = EventBus::new();
+        let creds = ImapCredentials { host: "h".into(), port: 993, tls: true, email: "chunks@here.example".into(), password: "pw".into() };
+        let mut rx = bus.subscribe("u1").await;
+        let ctx = MessageProcessingCtx { user_hash: "u1", config: &config, creds: &creds, smtp_client: &smtp, imap_client: &imap, transport: &transport, event_bus: &bus, db_pool_manager: &dbm };
+        process_new_messages(ctx, 0, Some(1)).await;
+        match rx.try_recv() {
+            Ok(MailEvent::NewMail { count, latest_uid, .. }) => assert_eq!((count, latest_uid), (total, Some(total))),
+            other => panic!("{other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "one NewMail for the batch");
+    }
+
+    /// New mail is handled in chunks, the new-mail mark moving after each:
+    /// when a batch is cut short (here a body rule waiting on a server that
+    /// does not answer), the next run starts after the last chunk done
+    /// instead of notifying (and forwarding, posting webhooks) its start again.
+    #[tokio::test]
+    async fn a_batch_cut_short_keeps_the_chunks_it_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        crate::auth::user_data::provision_user_data(&dir, "u1").unwrap();
+        let dbm = db::pool::DbPoolManager::new(dir, 2, std::time::Duration::from_secs(60), 10);
+        let total = NEW_MAIL_CHUNK as u32 + 2;
+        db::pool::with_user_db(&dbm, "u1", move |c| {
+            db::folders::upsert_folder(c, db::folders::UpsertFolderParams { name: "INBOX", delimiter: None, parent: None, flags_csv: "", is_subscribed: true, total_count: total, unread_count: total, uid_validity: 1, highest_modseq: 0 })?;
+            for uid in 1..=total {
+                db::messages::upsert_message(c, "INBOX", uid, db::messages::UpsertMessageParams { message_id: None, in_reply_to: None, references_header: None, subject: "s", from_address: "a@x.example", from_name: "", to_json: "[]", cc_json: "[]", date: "", date_epoch: 1, flags_csv: "", size: 100, has_attachments: false, snippet: "", reaction: None })?;
+            }
+            db::filters::create_filter(c, &db::filters::CreateFilterRule {
+                name: "Body".into(), enabled: true, priority: 0,
+                conditions: vec![db::filters::FilterCondition { field: "body".into(), op: "contains".into(), value: "never there".into() }],
+                match_mode: "all".into(),
+                actions: vec![db::filters::FilterAction { action_type: "move".into(), action_value: Some("Elsewhere".into()) }],
+                stop_processing: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+        let bodies = (1..total)
+            .map(|uid| imap::client::ImapMessageBody { uid, text_plain: Some("hello".into()), text_html: None, attachments: Vec::new(), raw_headers: String::new(), pgp_status: None })
+            .collect();
+        // The last message's body never comes: the second chunk hangs.
+        let mock = Arc::new(crate::imap::client::mock::MockImapClient::new().with_bodies(bodies).with_hanging_bodies(vec![total]));
+        let imap: Arc<dyn ImapClient> = mock.clone();
+        let config = crate::config::AppConfig::test_defaults();
+        let transport = MailTransport::from_config(&config);
+        let smtp: Arc<dyn SmtpClient> = Arc::new(crate::smtp::client::mock::MockSmtpClient::new());
+        let bus = EventBus::new();
+        let creds = ImapCredentials { host: "h".into(), port: 993, tls: true, email: "chunks@here.example".into(), password: "pw".into() };
+        let mut rx = bus.subscribe("u1").await;
+        let ctx = MessageProcessingCtx { user_hash: "u1", config: &config, creds: &creds, smtp_client: &smtp, imap_client: &imap, transport: &transport, event_bus: &bus, db_pool_manager: &dbm };
+        let cut = tokio::time::timeout(std::time::Duration::from_secs(5), process_new_messages(ctx, 0, Some(1))).await;
+        assert!(cut.is_err(), "the hanging body stops the batch");
+        let mark = db::pool::with_user_db(&dbm, "u1", crate::realtime::new_mail_mark::load).await.unwrap();
+        assert_eq!(mark, Some(crate::realtime::new_mail_mark::Mark { uid_validity: 1, uid: NEW_MAIL_CHUNK as u32 }), "the first chunk is done");
+        // The batch is announced once at its end: cut short, nothing (the
+        // next run announces what it handles).
+        assert!(rx.try_recv().is_err(), "no NewMail for a batch cut short");
+        // The next run (what the worker does from the mark) starts after it.
+        let ctx = MessageProcessingCtx { user_hash: "u1", config: &config, creds: &creds, smtp_client: &smtp, imap_client: &imap, transport: &transport, event_bus: &bus, db_pool_manager: &dbm };
+        let again = tokio::time::timeout(std::time::Duration::from_millis(200), process_new_messages(ctx, NEW_MAIL_CHUNK as u32, Some(1))).await;
+        assert!(again.is_err());
+        let fetched: Vec<u32> = mock.body_fetches.lock().unwrap().iter().map(|(_, uid)| *uid).collect();
+        assert_eq!(fetched.iter().filter(|&&u| u == 1).count(), 1, "the first chunk is not handled again");
+        assert_eq!(fetched.iter().filter(|&&u| u == total - 1).count(), 2, "the chunk cut short is");
+    }
+
+    /// ManageSieve push (SIEVE_HOST without SIEVE_SCRIPT): a rule the server
+    /// could run is left to it only while the server has the rules Rave
+    /// pushed. When the push failed (here: nothing listens), Rave runs it.
+    #[tokio::test]
+    async fn sieve_rules_run_here_when_the_push_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        crate::auth::user_data::provision_user_data(&dir, "u1").unwrap();
+        let dbm = db::pool::DbPoolManager::new(dir, 2, std::time::Duration::from_secs(60), 10);
+        let arrive = |uid: u32| {
+            let dbm = &dbm;
+            async move {
+                db::pool::with_user_db(dbm, "u1", move |c| {
+                    db::folders::upsert_folder(c, db::folders::UpsertFolderParams { name: "INBOX", delimiter: None, parent: None, flags_csv: "", is_subscribed: true, total_count: 1, unread_count: 1, uid_validity: 1, highest_modseq: 0 })?;
+                    db::messages::upsert_message(c, "INBOX", uid, db::messages::UpsertMessageParams { message_id: None, in_reply_to: None, references_header: None, subject: "s", from_address: "shop@x.example", from_name: "", to_json: "[]", cc_json: "[]", date: "", date_epoch: 1, flags_csv: "", size: 1, has_attachments: false, snippet: "", reaction: None })
+                })
+                .await
+                .unwrap();
+            }
+        };
+        let in_inbox = |uid: u32| {
+            let dbm = &dbm;
+            async move { db::pool::with_user_db(dbm, "u1", move |c| db::messages::get_single_message(c, "INBOX", uid)).await.unwrap().is_some() }
+        };
+        let rules = db::pool::with_user_db(&dbm, "u1", |c| {
+            db::filters::create_filter(c, &db::filters::CreateFilterRule {
+                name: "Shop".into(), enabled: true, priority: 0,
+                conditions: vec![db::filters::FilterCondition { field: "from".into(), op: "contains".into(), value: "shop@".into() }],
+                match_mode: "all".into(),
+                actions: vec![db::filters::FilterAction { action_type: "move".into(), action_value: Some("Receipts".into()) }],
+                stop_processing: false,
+            })?;
+            db::filters::list_filters(c)
+        })
+        .await
+        .unwrap();
+        assert!(crate::sieve::is_sieve_capable(&rules[0]));
+        // A port nothing listens on: every push fails.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config: AppConfig = figment::Figment::new()
+            .merge(("imap_host", "h"))
+            .merge(("sieve_host", "127.0.0.1"))
+            .merge(("sieve_port", port))
+            .extract()
+            .unwrap();
+        let transport = MailTransport::from_config(&config);
+        let smtp: Arc<dyn SmtpClient> = Arc::new(crate::smtp::client::mock::MockSmtpClient::new());
+        let imap: Arc<dyn ImapClient> = Arc::new(crate::imap::client::mock::MockImapClient::new());
+        let bus = EventBus::new();
+        let creds = ImapCredentials { host: "h".into(), port: 993, tls: true, email: "push-fails@here.example".into(), password: "pw".into() };
+        assert!(crate::sieve::pushes_filters(&config, &ServerEndpoint::of_imap(&creds)));
+        let ctx = || MessageProcessingCtx { user_hash: "u1", config: &config, creds: &creds, smtp_client: &smtp, imap_client: &imap, transport: &transport, event_bus: &bus, db_pool_manager: &dbm };
+
+        arrive(1).await;
+        process_new_messages(ctx(), 0, None).await;
+        assert!(!in_inbox(1).await, "the push failed: Rave filed it");
+
+        // Once the server has these rules, it files the mail; Rave leaves it.
+        crate::sieve::note_accepted(&creds.email, &rules, "Trash");
+        arrive(2).await;
+        process_new_messages(ctx(), 1, None).await;
+        assert!(in_inbox(2).await, "the server runs it");
+        // Usage counts: not the inbox's first load; filed by Rave's rule once.
+        let stats = dbm.stats();
+        assert_eq!(stats.pending("u1", crate::internal_stats::Key::MailReceived), 1);
+        assert_eq!(stats.pending("u1", crate::internal_stats::Key::MailReceivedBytes), 1);
+        assert_eq!(stats.pending("u1", crate::internal_stats::Key::FilterMoved), 1);
+    }
+
+    /// Mail of a muted conversation still in INBOX (the move failed) is no
+    /// new mail either.
+    #[tokio::test]
+    async fn muted_mail_is_not_new_mail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        crate::auth::user_data::provision_user_data(&dir, "u1").unwrap();
+        let dbm = db::pool::DbPoolManager::new(dir, 2, std::time::Duration::from_secs(60), 10);
+        db::pool::with_user_db(&dbm, "u1", |c| {
+            db::folders::upsert_folder(c, db::folders::UpsertFolderParams { name: "INBOX", delimiter: None, parent: None, flags_csv: "", is_subscribed: true, total_count: 1, unread_count: 1, uid_validity: 1, highest_modseq: 0 })?;
+            db::messages::upsert_message(c, "INBOX", 1, db::messages::UpsertMessageParams { message_id: Some("<re@x.example>"), in_reply_to: Some("<root@x.example>"), references_header: Some("<root@x.example>"), subject: "Re: s", from_address: "a@x.example", from_name: "", to_json: "[]", cc_json: "[]", date: "", date_epoch: 1, flags_csv: "", size: 1, has_attachments: false, snippet: "", reaction: None })?;
+            db::mute::mute(c, "<root@x.example>", "s", 1)
+        })
+        .await
+        .unwrap();
+        let config = crate::config::AppConfig::test_defaults();
+        let transport = MailTransport::from_config(&config);
+        let smtp: Arc<dyn SmtpClient> = Arc::new(crate::smtp::client::mock::MockSmtpClient::new());
+        let imap: Arc<dyn ImapClient> = Arc::new(crate::imap::client::mock::MockImapClient::new());
+        let bus = EventBus::new();
+        let creds = ImapCredentials { host: "h".into(), port: 993, tls: true, email: "anna@here.example".into(), password: "pw".into() };
+        let mut rx = bus.subscribe("u1").await;
+        process_new_messages(MessageProcessingCtx { user_hash: "u1", config: &config, creds: &creds, smtp_client: &smtp, imap_client: &imap, transport: &transport, event_bus: &bus, db_pool_manager: &dbm }, 0, None).await;
+        assert!(rx.try_recv().is_err(), "no NewMail for muted mail");
     }
 
     // --- IdleManager subscriptions ---
@@ -1016,5 +1398,27 @@ mod tests {
         assert!(vacation_in_date_range(&v, "2026-07-01"));
         assert!(vacation_in_date_range(&v, "2026-07-14"));
         assert!(!vacation_in_date_range(&v, "2026-07-15"));
+    }
+
+    #[test]
+    fn failing_since_carries_over_until_connected() {
+        let (user, folder) = ("failing-since-user", "INBOX");
+        set_state(user, folder, IdleState::Failed { at: 100, since: 100, error: "x".into() });
+        set_failed(user, folder, "down".into());
+        match idle_state(user) {
+            Some(IdleState::Failed { since, at, error }) => {
+                assert_eq!(since, 100, "the first failure's time is kept");
+                assert!(at > 100);
+                assert_eq!(error, "down");
+            }
+            other => panic!("{other:?}"),
+        }
+        set_state(user, folder, IdleState::Connected { since: 200 });
+        set_failed(user, folder, "down again".into());
+        match idle_state(user) {
+            Some(IdleState::Failed { since, .. }) => assert!(since > 200, "a connection in between starts anew"),
+            other => panic!("{other:?}"),
+        }
+        IDLE_STATE.remove(&(user.to_string(), folder.to_string()));
     }
 }

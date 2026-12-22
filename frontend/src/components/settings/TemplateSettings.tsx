@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { useTranslations } from "@/lib/i18n";
 import { SettingsLoading, SettingsPage, SettingsSection, fieldLabelClass, inputClass } from "./SettingsUi";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
 
 const RichTextEditor = dynamic(
   () => import("@/components/mail/RichTextEditor").then((mod) => mod.RichTextEditor),
@@ -163,8 +164,8 @@ export function TemplateSettings() {
       },
     );
 
-  const remove = (tpl: Template) => {
-    if (!window.confirm(t("confirmDelete", { name: tpl.name }))) return;
+  const remove = async (tpl: Template) => {
+    if (!(await confirmDialog({ message: t("confirmDelete", { name: tpl.name }), confirmLabel: tc("delete"), destructive: true }))) return;
     deleteTemplate.mutate(tpl.id, {
       onSuccess: () => toast.success(t("deleted")),
       onError: (e) => toast.error(t("deleteFailed", { error: e.message })),
@@ -224,7 +225,7 @@ export function TemplateSettings() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => remove(tpl)}
+                  onClick={() => void remove(tpl)}
                   className="rounded-md p-1.5 text-muted-foreground hover:bg-accent hover:text-destructive"
                   title={tc("delete")}
                   aria-label={t("deleteItem", { name: tpl.name })}

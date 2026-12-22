@@ -21,9 +21,9 @@ use crate::calendar::http::{CalendarHttp, PrivateHosts};
 use crate::db::contacts::{Contact, Entry, Kind};
 use crate::secret_box::SecretBox;
 
-const USER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const LOGIN: &str = "alex@example.com";
-const PASSWORD: &str = "app-password-1";
+pub(crate) const USER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub(crate) const LOGIN: &str = "alex@example.com";
+pub(crate) const PASSWORD: &str = "app-password-1";
 
 const ANNA: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:anna\r\nFN:Anna Andersson\r\nN:Andersson;Anna;;;\r\n\
 EMAIL;TYPE=INTERNET;TYPE=WORK:anna@work.example\r\nEMAIL;TYPE=INTERNET:anna@home.example\r\nTEL;TYPE=CELL:+46 70 1\r\n\
@@ -31,33 +31,39 @@ PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nX-CUSTOM:kept\r\nEND:VCARD\r\n";
 const BO: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bo\r\nFN:Bo Berg\r\nEMAIL:bo@example.com\r\nORG:Berg AB\r\nEND:VCARD\r\n";
 const NO_MAIL: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:plumber\r\nFN:The Plumber\r\nTEL:+46 8 555\r\nEND:VCARD\r\n";
 
-struct Card {
-    etag: u64,
-    data: String,
+pub(crate) struct Card {
+    pub(crate) etag: u64,
+    pub(crate) data: String,
 }
 
-struct Fake {
-    cards: BTreeMap<String, Card>,
+pub(crate) struct Fake {
+    pub(crate) cards: BTreeMap<String, Card>,
     ctag: u64,
-    writable: bool,
+    pub(crate) writable: bool,
     /// (method, name, If-Match, If-None-Match) of every write.
-    writes: Vec<(String, String, Option<String>, Option<String>)>,
+    pub(crate) writes: Vec<(String, String, Option<String>, Option<String>)>,
     /// The principal names no address-book home.
     no_books: bool,
     /// The next conditional PUT is refused once with 412 after the card was
     /// changed "elsewhere" to this.
     change_before_put: Option<String>,
+    /// DELETEs refused (403), PUTs not.
+    pub(crate) refuse_delete: bool,
+    /// The next DELETE finds the card changed "elsewhere" to this first.
+    pub(crate) change_before_delete: Option<String>,
+    /// DELETEs are made but answered 500 (the answer lost).
+    pub(crate) fail_after_delete: bool,
 }
 
 impl Fake {
-    fn put(&mut self, name: &str, data: &str) {
+    pub(crate) fn put(&mut self, name: &str, data: &str) {
         self.ctag += 1;
         let etag = self.cards.get(name).map_or(1, |c| c.etag + 1);
         self.cards.insert(name.into(), Card { etag, data: data.into() });
     }
 }
 
-type Shared = Arc<Mutex<Fake>>;
+pub(crate) type Shared = Arc<Mutex<Fake>>;
 
 fn ms(inner: String) -> Response {
     (
@@ -80,7 +86,7 @@ fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
     Some(&s[i..j])
 }
 
-const BOOK: &str = "/addressbooks/alex/contacts/";
+pub(crate) const BOOK: &str = "/addressbooks/alex/contacts/";
 
 async fn handle(State(st): State<Shared>, method: Method, uri: Uri, headers: HeaderMap, body: String) -> Response {
     let mut st = st.lock().unwrap();
@@ -144,11 +150,16 @@ async fn handle(State(st): State<Shared>, method: Method, uri: Uri, headers: Hea
             let if_none = headers.get("if-none-match").and_then(|v| v.to_str().ok()).map(str::to_string);
             if m == "PUT" || m == "DELETE" {
                 st.writes.push((m.to_string(), name.clone(), if_match.clone(), if_none.clone()));
-                if !st.writable {
+                if !st.writable || (m == "DELETE" && st.refuse_delete) {
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 if m == "PUT"
                     && let Some(changed) = st.change_before_put.take()
+                {
+                    st.put(&name, &changed);
+                }
+                if m == "DELETE"
+                    && let Some(changed) = st.change_before_delete.take()
                 {
                     st.put(&name, &changed);
                 }
@@ -176,7 +187,7 @@ async fn handle(State(st): State<Shared>, method: Method, uri: Uri, headers: Hea
                 "DELETE" => {
                     st.cards.remove(&name);
                     st.ctag += 1;
-                    StatusCode::NO_CONTENT.into_response()
+                    if st.fail_after_delete { StatusCode::INTERNAL_SERVER_ERROR.into_response() } else { StatusCode::NO_CONTENT.into_response() }
                 }
                 _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
             }
@@ -185,8 +196,8 @@ async fn handle(State(st): State<Shared>, method: Method, uri: Uri, headers: Hea
     }
 }
 
-async fn serve() -> (String, Shared) {
-    let mut fake = Fake { cards: BTreeMap::new(), ctag: 1, writable: true, writes: Vec::new(), no_books: false, change_before_put: None };
+pub(crate) async fn serve() -> (String, Shared) {
+    let mut fake = Fake { cards: BTreeMap::new(), ctag: 1, writable: true, writes: Vec::new(), no_books: false, change_before_put: None, refuse_delete: false, change_before_delete: None, fail_after_delete: false };
     fake.put("anna.vcf", ANNA);
     fake.put("bo.vcf", BO);
     fake.put("plumber.vcf", NO_MAIL);
@@ -1039,4 +1050,134 @@ fn stored_cards_without_a_contact_are_applied_once_per_book_google_too() {
         reread_book(&conn, book).unwrap();
         assert_eq!(crate::db::contacts::count_contacts(&conn, None).unwrap(), 0, "not applied again ({google})");
     }
+}
+
+#[test]
+fn a_book_switched_off_and_on_keeps_its_contacts_ids_and_so_their_chat_links() {
+    for google in [false, true] {
+        let (conn, book) = book_db(google, false);
+        apply(&conn, book, "c1", &["anna@example.com"]);
+        apply_raw(&conn, book, "p1", &phone_card("p1", "The Plumber", &[], "+46 8 555"));
+        let anna = contact_of_card(&conn, book, "c1").unwrap().unwrap();
+        let plumber = contact_of_card(&conn, book, "p1").unwrap().unwrap();
+        assert!(crate::db::chat_links::set(&conn, "@anna:example.org", &anna.id, 1).unwrap());
+        assert!(crate::db::chat_links::set(&conn, "@plumber:example.org", &plumber.id, 1).unwrap());
+
+        // Off: the contacts go, and their links are not listed meanwhile.
+        forget_cards(&conn, book).unwrap();
+        assert!(contact_of_card(&conn, book, "c1").unwrap().is_none());
+        assert!(crate::db::chat_links::list(&conn).unwrap().is_empty());
+        // On again (the next sync brings the cards back): the same ids, the links back.
+        apply(&conn, book, "c1", &["anna@example.com"]);
+        apply_raw(&conn, book, "p1", &phone_card("p1", "The Plumber", &[], "+46 8 555"));
+        assert_eq!(contact_of_card(&conn, book, "c1").unwrap().unwrap().id, anna.id, "{google}");
+        assert_eq!(contact_of_card(&conn, book, "p1").unwrap().unwrap().id, plumber.id);
+        let links: Vec<(String, String)> = crate::db::chat_links::list(&conn).unwrap().into_iter().map(|l| (l.user_id, l.contact_id)).collect();
+        assert_eq!(links, [("@anna:example.org".to_string(), anna.id.clone()), ("@plumber:example.org".to_string(), plumber.id.clone())]);
+
+        // A card deleted at its server and made again (same href): the same id too.
+        remove_card(&conn, book, "c1").unwrap();
+        apply(&conn, book, "c1", &["anna@example.com"]);
+        assert_eq!(contact_of_card(&conn, book, "c1").unwrap().unwrap().id, anna.id);
+    }
+}
+
+#[test]
+fn a_book_made_again_for_the_same_account_gives_its_cards_their_old_ids() {
+    // Google's contacts switched off (the book row goes) and on (a new row).
+    let (conn, book) = book_db(true, false);
+    apply(&conn, book, "people/c1", &["bo@example.com"]);
+    let bo = contact_of_card(&conn, book, "people/c1").unwrap().unwrap();
+    detach_book(&conn, book, false, "google").unwrap();
+    assert!(by_id(&conn, &bo.id).is_none());
+    conn.execute("INSERT INTO card_books (google_id, remote_id, name, can_write) VALUES (1, 'book', 'Book', 1)", []).unwrap();
+    let again = conn.last_insert_rowid();
+    assert_ne!(again, book);
+    apply(&conn, again, "people/c1", &["bo@example.com"]);
+    assert_eq!(contact_of_card(&conn, again, "people/c1").unwrap().unwrap().id, bo.id);
+    // Another account's card with that href is not that contact.
+    conn.execute("INSERT INTO card_books (google_id, remote_id, name, can_write) VALUES (2, 'book', 'Other', 1)", []).unwrap();
+    let other = conn.last_insert_rowid();
+    detach_book(&conn, again, false, "google").unwrap();
+    apply(&conn, other, "people/c1", &["bo@example.org"]);
+    assert_ne!(contact_of_card(&conn, other, "people/c1").unwrap().unwrap().id, bo.id);
+}
+
+#[test]
+fn a_star_in_rave_on_a_cards_contact_survives_syncs_and_the_book_off_and_on() {
+    // CardDAV has no favourite of its own: the star is Rave's, read-only books too.
+    for read_only in [false, true] {
+        let (conn, book) = book_db(false, read_only);
+        apply(&conn, book, "c1", &["anna@example.com"]);
+        apply_raw(&conn, book, "p1", &phone_card("p1", "The Plumber", &[], "+46 8 555"));
+        let star = |href: &str| conn.execute("UPDATE contacts SET is_favorite = 1 WHERE book_id = ?1 AND card_href = ?2", rusqlite::params![book, href]).unwrap();
+        star("c1");
+        star("p1");
+        let starred = |href: &str| contact_of_card(&conn, book, href).unwrap().unwrap().is_favorite;
+        // The card changed at its server and read again.
+        let raw = card("c1", &["anna@example.com"]).replace("FN:Card c1", "FN:Anna");
+        apply_raw(&conn, book, "c1", &raw);
+        apply_raw(&conn, book, "p1", &phone_card("p1", "The Plumber AB", &[], "+46 8 555"));
+        assert!(starred("c1") && starred("p1"), "read_only {read_only}");
+        // Switched off and on: starred again.
+        forget_cards(&conn, book).unwrap();
+        apply_raw(&conn, book, "c1", &raw);
+        apply_raw(&conn, book, "p1", &phone_card("p1", "The Plumber AB", &[], "+46 8 555"));
+        assert!(starred("c1") && starred("p1"), "read_only {read_only}");
+        // An unstarred one stays unstarred.
+        conn.execute("UPDATE contacts SET is_favorite = 0 WHERE book_id = ?1 AND card_href = 'p1'", [book]).unwrap();
+        remove_card(&conn, book, "p1").unwrap();
+        apply_raw(&conn, book, "p1", &phone_card("p1", "The Plumber AB", &[], "+46 8 555"));
+        assert!(!starred("p1"));
+    }
+}
+
+#[tokio::test]
+async fn contacts_linked_across_books_write_nothing_to_the_server_and_stay_linked_through_syncs() {
+    let (base, fake) = serve().await;
+    let f = fixture(&base).await;
+    f.svc.set_contacts(USER, f.id, true).await.unwrap();
+    f.sync().await;
+    let anna = f.contact("anna@work.example").await.unwrap();
+    // Anna in a Google account too: another address, the same number.
+    let google = db::pool::with_user_db(&f.pool, USER, |conn| {
+        // No Google account behind it: the book alone, as a synced one is stored.
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO card_books (google_id, remote_id, name, can_write) VALUES (1, 'g', 'Google', 1)", []).map_err(|e| e.to_string())?;
+        let book = conn.last_insert_rowid();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").map_err(|e| e.to_string())?;
+        let raw = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:people/c9\r\nFN:Anna Andersson\r\nEMAIL:anna@example.com\r\nTEL:+46 70 1\r\nEND:VCARD\r\n";
+        conn.execute("INSERT INTO card_objects (book_id, href, url_path, raw) VALUES (?1, 'people/c9', 'people/c9', ?2)", rusqlite::params![book, raw]).map_err(|e| e.to_string())?;
+        apply_card(conn, book, "people/c9", vcard::parse(raw).as_ref())?;
+        Ok(contact_of_card(conn, book, "people/c9")?.unwrap())
+    })
+    .await
+    .unwrap();
+    let writes = fake.lock().unwrap().writes.len();
+
+    let (a, g) = (anna.id.clone(), google.id.clone());
+    let linked = db::pool::with_user_db(&f.pool, USER, move |conn| {
+        let groups = crate::contacts::duplicates::view(conn)?.groups;
+        let group = groups.iter().find(|x| x.members.iter().any(|m| m.id == a) && x.members.iter().any(|m| m.id == g)).expect("suggested");
+        assert!(group.linkable);
+        let input = crate::contacts::people::LinkInput { members: group.members.iter().map(|m| m.id.clone()).collect(), primary: a.clone(), token: group.token.clone() };
+        crate::contacts::people::link(conn, &input, None, 1).map_err(|e| format!("{e:?}"))
+    })
+    .await
+    .unwrap();
+    assert_eq!(linked.primary.id, anna.id);
+
+    // The server changes Anna's card; the next sync reads it, and she is still linked.
+    {
+        let mut s = fake.lock().unwrap();
+        let data = s.cards["anna.vcf"].data.replace("FN:Anna Andersson", "FN:Anna B. Andersson");
+        s.put("anna.vcf", &data);
+    }
+    f.sync().await;
+    assert_eq!(fake.lock().unwrap().writes.len(), writes, "linking wrote nothing to the server");
+    let (a, g) = (anna.id.clone(), google.id.clone());
+    let people = db::pool::with_user_db(&f.pool, USER, crate::contacts::people::people).await.unwrap();
+    assert_eq!(people.get(&a).map(|p| p.primary), Some(true));
+    assert_eq!(people.get(&g).map(|p| p.id.as_str()), Some(linked.person.as_str()));
+    assert_eq!(f.contact("anna@work.example").await.unwrap().name, "Anna B. Andersson");
 }

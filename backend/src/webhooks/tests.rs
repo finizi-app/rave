@@ -89,19 +89,20 @@ fn chat_filters() {
     assert!(ChatMeta { mention: true, ..base.clone() }.passes(&dm));
     assert!(ChatMeta { reply_to_own: true, ..base.clone() }.passes(&dm));
     assert!(base.passes(&all));
-    let main_only = HookOptions { chat_filter: ChatFilter::All, chat_accounts: vec!["main".into()] };
+    let main_only = HookOptions { chat_filter: ChatFilter::All, chat_accounts: vec!["main".into()], ..HookOptions::default() };
     assert!(!ChatMeta { account: "external".into(), ..base.clone() }.passes(&main_only));
     // Widening.
     assert!(notify.widened_by(&all));
     assert!(!all.widened_by(&notify));
-    assert!(main_only.widened_by(&HookOptions { chat_filter: ChatFilter::Notify, chat_accounts: vec!["main".into(), "external".into()] }));
-    assert!(HookOptions { chat_filter: ChatFilter::Notify, chat_accounts: vec!["x".into()] }.normalized().is_err());
+    assert!(main_only.widened_by(&HookOptions { chat_filter: ChatFilter::Notify, chat_accounts: vec!["main".into(), "external".into()], ..HookOptions::default() }));
+    assert!(HookOptions { chat_filter: ChatFilter::Notify, chat_accounts: vec!["x".into()], ..HookOptions::default() }.normalized().is_err());
     assert_eq!(HookOptions::parse("not json"), HookOptions::default());
 }
 
 #[test]
 fn payloads_carry_no_content() {
     let m = MailMeta {
+        folder: "INBOX".into(),
         uid: 42,
         uid_validity: 7,
         message_id: Some("<a@example.com>".into()),
@@ -112,6 +113,7 @@ fn payloads_carry_no_content() {
         size: 100,
         has_attachments: true,
         account: None,
+        arrived: Some(1_800_000_001),
     };
     let v = mail_payload("e1", 1_800_000_003, "alex@example.com", "wh_x", &m);
     assert_eq!(v["event"], EVENT_MAIL);
@@ -242,6 +244,7 @@ async fn add_hook(svc: &Webhooks, url: &str, secret: &str, token_id: Option<&str
 
 fn mail(uid: u32) -> MailMeta {
     MailMeta {
+        folder: "INBOX".into(),
         uid,
         uid_validity: 1,
         message_id: None,
@@ -252,6 +255,7 @@ fn mail(uid: u32) -> MailMeta {
         size: 10,
         has_attachments: false,
         account: None,
+        arrived: None,
     }
 }
 

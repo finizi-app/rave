@@ -822,6 +822,161 @@ pub fn new_card(uid: &str, fields: &Fields, now: chrono::DateTime<chrono::Utc>) 
     join(&lines)
 }
 
+/// Properties Rave reads or writes itself, or that make a card the card it
+/// is (its sync ids, a group's members): a merge does not carry them from
+/// one card to another.
+const READ_PROPS: &[&str] = &[
+    "BEGIN", "END", "VERSION", "PRODID", "REV", "UID", "FN", "N", "EMAIL", "TEL", "ORG", "NOTE", "BDAY", "ADR", "PHOTO", "KIND", "X-ADDRESSBOOKSERVER-KIND",
+    "X-ADDRESSBOOKSERVER-MEMBER", "LABEL", "X-ABLABEL", "X-ABSHOWAS", "X-ABUID", "CLIENTPIDMAP", "MEMBER",
+];
+
+/// Properties a card has once at most: carried only to a card without one.
+const SINGLE_PROPS: &[&str] = &[
+    "GENDER", "ANNIVERSARY", "SORT-STRING", "X-PHONETIC-FIRST-NAME", "X-PHONETIC-MIDDLE-NAME", "X-PHONETIC-LAST-NAME", "X-PHONETIC-ORG", "X-MAIDENNAME",
+];
+
+/// A line's text without its group (`URL:…` of `item1.URL:…`).
+fn ungrouped(l: &Line) -> &str {
+    if l.group.is_empty() { &l.text } else { &l.text[l.group.len() + 1..] }
+}
+
+/// A line's text without `PID` parameters (they name the card's own sync
+/// ids, meaningless on another card).
+fn without_pid(text: &str) -> String {
+    let Some((head, value)) = split_line(text) else { return text.to_string() };
+    let kept: Vec<&str> = head.split(';').filter(|p| !p.to_ascii_uppercase().starts_with("PID=")).collect();
+    format!("{}:{value}", kept.join(";"))
+}
+
+/// The body of the first vCard in `raw`: all its lines, and where it starts and ends.
+fn card_lines(raw: &str) -> Option<(Vec<Line>, usize, usize)> {
+    let lines: Vec<Line> = unfold(raw).iter().map(|l| read_line(l)).collect();
+    let (start, end) = first_card(&lines)?;
+    Some((lines, start, end))
+}
+
+/// A card's body in items: each line without a group, each group with all
+/// its lines (their indexes in `body`).
+fn items_of(body: &[Line]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut groups: Vec<&str> = Vec::new();
+    for (i, l) in body.iter().enumerate() {
+        if l.name.is_empty() {
+            continue;
+        }
+        if l.group.is_empty() {
+            out.push(vec![i]);
+        } else if !groups.contains(&l.group.as_str()) {
+            groups.push(&l.group);
+            out.push((0..body.len()).filter(|j| body[*j].group == l.group).collect());
+        }
+    }
+    out
+}
+
+/// An item's main property (not its label).
+fn main_prop<'a>(lines: &[&'a Line]) -> &'a str {
+    lines.iter().find(|l| l.name != "X-ABLABEL").map(|l| l.name.as_str()).unwrap_or("")
+}
+
+/// What Rave does not read of `raw`'s first vCard (a URL, a nickname, an
+/// IM handle, categories, a related person, a job title...), one item per
+/// property: its line, or the lines of its group (`item1.URL` and its
+/// `item1.X-ABLabel`), without `PID` parameters. A group with something
+/// Rave reads (an address's label) is not one of them.
+pub fn unread_lines(raw: &str) -> Vec<Vec<String>> {
+    let Some((lines, start, end)) = card_lines(raw) else { return Vec::new() };
+    let body = &lines[start + 1..end];
+    items_of(body)
+        .into_iter()
+        .filter_map(|item| {
+            let members: Vec<&Line> = item.iter().map(|i| &body[*i]).collect();
+            let read = members.iter().any(|m| m.name != "X-ABLABEL" && READ_PROPS.contains(&m.name.as_str()));
+            (!read && !main_prop(&members).is_empty()).then(|| members.iter().map(|m| without_pid(&m.text)).collect())
+        })
+        .collect()
+}
+
+/// An item as compared: its lines without their group or `PID` parameters
+/// (a server or a phone renumbers groups and sync ids when it saves).
+fn item_key(lines: &[&Line]) -> Vec<String> {
+    let mut k: Vec<String> = lines.iter().map(|l| read_line(&without_pid(ungrouped(l)))).map(|l| format!("{};{}:{}", l.name, l.params.join(";"), l.value)).collect();
+    k.sort();
+    k
+}
+
+fn key_of(item: &[String]) -> Vec<String> {
+    let lines: Vec<Line> = item.iter().map(|t| read_line(t)).collect();
+    item_key(&lines.iter().collect::<Vec<_>>())
+}
+
+/// The `items` (another card's [`unread_lines`]) that `raw` lacks: those
+/// it has (by content) are left out, and a property a card has once at
+/// most when `raw` has it already.
+pub fn lacking_lines(raw: &str, items: &[Vec<String>]) -> Vec<Vec<String>> {
+    let Some((lines, start, end)) = card_lines(raw) else { return Vec::new() };
+    let body = &lines[start + 1..end];
+    let mut have: Vec<Vec<String>> = items_of(body).iter().map(|i| item_key(&i.iter().map(|n| &body[*n]).collect::<Vec<_>>())).collect();
+    let mut out = Vec::new();
+    for item in items {
+        let parsed: Vec<Line> = item.iter().map(|t| read_line(t)).collect();
+        let main = main_prop(&parsed.iter().collect::<Vec<_>>()).to_string();
+        let key = key_of(item);
+        if key.is_empty() || have.contains(&key) || (SINGLE_PROPS.contains(&main.as_str()) && body.iter().any(|l| l.name == main)) {
+            continue;
+        }
+        have.push(key);
+        out.push(item.clone());
+    }
+    out
+}
+
+/// `raw` with the `items` it lacks ([`lacking_lines`]) added, each group
+/// under a free `itemN`; `None` when it has them all.
+pub fn with_lines(raw: &str, items: &[Vec<String>]) -> Option<String> {
+    let add = lacking_lines(raw, items);
+    if add.is_empty() {
+        return None;
+    }
+    let (lines, start, end) = card_lines(raw)?;
+    let mut next = free_item(&lines[start + 1..end]);
+    let mut added = Vec::new();
+    for item in &add {
+        let parsed: Vec<Line> = item.iter().map(|t| read_line(t)).collect();
+        if parsed.iter().any(|l| !l.group.is_empty()) {
+            added.extend(parsed.iter().map(|l| format!("item{next}.{}", ungrouped(l))));
+            next += 1;
+        } else {
+            added.extend(item.iter().cloned());
+        }
+    }
+    let mut out: Vec<String> = lines[..end].iter().map(|l| l.text.clone()).collect();
+    out.extend(added);
+    out.extend(lines[end..].iter().map(|l| l.text.clone()));
+    Some(join(&out))
+}
+
+/// `raw` without the `items` ([`with_lines`] added them), matched by
+/// content whatever their group is called now: a group goes only when all
+/// of it matches one. `None` when it has none of them.
+pub fn without_lines(raw: &str, items: &[Vec<String>]) -> Option<String> {
+    let (all, start, end) = card_lines(raw)?;
+    let body = &all[start + 1..end];
+    let mut units: Vec<(Vec<String>, Vec<usize>)> = items_of(body).into_iter().map(|i| (item_key(&i.iter().map(|n| &body[*n]).collect::<Vec<_>>()), i)).collect();
+    let mut gone: Vec<usize> = Vec::new();
+    for item in items {
+        let key = key_of(item);
+        if let Some(n) = units.iter().position(|(k, _)| *k == key) {
+            gone.extend(units.remove(n).1.into_iter().map(|i| i + start + 1));
+        }
+    }
+    if gone.is_empty() {
+        return None;
+    }
+    let out: Vec<String> = (0..all.len()).filter(|n| !gone.contains(n)).map(|n| all[n].text.clone()).collect();
+    Some(join(&out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,5 +1337,42 @@ item1.X-ABADR:se\r\nADR;TYPE=WORK:PO Box 7;;Kungsgatan 3;Uppsala;Uppland;753 21;
         assert!(out.contains("ADR;TYPE=WORK:;;PO Box 7\\nKungsgatan 3;Gävle;Uppland;753 21;\r\nADR:;;Ny väg 5\\; uppg. B;Lund;;;\r\n"), "{out}");
         assert_eq!(parse(&out).unwrap().fields.addresses, want.clone().cleaned().addresses);
         assert!(new_card("u", &want, now()).contains("ADR;TYPE=HOME:;;Apt 2\\nStorgatan 1\\nBack door;Stockholm;;111 22;Sweden\r\n"));
+    }
+
+    #[test]
+    fn what_rave_does_not_read_is_carried_in_groups_and_taken_out_again() {
+        let from = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Alice Example\r\nEMAIL:alice@example.com\r\nNICKNAME;PID=1.1:Ali\r\nitem1.URL:https://alice.example\r\n\
+item1.X-ABLabel:_$!<HomePage>!$_\r\nitem2.ADR:;;Storgatan 1;Stockholm;;;\r\nitem2.X-ABLabel:Summer\r\nCATEGORIES:Friends\r\nGENDER:F\r\n\
+CLIENTPIDMAP:1;urn:uuid:3df403f4-5924-4bb7-b077-3c711d9eb34b\r\nX-SOCIALPROFILE;TYPE=mastodon:https://social.example/@alice\r\nEND:VCARD\r\n";
+        let items = unread_lines(from);
+        assert_eq!(
+            items,
+            vec![
+                vec!["NICKNAME:Ali".to_string()],
+                vec!["item1.URL:https://alice.example".to_string(), "item1.X-ABLabel:_$!<HomePage>!$_".to_string()],
+                vec!["CATEGORIES:Friends".to_string()],
+                vec!["GENDER:F".to_string()],
+                vec!["X-SOCIALPROFILE;TYPE=mastodon:https://social.example/@alice".to_string()],
+            ],
+            "an address's group is Rave's; sync ids are the card's own"
+        );
+        // The card that stays has a group of its own, the categories and a gender already.
+        let into = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Alice Example\r\nitem1.TEL:+46 70 111 11 11\r\nitem1.X-ABLabel:Boat\r\nitem2.URL:https://blog.example\r\n\
+item2.X-ABLabel:_$!<HomePage>!$_\r\nCATEGORIES:Friends\r\nGENDER:M\r\nEND:VCARD\r\n";
+        let planned = lacking_lines(into, &items);
+        assert_eq!(planned.len(), 3, "{planned:?}");
+        let merged = with_lines(into, &planned).unwrap();
+        assert!(merged.contains("item3.URL:https://alice.example\r\nitem3.X-ABLabel:_$!<HomePage>!$_"), "{merged}");
+        assert_eq!(merged.matches("GENDER").count(), 1);
+        assert_eq!(parse(&merged).unwrap().fields, parse(into).unwrap().fields, "what Rave reads is as it was");
+        assert!(with_lines(&merged, &planned).is_none(), "nothing twice");
+        assert_eq!(without_lines(&merged, &planned).unwrap(), into);
+        assert!(without_lines(into, &planned).is_none());
+        // A phone saved it with its groups renumbered: the carried group is
+        // found by what it holds, and the card's own homepage stays labelled.
+        let renumbered = merged.replace("item3.", "item9.").replace("item2.", "item3.");
+        let back = without_lines(&renumbered, &planned).unwrap();
+        assert!(back.contains("item3.URL:https://blog.example\r\nitem3.X-ABLabel:_$!<HomePage>!$_"), "{back}");
+        assert!(!back.contains("alice.example") && !back.contains("NICKNAME") && !back.contains("social.example"), "{back}");
     }
 }

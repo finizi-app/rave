@@ -95,3 +95,13 @@ const SUMMED_SIZE_TTL: Duration = Duration::from_secs(30 * 60);
 
 static QUOTA_CACHE: LazyLock<dashmap::DashMap<String, (Instant, QuotaResponse)>> =
     LazyLock::new(dashmap::DashMap::new);
+
+/// This module's routes (`routes::registry`): signed in, with CSRF.
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::Routes;
+    use axum::routing::get;
+
+    Routes::new()
+        .route("/quota", get(get_quota))
+        .authed()
+}

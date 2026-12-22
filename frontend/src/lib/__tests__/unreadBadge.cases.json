@@ -38,6 +38,15 @@
       "unread": 3
     },
     {
+      "why": "a shared mailbox's folders do not count (the member's own mail only)",
+      "folders": [
+        { "name": "INBOX", "delimiter": "/", "attributes": [], "is_subscribed": true, "unread_count": 2 },
+        { "name": "shared/badge-team@example.com", "delimiter": "/", "attributes": [], "is_subscribed": true, "unread_count": 5, "shared": { "mailbox_id": 1, "mailbox_name": "Team", "kind": "inbox", "rights": "send" } },
+        { "name": "shared/badge-team@example.com/Projects", "delimiter": "/", "attributes": [], "is_subscribed": true, "unread_count": 3, "shared": { "mailbox_id": 1, "mailbox_name": "Team", "rights": "send" } }
+      ],
+      "unread": 2
+    },
+    {
       "why": "nothing subscribed, nothing counted",
       "folders": [
         { "name": "INBOX", "delimiter": "/", "attributes": [], "is_subscribed": false, "unread_count": 4 }

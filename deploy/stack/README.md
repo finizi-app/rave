@@ -9,18 +9,25 @@ attachments.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/images/stack-architecture-dark.svg">
-    <img src="../../docs/images/stack-architecture.svg" alt="The browser reaches rave over HTTPS through your proxy or Caddy. Rave fetches from and sends through your other accounts (IMAP: fetch, spam reports, cleanup; SMTP: sending as each account), stores mail in dovecot over IMAP 143, ManageSieve 4190 and LMTP 24, which keeps it in a Maildir, reads attachment text from tika over HTTP 9998, and optionally reaches gotenberg for office previews on a network of its own." width="100%">
+    <img src="../../docs/images/stack-architecture.svg" alt="The browser reaches rave over HTTPS through your own proxy or the optional Caddy. Rave fetches from and sends through your other accounts (IMAP: fetch, spam reports, cleanup; SMTP: sending as each account) and stores mail in dovecot over IMAP 143, ManageSieve 4190 and LMTP 24, which keeps it in a Maildir. Rave reads attachment text and runs OCR on scans itself, built in. Everything else is optional and drawn dashed: the office editors (WordCraft, GridCraft and the others), which the browser opens over HTTPS at an address of their own; office-convert for previews of Word, Excel, PowerPoint and OpenDocument text and spreadsheets, on a network with no way out; and, with chat on, an internal Matrix homeserver (matrix) over HTTP 8008 on a network with no way out, whose mautrix bridges connect it as appservices to WhatsApp, Signal and the other chat networks through a way out of their own." width="100%">
   </picture>
 </p>
 
-- **rave**: the webmail. The only service that reaches the internet.
+- **rave**: the webmail. The only mail service that reaches the internet.
 - **dovecot**: the mail store (Dovecot 2.4). IMAP, LMTP and ManageSieve for Rave, on an
   internal network with no way out and no published ports. No full-text index: Rave keeps
   its own.
-- **tika**: Apache Tika, which reads attachments for Rave's search index. Internal only.
 - **caddy** (optional): HTTPS with automatic certificates, for hosts without a reverse proxy.
-- **gotenberg** (optional, [Office previews](#office-previews)): turns Word, Excel and
-  PowerPoint attachments into PDF for the preview, on a network of its own.
+- **office-convert** (optional, [Office previews](#office-previews)): from the `rave-office`
+  image, turns Word, Excel, PowerPoint, OpenDocument text and spreadsheet, and RTF files into PDF
+  for the preview, on a network of its own with no way out (`compose.convert.yml`).
+- **office** (optional, [Document editors](#document-editors-beta)): the same image serving the
+  editors for Files to the browser at a host name of their own (`compose.editors.yml`, which
+  brings `office-convert` too).
+- **matrix** and the **bridges** (optional, [Chat](#chat)): an internal Matrix homeserver
+  (Continuwuity) and the mautrix bridges to WhatsApp, Signal, Telegram, Google Messages, Slack,
+  Messenger and more. The homeserver has no way out; each bridge has its own way out to its
+  network.
 
 There is no MX record and no SMTP server. Mail arrives because Rave fetches it, and leaves
 through your accounts' own SMTP servers. Nothing here needs port 25, and your domain's DNS
@@ -31,12 +38,13 @@ Contents: [Quick start](#quick-start) · [Users](#users) · [Sending](#sending) 
 [Using an existing Maildir](#using-an-existing-maildir) · [Native mail apps](#native-mail-apps-imaps) ·
 [Filters and vacation](#filters-and-vacation) · [Backup and restore](#backup-and-restore) ·
 [Upgrading](#upgrading) · [Resources](#resources) · [Office previews](#office-previews) ·
+[Document editors](#document-editors-beta) · [Optional: older formats](#optional-older-formats) ·
 [Coming from Gmail's "Check mail from other accounts"](#coming-from-gmails-check-mail-from-other-accounts) ·
 [Testing](#testing)
 
 ## Quick start
 
-You need Docker with the compose plugin, about 2 GB of free memory and a host name for Rave.
+You need Docker with the compose plugin, about 1 GB of free memory and a host name for Rave.
 
 The [setup generator](https://rave.sensnology.se/setup) asks a few questions and writes the `.env`,
 the commands, a reverse-proxy config and a checklist for your choices, in your browser. By hand:
@@ -199,6 +207,13 @@ network (never published). Its key is made by Dovecot's start script on the firs
 root only; Rave reads it from the same volume (`DOVEADM_API_URL`, `DOVEADM_API_KEY_FILE`). To
 change it, delete the file and `docker compose restart dovecot`.
 
+The same volume holds `/etc/dovecot/auth/sso-introspect.key` (also generated on first start,
+64 hex characters, mode 0600): Dovecot's shared secret for Rave's internal SSO mailbox-token
+introspection listener on port 3002 of the internal network (not published). Rave reads it too
+(`SSO_INTROSPECT_SECRET_FILE`); the stack sets `SSO_INTROSPECT_BIND=0.0.0.0:3002` and Dovecot
+points its OAuth2 introspection at `http://dovecot:<secret>@rave:3002/internal/sso/introspect`; XOAUTH2/OAUTHBEARER are only offered while an enabled provider exists (the stack's Dovecot watcher follows Rave's `sso-enabled` marker on the auth volume). SSO
+is configured in Settings → Security; see [docs/sso.md](../../docs/sso.md).
+
 The API lists a user's folders and where they are on disk, reads their Sieve scripts, and
 removes mail, folders and scripts. It cannot hand the messages themselves over intact: every
 field comes as JSON text, and bytes that are not UTF-8 (8-bit Latin-1 mail, binary parts)
@@ -251,7 +266,7 @@ of fetching, cleanup at the source and spam reporting is in
   API for calendars, the Tasks API for Google Tasks, the People API for Google Contacts), add the
   scope `https://mail.google.com/` to the consent screen (and `.../auth/calendar`,
   `.../auth/tasks`, `.../auth/contacts` for those; see
-  [Google calendars](../../docs/google-calendar.md)), and publish the app
+  [Google calendars](../../docs/calendar.md#google-calendars)), and publish the app
   (*In production*; a Testing app's tokens expire after 7 days). Then in `.env`:
 
   ```
@@ -260,7 +275,7 @@ of fetching, cleanup at the source and spam reporting is in
   ```
 
   The redirect URI is set from `RAVE_DOMAIN`. Details:
-  [docs/google-calendar.md](../../docs/google-calendar.md) and
+  [Google calendars](../../docs/calendar.md#google-calendars) and
   [docs/other-accounts.md](../../docs/other-accounts.md#sign-in-with-google--microsoft-oauth-20).
   The same sign-in can also bring the account's Google calendars.
 
@@ -313,6 +328,12 @@ docker compose --profile caddy up -d
 Caddy gets and renews a Let's Encrypt certificate by itself (see `Caddyfile`). Keep
 `RAVE_BIND=127.0.0.1`: Caddy reaches Rave over the Docker network.
 
+**With Files** (`FILES_ENABLED=true`), your proxy must accept request bodies as large as
+`FILES_MAX_UPLOAD_MB` (2 GB by default): nginx's `client_max_body_size`, for instance. Caddy has
+no limit of its own. **With the document editors**, the proxy also serves `RAVE_OFFICE_DOMAIN`, a
+second host name, to `127.0.0.1:3002` ([Document editors](#document-editors-beta)); with
+`--profile caddy`, Caddy does that too.
+
 **Plain http on a LAN, for a test only:** `RAVE_COOKIE_SECURE=false` and `RAVE_BIND=0.0.0.0`.
 Never on the internet: cookies are then not `Secure`. (Up to 0.10 this was
 `RAVE_ENVIRONMENT=development`, which no longer changes the cookies.)
@@ -357,7 +378,7 @@ opens.
 
 **Shared by all users:**
 
-- **Tika** and Rave's server-wide limits (`FETCH_MAX_PARALLEL_DOWNLOADS`, ...).
+- Rave's server-wide limits (`FETCH_MAX_PARALLEL_DOWNLOADS`, ...).
 - **The OAuth apps.** `GOOGLE_CLIENT_ID` and `MICROSOFT_CLIENT_ID` are one app per server: every
   user's *Sign in with Google / Microsoft* goes through it, and its consent screen shows your
   app's name. An unverified published app shows a warning at sign-in and is limited to 100 users. Each user's tokens are still their own.
@@ -565,14 +586,44 @@ What to back up:
 | Volume | Holds |
 |---|---|
 | `mail` (or `MAIL_DATA`) | Everyone's mail and Sieve filters. |
-| `dovecot-auth` | The user list (password hashes). |
-| `rave-data` | Rave's per-user databases, search indexes and settings, connected accounts, sessions, and the **server keys** that decrypt the stored account logins. |
+| `dovecot-auth` | The user list (password hashes), the doveadm API key and the SSO introspection secret. |
+| `rave-data` | Rave's per-user databases, search indexes and settings, connected accounts, sessions, each user's Files (`<user>/files/`, kept nowhere else unless `FILES_DIR` is set, below), and the **server keys** that decrypt the stored account logins. |
 | `chat-config` | Chat profile: the homeserver config, the bridges' registrations and every token (appservice tokens, the registration token, the homeserver admin's password). |
 | `chat-secrets` | Chat profile: what Rave reads of those (registration token, bridge list and secrets). |
 | `matrix-data` | Chat profile: the homeserver's database: each user's internal Matrix account and all bridged chat history. |
 | `<bridge>-data` | Chat profile: each bridge's config and its network sign-ins (`whatsapp-data`, `signal-data`, ...). |
 
-Caddy's volumes only hold certificates it can get again. The Tika container is stateless.
+Caddy's volumes only hold certificates it can get again.
+
+**Files on another disk or share** (`FILES_DIR`, see
+[where the files are kept](../../docs/files.md#where-the-files-are-kept)): the contents of
+Files can live outside `rave-data` while the databases stay there. Mount the folder into the
+`rave` service in `compose.override.yml`, add that file to `COMPOSE_FILE` in `.env` (Compose
+reads `compose.override.yml` by itself only when `COMPOSE_FILE` is not set, and the stack sets it
+as soon as previews, the editors or the chat are on), and set `FILES_DIR` in `.env`:
+
+```yaml
+services:
+  rave:
+    volumes:
+      - /mnt/nas/rave-files:/files
+```
+
+```bash
+# .env: FILES_DIR=/files
+# .env: COMPOSE_FILE=...:compose.override.yml   (append it to the list there)
+docker compose stop rave
+docker compose run --rm --no-deps --entrypoint /app/rav-email-server rave files-move
+docker compose up -d rave
+```
+
+`files-move` moves what is kept in `rave-data` so far (skip it on a new install); it refuses
+while the `rave` service runs (the server holds `rave.lock` in `rave-data`). The folder must exist
+on the host: Rave does not make it, and refuses Files while it is missing or is not the one this
+`rave-data` keeps its files in. `./rave-stack` `export`, `deluser` and `backup` include
+`FILES_DIR` (`files.tar` in an export, `files.tar.gz` in a backup; `export` and `deluser` stop
+with an error when the folder cannot be reached rather than leave the files out or behind);
+restore that one into the folder the same way as `rave-data.tar.gz`.
 
 **A consistent copy** with Rave stopped (nothing is fetched, sent or written meanwhile; people
 stay signed in):
@@ -624,7 +675,7 @@ Per-user export and restore: [Several users](#several-users).
 ```
 
 A release can change the stack's own files as well as the image: the compose files, Dovecot's
-configuration and start script (`dovecot/`), Tika's (`tika/`), the `Caddyfile`. Those are mounted
+configuration and start script (`dovecot/`), Tika's (`tika/`, while it ships), the `Caddyfile`. Those are mounted
 from this directory, so `docker compose pull` alone never brings them. `update` does:
 
 1. It runs the `rave-stack` of the release you update to (so the release's own list of files and
@@ -651,18 +702,25 @@ from this directory, so `docker compose pull` alone never brings them. `update` 
    restarted again. A `dovecot.conf` that is not the stack's own (its first line is not
    `# Dovecot 2.4 for the Rave stack…`) is not edited: `update` prints the block, and the fix stays
    off until you add it.
-3. It never touches `.env`. New settings in `.env.example` are listed, with those you have set
+3. It never touches `.env` (but for taking the empty `compose.ocr.yml` out of `COMPOSE_FILE`,
+   which it says). New settings in `.env.example` are listed, with those you have set
    already marked.
-4. It runs `docker compose pull` and `docker compose up -d` (with `COMPOSE_FILE` as `.env` sets it;
-   services you build, such as Rave with `compose.build.yml` or Tika with OCR, are built), restarts
-   Dovecot, Tika or Caddy when their files changed, and shows the services' status. An image that
-   cannot be pulled, such as a `RAVE_IMAGE` you built yourself, is named in a warning and used as
-   it is.
+4. It runs `docker compose pull` and `docker compose up -d` (with `COMPOSE_FILE` and
+   `COMPOSE_PROFILES` as `.env` sets them; services you build, such as Rave with
+   `compose.build.yml`, are built). Chat and bridge containers whose profile is
+   not in `COMPOSE_PROFILES` are then stopped and removed, their volumes kept (Caddy started by
+   hand with `--profile caddy` keeps running, and so does chat started with `--profile chat` while
+   `MATRIX_MODE=internal` is set, with a warning to put it in `.env`). A `tika` container left by
+   0.17 or older, when `COMPOSE_FILE` does not have `compose.tika.yml`, is removed too; one from
+   `compose.tika.yml` is left running, with a note that it can go ([Tika](#optional-older-formats-tika)).
+   It restarts Dovecot, Tika or Caddy when their files changed, and shows the services' status. An
+   image that cannot be pulled, such as a `RAVE_IMAGE` you built yourself, is named in a warning
+   and used as it is.
 5. It records in `.rave-stack.applied` the release and the files the running services read
-   (`dovecot/`, `tika/`, `Caddyfile`, the compose files). The next `update` compares them with it,
+   (`dovecot/`, `Caddyfile`, the compose files). The next `update` compares them with it,
    so files that changed in between, for instance by a `git pull` of your own, still restart their
    service. With no record yet and nothing for the update to move (a checkout you pulled yourself
-   before its first `update`), it restarts Dovecot, Tika and Caddy to be sure.
+   before its first `update`), it restarts Dovecot and Caddy to be sure.
 
 `--dry-run` prints all of that without changing anything (in a git checkout it does fetch the
 tags).
@@ -692,8 +750,8 @@ docker compose restart dovecot  # when dovecot/ changed (it reads its files at s
 
 Rave runs its database migrations on start; with `SESSION_PERSIST=true` nobody is signed out.
 Read the [changelog](../../CHANGELOG.md) first: some releases rebuild the search index in the
-background. The Dovecot and Tika images are pinned (`DOVECOT_IMAGE`, `TIKA_IMAGE`; Gotenberg's too, `GOTENBERG_IMAGE`); raise them
-deliberately, and back up before a new Dovecot version.
+background. The Dovecot and rave-office images are pinned (`DOVECOT_IMAGE`, `RAVE_OFFICE_IMAGE`); raise
+them deliberately, and back up before a new Dovecot version.
 
 ## Resources
 
@@ -701,98 +759,60 @@ deliberately, and back up before a new Dovecot version.
 |---|---|---|
 | Rave | 150–500 MB | Grows with the number of users and open mailboxes; fetching holds up to `FETCH_MAX_PARALLEL_DOWNLOADS` × `FETCH_MAX_MESSAGE_MB` at once. |
 | Dovecot | 50–200 MB | ARGON2ID costs 64 MB for a moment per password check (each IMAP login; not cached). |
-| Tika | up to `TIKA_MEMORY` (1.5 GB; 2.5 GB with OCR) | Java; the parser's heap is 1 GB (`tika/tika-config.xml`). Busiest while old mail is read for the first time. With OCR, Tesseract runs beside it. |
-| Gotenberg (optional) | up to `GOTENBERG_MEMORY` (1 GB) | Only with `compose.office.yml`. LibreOffice starts on the first preview and stops after 15 idle minutes; about 50 MB while stopped. |
+| Rave's OCR worker | up to `OCR_MEMORY_MB` (1 GB) per file | Only while it reads a scan or photo, `OCR_CONCURRENCY` (1) files at a time, one CPU core each. |
+| rave-office (optional) | editors ~10 MB, converter up to `RAVE_OFFICE_CONVERT_MEMORY` (1 GB) | The converter with `compose.convert.yml` or `compose.editors.yml`, the editors with `compose.editors.yml`. nginx serving static files; the converter runs a CLI per preview (about 0.3 s for a slide deck) and idles at a few MB. |
 
-So about 2 GB of RAM in all, and 1–2 CPU cores. Disk: the mail itself, plus Rave's cache and
+So about 1 GB of RAM without the optional services, and 1–2 CPU cores. Disk: the mail itself, plus Rave's cache and
 index, which for a mailbox whose bodies are all cached is roughly as large again.
 
-On a small machine you can leave Tika out with `docker compose up -d --scale tika=0`: Rave then
-reports Tika as unreachable, indexes attachment names but not their text, and catches up when
-Tika is back.
+Rave reads attachment text itself (below), two files at a time; it is busiest while old mail is
+read for the first time.
 
 ## OCR for scanned attachments
 
-Tika reads the text layer of PDFs and Office files. A scanned letter, a receipt photographed with
-a phone, or a PDF made by a scanner has no text layer, so out of the box it gives no text (in one
-real archive about one PDF in ten). With OCR on, Tika runs Tesseract on those pages and on
-attached images, and they become searchable like any other attachment.
+From 0.18 Rave reads scanned PDF pages and images itself: its
+[built-in OCR](../../docs/search.md#built-in-ocr) is on in the image, with the language
+data of Rave's 12 interface languages (`OCR_LANGS`; by default English and your users'
+languages, each file read in its own language first).
 
-**What it does.**
-
-- PDFs: pages with a text layer are read as before; pages without one go through Tesseract
-  (`ocrStrategy=auto`). Ordinary PDFs take no longer.
-- Images (JPEG, PNG, TIFF) are sent to Tika too, from `TIKA_MIN_IMAGE_BYTES` (30 KB) up; smaller
-  ones are logos, icons and signatures. GIF, BMP and WebP are not sent (Tika has no OCR for WebP).
-- Measured on a real archive: 95 % of the PDFs without a text layer gave text (84 % readable),
-  and about one image in five of 30 KB or more held readable text.
-
-**Languages.** Tesseract needs language data for each language it reads. The Tika image has
-`deu`, `eng`, `fra`, `ita`, `jpn` and `spa`; others (Swedish: `swe`) are installed when the
-image is built. `TIKA_OCR_LANGS` lists Tesseract codes joined with `+`, e.g. `swe+eng` (the
-default) or `swe+eng+deu`. Each code becomes the Ubuntu package `tesseract-ocr-<code>` (`_` as
-`-`: `chi_sim` → `tesseract-ocr-chi-sim`); codes the image already has are skipped, and an
-unknown code stops the build with a message. Fewer languages read faster and better: list the
-ones your mail is written in.
-
-**Memory and time.** Tesseract runs outside Java's heap, so the Tika container needs about
-2.5 GB: with the override `TIKA_MEMORY` defaults to `2560m` (at 1.5 GB the kernel killed the
-parser on large scans, and those files were lost for that run). A scanned page takes about 2 s;
-Rave waits up to 60 s per attachment (`TIKA_TIMEOUT_SECS`, set by the override) and Tika gives a
-file at most 120 s. The first pass over an old archive takes correspondingly longer.
-
-**Enabling.** In `.env`:
-
-```bash
-COMPOSE_FILE=docker-compose.yml:compose.ocr.yml   # with other overrides: join them with ':'
-TIKA_OCR_LANGS=swe+eng
-#TIKA_MEMORY=2560m
-#TIKA_MIN_IMAGE_BYTES=30720
-```
-
-then `docker compose build tika && docker compose up -d`. The override builds `tika/Dockerfile`
-(from `apache/tika:3.4.0.0-full`, about 1 GB, with the language packages added) as
-`rave-tika-ocr:local`, starts it with `tika/tika-config-ocr.xml` (the languages filled in at
-build time), and sets `TIKA_OCR=true` and `TIKA_TIMEOUT_SECS=60` for Rave. Settings → Server →
-Status then says *Scanned pages and images are read too (OCR)*. After changing
-`TIKA_OCR_LANGS`, run `docker compose build tika` again. To turn OCR off, take the override out
-of `COMPOSE_FILE` and `docker compose up -d`.
-
-**Mail read before.** Rave notes how its attachments were read (`TIKA_OCR`, the types, the size
-limits). When that changes, it goes through each user's messages once (in the background,
-resumable) and queues again those with an attachment that gave no text or was not sent at all,
-such as a scanned PDF or a photo; attachments that gave text are not sent again. Status shows
-the look-through (*looking for attachments to read again*) and then the usual *x of y messages
-with attachments read*. New language data is invisible to Rave: after adding languages, bump
-`TIKA_GENERATION` in `.env` (1, 2, ...) to have the attachments that gave no text read again.
-*Rebuild search index* still reads everything again.
+**`compose.ocr.yml` is deprecated.** It is empty and harmless, and `./rave-stack update` takes it
+out of `COMPOSE_FILE` in `.env` by itself (and says so). Coming from 0.17 with OCR set up that
+way: [upgrading from 0.17](#upgrading-from-017-or-older).
 
 ## Office previews
 
-Word, Excel, PowerPoint, OpenDocument (Writer, Calc, Impress) and RTF attachments can open in the
-attachment preview like a PDF: [Gotenberg](https://gotenberg.dev) turns them into PDF with
-LibreOffice, and Rave shows the PDF with the same viewer. Off by default. In `.env`:
+Word, Excel, PowerPoint, OpenDocument text and spreadsheet, and RTF attachments and files can
+open in the preview like a PDF: the optional `office-convert` service, from the `rave-office`
+image, turns them into PDF with ArtCraft's command-line tools and Rave shows it with the same
+viewer. It previews `.doc`, `.docx`, `.odt`, `.rtf`, `.ppt`, `.pptx`, Excel files (`.xlsx`,
+`.xlsm`, `.xltx`, `.xltm`: every sheet, as it prints) and OpenDocument spreadsheets (`.ods`, as a
+plain grid). It needs no second host name and no Files; the
+[document editors](#document-editors-beta) (`compose.editors.yml`) bring the same converter, so
+with them you need not add it. Without a converter the files are offered for download, and so
+are old Excel files (`.xls`) and OpenDocument presentations (`.odp`) with it
+([older formats](#optional-older-formats)).
+
+**Turning it on.** In `.env`:
 
 ```bash
-COMPOSE_FILE=docker-compose.yml:compose.office.yml   # with other overrides: join them with ':'
-#GOTENBERG_MEMORY=1g
+COMPOSE_FILE=docker-compose.yml:compose.convert.yml   # with other overrides: join them with ':'
+#RAVE_OFFICE_CONVERT_MEMORY=1g
+#RAVE_OFFICE_CONVERT_CPUS=1
 #OFFICE_PREVIEW_MAX_MB=25
 #OFFICE_PREVIEW_CACHE_MB=500
 ```
 
-then `docker compose up -d`. The override adds a `gotenberg` service
-(`gotenberg/gotenberg:9.12.0-libreoffice`, the variant without Chromium, about 1 GB to download)
-and sets `OFFICE_CONVERTER_URL=http://gotenberg:3000` for Rave; `/api/health` then lists
-`office_preview`, and the preview shows *Converting the document for preview…* the first time
-(usually under a second, longer for large spreadsheets and presentations or when LibreOffice has
-to start). To turn it off, take the override out of `COMPOSE_FILE` and `docker compose up -d`.
+then `docker compose up -d`. The override adds the `office-convert` service
+(`ghcr.io/henrikekblad/rave-office`, pinned to this release, about 500 MB) on a network of its
+own with no way out (`office-cli`), and sets `OFFICE_CLI_URL=http://office-convert:3000` for
+Rave; `/api/health` then lists `office_preview`. Its isolation is described under
+[Document editors](#document-editors-beta).
 
-**What is sent.** Only attachments whose content type and file name agree on `.doc`, `.docx`,
-`.odt`, `.rtf`, `.xls`, `.xlsx`, `.ods`, `.ppt`, `.pptx` or `.odp` (a generic
-`application/octet-stream` goes by the name; CSV stays a text preview), up to
+**What is sent.** Only attachments whose content type and file name agree on a format the
+converter takes (a generic `application/octet-stream` goes by the name; CSV stays a text preview), up to
 `OFFICE_PREVIEW_MAX_MB` (25 MB), and only when the file's first bytes match its format (ZIP for
 the Office Open XML and OpenDocument formats, OLE for `.doc`, `.xls` and `.ppt`, `{\rtf` for RTF),
-so an HTML page renamed to `.doc` is never handed to LibreOffice. It is sent as `document.<ext>`
+so an HTML page renamed to `.doc` is never handed to a converter. It is sent as `document.<ext>`
 (the real name is not sent), at most `OFFICE_PREVIEW_CONCURRENCY` (2) at a time, each within
 `OFFICE_PREVIEW_TIMEOUT_SECS` (60 s). Each user has at most two previews converting at a time and
 a few more wait before the server answers *busy* (the preview asks again by itself); a file that
@@ -800,36 +820,138 @@ fails is not sent again for 10 minutes. The answer must be a PDF of at most 50 M
 served as `application/pdf` to the pdf.js viewer; documents over 500 pages are not shown. An
 encrypted, damaged, too large or timed-out document shows *Download* instead.
 
-**Isolation.** Attachments are untrusted, so Gotenberg gets no published port and sits on a
-network of its own (`office`, no way out to the internet) that only Rave joins: it cannot reach
-Dovecot or Tika. Its own settings
-(`command:` in `compose.office.yml`) also turn off everything but LibreOffice conversion
-(`--api-disable-download-from`, `--webhook-disable`, `--pdf-disable-routes`,
-`--pdf-disable-stages`), refuse every address LibreOffice might request
-(`--libreoffice-deny-public-ips`, `--libreoffice-deny-private-ips`, `--libreoffice-deny-list=.*`;
-Gotenberg never loads the images and other content a document links to), keep macros off
-(`--libreoffice-enable-macros=false`) and cap LibreOffice's memory
-(`--libreoffice-max-memory`, `GOTENBERG_LIBREOFFICE_MEMORY`, 700 MB: a runaway document fails
-alone). The container runs with all capabilities dropped and `no-new-privileges`, a read-only
-file system (`/tmp`, 512 MB, and `/home/gotenberg` live in memory), one CPU (`GOTENBERG_CPUS`) and
-at most 256 processes, and starts a fresh LibreOffice for every document (about 0.3 s more per
-conversion, so one document never sees the next). Requests are limited to 30 MB
-(`GOTENBERG_BODY_LIMIT`); if you raise `OFFICE_PREVIEW_MAX_MB` above 25, raise it to a few MB more.
-Updating an existing stack: `docker compose up -d` creates the `office` network and recreates
-`gotenberg` and `rave`.
-
 **Cache.** Converted PDFs are kept per user in `DATA_DIR/<user>/office-preview/` (in the
 `rave-data` volume), keyed by a hash of the attachment, so opening it again or after moving the
 message does not convert again. Up to `OFFICE_PREVIEW_CACHE_MB` (500 MB) per user, the least
 recently viewed removed first, and any not viewed for 30 days; `0` keeps none. The cache is not part of an export and goes with
 the user's data when they are deleted.
 
-## Chat (beta)
+## Document editors (beta)
+
+Files (`FILES_ENABLED=true`) can open Word, Excel, PowerPoint, PDF files and pictures in
+[ArtCraft](https://github.com/storytold)'s editors in the browser and save them back as new
+versions (see [Files](../../docs/files.md#editing-beta)). The same image also makes the
+previews of Word, Excel and PowerPoint files with ArtCraft's command-line tools, many times faster than
+LibreOffice. Off by default. The editors run on an origin of their own, never Rave's, so they
+need a second host name pointing at this host.
+
+**Why a separate host name?** The editors are large programs from another project, and they open
+documents that may come from anyone (a mail attachment, a chat file). If they ran on Rave's own
+address, a bug in an editor or a booby-trapped document could run code with your Rave session:
+read your mail, send as you, change settings. On an address of their own the browser keeps them
+apart (its same-origin rule): they cannot read Rave's cookies, storage or pages, cannot call
+Rave's API as you, and get only the one file you opened, handed over by Rave. Their own
+`Content-Security-Policy` also stops them from reaching any other server, so a document cannot
+send its contents anywhere. Rave refuses an editor address on its own origin for this reason
+(details in [deploy/office](../office/README.md#what-the-editors-may-reach)).
+
+In `.env`:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:compose.editors.yml   # with other overrides: join them with ':'
+FILES_ENABLED=true
+RAVE_OFFICE_DOMAIN=office.example.com
+#RAVE_OFFICE_PORT=3002            # where your reverse proxy finds the editors (127.0.0.1 only)
+#RAVE_OFFICE_IMAGE=rave-office    # an image you built: docker build -t rave-office deploy/office
+```
+
+then `docker compose up -d`. The override adds two services from the
+[`rave-office`](../office/README.md) image: `office` (the editors, nginx on
+`127.0.0.1:${RAVE_OFFICE_PORT}`; with `--profile caddy` Caddy gets a certificate for
+`RAVE_OFFICE_DOMAIN` and serves it, using `Caddyfile.editors`) and `office-convert` (the
+converter). Rave gets `OFFICE_EDITOR_URL=https://${RAVE_OFFICE_DOMAIN}` and
+`OFFICE_CLI_URL=http://office-convert:3000`; `/api/health` lists `office_editor` (and
+`office_preview`). Behind your own reverse proxy, forward `RAVE_OFFICE_DOMAIN` to
+`127.0.0.1:3002` like Rave's own host name (no WebSockets, no large bodies: GETs of static files
+only).
+
+**Which converter.** `compose.editors.yml` extends the `office-convert` service of
+`compose.convert.yml`, so the converter is defined once: the editors' file alone gives it, and
+listing both files gives the same single service. With the converter alone (either file), Word,
+OpenDocument text (`.odt`), RTF, PowerPoint, Excel and OpenDocument spreadsheet (`.ods`, data
+only) files are previewed (by the CLIs) and old Excel files (`.xls`) and OpenDocument
+presentations (`.odp`) download ([older formats](#optional-older-formats)). Same allow-list, size
+limit, per-user limit and cache as above.
+
+**Isolation.** The editors' origin only ever gets the bytes of the file being edited, by
+`postMessage` from the Rave page (origins checked both ways); Rave refuses the editors' pages its
+WebSocket (its API answers them nothing they can read or change), frames them sandboxed (no navigating Rave's page away), and their nginx
+lets only `https://${RAVE_DOMAIN}` frame them (`frame-ancestors`) and lets them reach nothing
+but their own origin (`Content-Security-Policy`, [deploy/office](../office/README.md#what-the-editors-may-reach)). The converter gets no
+published port and sits on a network of its own (`office-cli`, no way out to the internet) that
+only Rave joins, with a read-only file system, the files in memory (`/tmp`, 512 MB), all
+capabilities dropped, `no-new-privileges`, one CPU (`RAVE_OFFICE_CONVERT_CPUS`), 1 GB
+(`RAVE_OFFICE_CONVERT_MEMORY`) and 128 processes; each file is converted in a fresh directory by
+a CLI with an empty environment, killed after `OFFICE_PREVIEW_TIMEOUT_SECS`.
+
+**Image.** `ghcr.io/henrikekblad/rave-office` (amd64 and arm64, about 470 MB) is published with
+each Rave release under its version, and `compose.editors.yml` pins the one of its release, so
+`./rave-stack update` moves both together. To build it yourself from a checkout:
+`docker build -t rave-office deploy/office` (it downloads ArtCraft's signed releases and checks
+them against pinned checksums and the release key), then `RAVE_OFFICE_IMAGE=rave-office` in
+`.env`. Upgrading ArtCraft: [deploy/office/README.md](../office/README.md#upgrading-artcraft).
+
+## Optional: older formats
+
+One service the stack no longer needs, for files most people never get:
+**Gotenberg** (LibreOffice, `compose.office.yml`) is still the only way to preview old Excel
+files (`.xls`) and OpenDocument presentations (`.odp`); it also previews `.ods` with its styles
+and page setup and takes a second try at files `office-convert` cannot read. About 1 GB to
+download, up to `GOTENBERG_MEMORY` (1 GB) while it converts. It goes into `COMPOSE_FILE` in
+`.env`, then `docker compose up -d`:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:compose.convert.yml:compose.office.yml
+```
+
+`compose.office.yml` sets `OFFICE_CONVERTER_URL=http://gotenberg:3000` for Rave
+([configuration](../../docs/configuration.md)). Rave asks `office-convert` first and Gotenberg
+for what it cannot do, each with half of `OFFICE_PREVIEW_TIMEOUT_SECS` (Gotenberg goes first for
+`.ods`). Gotenberg runs on a network of its own (`office`) with no way out and no published
+port, LibreOffice refuses every address a document links to, macros are off, and a fresh
+LibreOffice converts each file, in a read-only container with all capabilities dropped
+(`command:` in `compose.office.yml`; `GOTENBERG_LIBREOFFICE_MEMORY`, `GOTENBERG_CPUS`,
+`GOTENBERG_BODY_LIMIT`). The image is pinned (`GOTENBERG_IMAGE`).
+
+<a id="tika-optional"></a>
+<a id="optional-older-formats-tika"></a>
+
+## Tika (no longer used)
+
+Rave reads the text of attachments itself: PDF (the text layer), Word, Excel and PowerPoint
+(docx, xlsx, xlsb, pptx and the old doc, xls, ppt, including Word 6/95 and Excel 5/95),
+OpenDocument, RTF, text, CSV, HTML and attached messages
+([which types, and how](../../docs/search.md)). Scanned pages and images are its
+[built-in OCR](#ocr-for-scanned-attachments)'s. Apache Tika, optional from 0.18 to 0.21, is not
+used any more: Rave 0.22 ignores `TIKA_URL` and logs once that Tika is no longer used. Word 2.0,
+Excel 2–4 and East Asian Word 6/95 files are not searchable; they still download.
+
+**If you added Tika (`compose.tika.yml` in `COMPOSE_FILE`),** `./rave-stack update` leaves it
+running and `.env` as it is, and says at the end that you can remove it to free memory (up to
+1.5 GB). To do so:
+
+1. take `compose.tika.yml` out of `COMPOSE_FILE` in `.env` (and any `TIKA_*` lines);
+2. `docker compose up -d --remove-orphans` (or `docker rm -f` the `tika` container).
+
+`compose.tika.yml` and `tika/` stay in the stack for now so an existing `COMPOSE_FILE` keeps
+working; a later release removes them. The text Tika read before stays in the index.
+
+### Upgrading from 0.17 or older
+
+`./rave-stack update` removes the old `tika` container (it is no longer in `docker-compose.yml`,
+unless `COMPOSE_FILE` has `compose.tika.yml`). After the upgrade Rave goes through each user's
+messages once and reads again the attachments that gave no text; the text Tika read before
+stays in the index. `TIKA_OCR_LANGS` is no longer used: if it listed languages your users'
+interface languages do not cover, set `OCR_LANGS` to the same list
+([languages](../../docs/search.md#languages)). The image `compose.ocr.yml` built is left behind:
+`docker image rm rave-tika-ocr:local` frees about 1 GB.
+
+## Chat
 
 An optional compose profile `chat` runs an internal Matrix homeserver
 ([Continuwuity](https://continuwuity.org)) with the
 [mautrix](https://docs.mau.fi/bridges/) WhatsApp and Signal bridges, for Rave's chat. Off by
-default and in beta. What users get, how they sign in to each network and the known limits:
+default. What users get, how they sign in to each network and the known limits:
 [docs/chat.md](../../docs/chat.md).
 
 Chat is in the published Rave image. If you built your own chat image earlier
@@ -852,12 +974,16 @@ then `docker compose up -d`. Four services start:
   writes what Rave reads into the `chat-secrets` volume, mounted read-only in Rave at
   `/chat-secrets`: `registration_token` (Rave creates each user's Matrix account with it) and
   `bridges.json` (each bridge's provisioning URL and shared secret, bot and ghost user IDs).
+- `matrix-admin` (one-shot, no network, no log): on a new database it creates the admin account
+  `@_rave_admin:chat.internal` before the homeserver's first start, so no Rave user becomes the
+  server's admin (its password is in `chat-config`, `secrets/admin_password`), and stops. It has no
+  log because Continuwuity prints the password it is given. On every later start it only starts
+  and stops on an empty database in memory.
 - `matrix`: the homeserver, server name `chat.internal`, **not federated**, no published port.
   Rave and the bridges reach it at `http://matrix:8008` on the `chat` network, which has no way
-  out. The bridges are registered at its start (`admin_execute`), and on the very first start an
-  admin account `@_rave_admin:chat.internal` is created, so no Rave user becomes the server's
-  admin (its password is in `chat-config`, `secrets/admin_password`). One more appservice,
-  `doublepuppet` (no URL, a non-exclusive namespace over all `chat.internal` users), gives the
+  out. The bridges are registered at its start (`admin_execute`). One more appservice,
+  `doublepuppet` (no URL, a non-exclusive namespace over Rave's `chat.internal` users: not
+  `@_rave_admin` or the server's own `@conduit`), gives the
   bridges a token to send as the user themselves (double puppeting): what someone writes on their
   phone shows as their own message, not as a message from their phone number. Only the bridges
   get its token.
@@ -941,9 +1067,23 @@ Reserved Matrix user names: `_rave_admin`, and `<bridge>bot` and `<bridge>_*` fo
 in `CHAT_BRIDGES` (`whatsappbot`, `whatsapp_*`, `signalbot`, `signal_*`, ...). Idle memory: about
 110 MB for the homeserver and 20–25 MB per bridge; each bridge's image is about 200 MB on disk.
 
-WhatsApp does not allow third-party clients; bans are rare but possible. To turn chat off, take
-both lines out of `.env` and `docker compose up -d --remove-orphans`; the volumes stay until you
-remove them. `./rave-stack backup` copies the chat volumes with the rest
+WhatsApp does not allow third-party clients; bans are rare but possible.
+
+**Turning chat off**: `./rave-stack chat off`. It takes `chat` and the bridges' profiles out of
+`COMPOSE_PROFILES` and comments out `MATRIX_MODE=internal` in `.env`, stops and removes the
+homeserver and bridge containers, and restarts Rave without chat. The volumes stay, so
+`./rave-stack chat on` brings back the same accounts, chats and network sign-ins (a network may
+sign out a linked device that stays offline for weeks); `./rave-stack chat` shows the state. By
+hand: take both lines out of `.env`, then `docker compose rm --stop --force matrix chat-init
+matrix-admin mautrix-whatsapp mautrix-signal` (and each other bridge that ran) and
+`docker compose up -d`. A plain `docker compose up -d`, even with `--remove-orphans`, leaves them
+running: a service whose profile is off is not an orphan to compose. Users who had chat on see
+"Chat is off on this server" under Settings → Chat; Rave keeps their chat data and does not try
+the homeserver until chat is on again. `./rave-stack update` follows `COMPOSE_PROFILES` in `.env`
+too, and stops chat containers whose profile is no longer there. To remove chat's data for good,
+after turning it off: `docker volume rm` the chat volumes (`docker volume ls`: `chat-config`,
+`chat-secrets`, `matrix-data` and `<bridge>-data`, prefixed with the project name).
+`./rave-stack backup` copies the chat volumes with the rest
 ([Backup and restore](#backup-and-restore)).
 
 **Your own Matrix account.** Besides the internal account, each user can connect an account they
@@ -994,8 +1134,9 @@ Moving over:
 
 1. Start the stack and make your login your main address (e.g. your Gmail address).
 2. Add your Gmail account and each account Gmail used to fetch from, with *Receive* and *Send*.
-   Under *Existing mail*, *The last N days* pulls in recent mail (mail already in the mailbox is
-   skipped by Message-ID); for Gmail, *The whole account* brings the whole archive (below).
+   Under *Existing mail*, *The last N days* pulls in the inbox's recent mail (mail already in the
+   mailbox is skipped by Message-ID); *The whole account* brings the whole archive (below), from
+   Gmail and from any other IMAP account.
 3. Turn Gmail's own "Check mail from other accounts" off, so the other accounts are not read
    twice.
 4. When it works, consider *Clean up at the source* per account. It never touches mail the
@@ -1013,8 +1154,16 @@ restarts, and does not import anything twice. Chats, drafts, label colours and G
 are not imported. Details:
 [docs/other-accounts.md](../../docs/other-accounts.md#importing-a-whole-gmail-account).
 
-Other providers' old mail can be copied in once with any IMAP copy tool (e.g. `imapsync`) into
-the user's mailbox, through the optional IMAPS port.
+**The other accounts' archives**: *The whole account* works for every IMAP account (Outlook /
+Microsoft 365, Yahoo, iCloud, Fastmail, your old host's Dovecot), folder by folder. The card lists
+the account's folders with their messages and where each goes here (the inbox to the Inbox, Sent
+to Sent, the others to folders of the same name, made when missing, optionally under one folder
+such as `Old mail`); Trash and Junk only when you tick them, drafts never. The same budget, Stop
+and Resume, and nothing twice (also not what *The last N days* already brought). Details:
+[docs/other-accounts.md](../../docs/other-accounts.md#importing-a-whole-account-from-another-server).
+
+An IMAP copy tool (e.g. `imapsync`) into the user's mailbox, through the optional IMAPS port,
+remains an alternative for a one-off copy.
 
 ## Testing
 
@@ -1039,7 +1188,7 @@ running for a look. Needs docker, curl and jq.
 It checks: Rave's health; two users made with `rave-stack`; sign-in; IMAP from Rave to
 Dovecot; a filter saved over ManageSieve; mail fetched from the provider and delivered over
 LMTP with the Sieve rule applied (folder and flag); that each user sees only their own mail;
-that Tika is reachable from Rave; that sending without a *Send through* server is refused
+that Rave reads attachment text itself; that sending without a *Send through* server is refused
 clearly; `passwd`, `export`, `list`; administration in the web (`rave-stack admin`, the
 re-authentication, a user added with a one-time password she must change first, disabled across
 a restart, enabled again, a non-administrator refused, the log, `deluser` forgetting her in
@@ -1047,11 +1196,10 @@ a restart, enabled again, a non-administrator refused, the log, `deluser` forget
 mounts a Maildir made by the test in the fs layout with a UTF-8 folder (`Köp`) and a bare login,
 and checks the folders in Rave and an LMTP delivery filed by Sieve into `Köp` on disk. A third
 phase (skip it with `SKIP_OCR=1`, or run it alone with `OCR_ONLY=1`) indexes a mail with a text PDF, a scanned PDF and a photo of a
-document (`test/ocr/`) without OCR, then switches `compose.ocr.yml` on with `swe+eng` (building
-the Tika image): the scan and the photo of that mail are read again and found through Rave's
+document (`test/ocr/`) with the built-in OCR off (`OCR_ENABLED=false`), then switches it on: the scan and the photo of that mail are read again and found through Rave's
 search, the text PDF still is, and a new mail's scanned PDF and PNG are found directly.
 
-## Files
+## Files in this directory
 
 | File | |
 |---|---|
@@ -1059,15 +1207,18 @@ search, the text PDF still is, and a new mail's scanned PDF and PNG are found di
 | `.env.example` | Everything you may set; copy to `.env`. |
 | `compose.build.yml` | Build Rave from this checkout. |
 | `compose.imaps.yml` | Publish IMAPS for native apps. |
-| `compose.ocr.yml` | OCR for scanned PDFs and images (builds `tika/Dockerfile`). |
-| `compose.office.yml` | Previews of Office and OpenDocument attachments (Gotenberg). |
+| `compose.ocr.yml` | Empty since 0.18 (OCR is built into Rave); will be removed. |
+| `compose.convert.yml` | Previews of Word, Excel, PowerPoint, OpenDocument text and spreadsheet, and RTF files (`rave-office`'s converter). |
+| `compose.editors.yml` | Document editors for Files (`rave-office`, beta), with the converter of `compose.convert.yml`. |
+| `compose.office.yml` | [Older formats](#optional-older-formats): Gotenberg for `.xls` and `.odp` previews. |
+| `compose.tika.yml` | Tika, no longer used since 0.22; kept so an existing `COMPOSE_FILE` keeps working ([Tika](#tika-no-longer-used)); will be removed. |
 | `dovecot/dovecot.conf` | Dovecot 2.4: passwd-file users, IMAP/LMTP/ManageSieve, Sieve, no FTS. |
 | `dovecot/start.sh` | Writes the storage settings from `.env`, then starts Dovecot. |
-| `tika/tika-config.xml` | Tika's memory and time limits. |
-| `tika/Dockerfile`, `tika/install-ocr-langs.sh`, `tika/tika-config-ocr.xml` | The Tika image and settings with OCR (`compose.ocr.yml`). |
+| `tika/` | Tika's settings and the old OCR image's files, for `compose.tika.yml` only; will be removed. |
 | `chat/init.sh` | Chat profile: makes the homeserver config, bridge registrations and secrets. |
 | `chat/bridge-start.sh` | Chat profile: applies the wiring to a bridge's config, then starts it. |
 | `Caddyfile` | The optional HTTPS proxy. |
+| `Caddyfile.editors` | The same with the editors' host name (`RAVE_OFFICE_DOMAIN`), used with `compose.editors.yml`. |
 | `rave-stack` | User management, export, backup and updates. |
 | `.rave-stack.sums` | Written by `./rave-stack update` outside a git checkout: the files as the last update installed them. |
 | `.rave-stack.applied` | Written by `./rave-stack update`: the release and the files the running services read, as it last applied them. |

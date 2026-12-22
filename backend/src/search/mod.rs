@@ -1,6 +1,9 @@
 pub mod attachments;
+pub mod builtin;
 pub mod chat;
 pub mod engine;
+pub mod extract;
+pub mod files;
 pub mod highlight;
+pub mod mime;
 pub mod rebuild;
-pub mod tika;

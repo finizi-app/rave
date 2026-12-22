@@ -33,6 +33,34 @@ pub trait SmtpClient: Send + Sync {
     async fn test_login(&self, creds: &SmtpCredentials) -> Result<(), SmtpError>;
 }
 
+/// Resolve an SSO session's linked identity to a fresh short-lived Rave
+/// mailbox token, using SASL XOAUTH2 for the configured Dovecot. Ordinary
+/// password credentials are returned unchanged.
+async fn resolved_credentials(creds: &SmtpCredentials) -> Result<SmtpCredentials, SmtpError> {
+    let endpoint = crate::auth::oidc::MailEndpoint::Smtp {
+        host: &creds.host,
+        port: creds.port,
+        tls: creds.tls,
+    };
+    match crate::auth::oidc::mail_oauth_token(&creds.password, &creds.email, endpoint).await {
+        Ok(Some(token)) => {
+            let mut c = creds.clone();
+            c.password = token;
+            c.xoauth2 = true;
+            Ok(c)
+        }
+        Ok(None) => Ok(creds.clone()),
+        Err(crate::auth::oidc::MailOAuthError::AuthRefused(e)) => {
+            warn!(error = %e, host = creds.host, "SSO mailbox token refused");
+            Err(SmtpError::AuthenticationFailed)
+        }
+        Err(crate::auth::oidc::MailOAuthError::Unavailable(e)) => {
+            warn!(error = %e, host = creds.host, "SSO mailbox token request failed transiently");
+            Err(SmtpError::ConnectionFailed(ConnectError::Unreachable))
+        }
+    }
+}
+
 /// The SMTP transport for these credentials. The configured server uses the
 /// pre-built TLS parameters (custom CA, connect address); other servers
 /// (identities sending through another account) use the system roots.
@@ -76,6 +104,34 @@ fn build_transport(
         builder = builder.authentication(vec![Mechanism::Xoauth2]);
     }
     Ok(builder.build())
+}
+
+/// The pinned addresses to try for these credentials, else the single connect host.
+fn connect_hosts(creds: &SmtpCredentials) -> Vec<String> {
+    if creds.connect_hosts.is_empty() {
+        vec![creds.connect_host.clone()]
+    } else {
+        creds.connect_hosts.clone()
+    }
+}
+
+/// Whether a login check can be retried against the next checked address.
+fn should_try_next(e: &SmtpError) -> bool {
+    matches!(
+        e,
+        SmtpError::ConnectionFailed(ConnectError::Timeout | ConnectError::Unreachable | ConnectError::ConnectionRefused)
+    )
+}
+
+/// Whether lettre failed while opening the connection (TCP connect or TLS
+/// setup), before any of the message was handed over: only then may a send
+/// move on to the next checked address. A timeout or a dropped connection
+/// later on may come after the server took the message, and trying the next
+/// address would send it twice. lettre has no accessor for this error kind, so
+/// its message is read; `connect_failure_is_recognised` keeps that in step
+/// with the lettre version in use.
+fn connection_not_opened(e: &lettre::transport::smtp::Error) -> bool {
+    e.to_string().starts_with("Connection error")
 }
 
 /// Classify a lettre error.
@@ -364,13 +420,32 @@ fn extract_text_body(raw: &str) -> (Option<String>, String) {
             .map(|(_, v)| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty())
     }
+    /// The multipart boundary the head's Content-Type names (folded or not).
+    fn boundary(head: &str) -> Option<String> {
+        let unfolded = head.replace("\r\n ", " ").replace("\r\n\t", " ").replace("\n ", " ").replace("\n\t", " ");
+        let ct = unfolded.lines().find(|l| l.split_once(':').is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case("content-type")))?;
+        let at = ct.to_ascii_lowercase().find("boundary=")? + "boundary=".len();
+        let value = &ct[at..];
+        let value = match value.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next()?,
+            None => value.split(|c: char| c == ';' || c.is_whitespace()).next()?,
+        };
+        Some(value.to_string()).filter(|b| !b.is_empty())
+    }
     let (head, body) = split_head(raw);
 
-    // For multipart bodies, the first text/plain part (to the next boundary).
-    // For simple single-part, the body IS the text.
+    // For multipart bodies, the first text/plain part, to the boundary line
+    // (not to any line starting with "--": a "-- " signature delimiter or an
+    // "-----Original Message-----" line is text). For simple single-part, the
+    // body IS the text.
     if let Some(start) = body.find("Content-Type: text/plain") {
         let (part_head, part_body) = split_head(&body[start..]);
-        let end = part_body.find("\r\n--").or_else(|| part_body.find("\n--")).unwrap_or(part_body.len());
+        let end = boundary(head)
+            .and_then(|b| {
+                let line = format!("\n--{b}");
+                part_body.find(&format!("\r{line}")).or_else(|| part_body.find(&line))
+            })
+            .unwrap_or(part_body.len());
         return (encoding(part_head), part_body[..end].to_string());
     }
     (encoding(head), body.to_string())
@@ -389,12 +464,28 @@ pub struct RealSmtpClient;
 #[async_trait]
 impl SmtpClient for RealSmtpClient {
     async fn test_login(&self, creds: &SmtpCredentials) -> Result<(), SmtpError> {
-        let transport = build_transport(creds)?;
-        match transport.test_connection().await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(SmtpError::ConnectionFailed(ConnectError::BadServerResponse)),
-            Err(e) => Err(map_send_error(e, &creds.host)),
+        let creds = resolved_credentials(creds).await?;
+        let hosts = connect_hosts(&creds);
+        let last = hosts.len().saturating_sub(1);
+        let mut last_err = None;
+        for (i, host) in hosts.into_iter().enumerate() {
+            let mut c = creds.clone();
+            c.connect_host = host;
+            let transport = build_transport(&c)?;
+            match transport.test_connection().await {
+                Ok(true) => return Ok(()),
+                Ok(false) => return Err(SmtpError::ConnectionFailed(ConnectError::BadServerResponse)),
+                Err(e) => {
+                    let mapped = map_send_error(e, &creds.host);
+                    if i < last && should_try_next(&mapped) {
+                        last_err = Some(mapped);
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+            }
         }
+        Err(last_err.unwrap_or(SmtpError::ConnectionFailed(ConnectError::Unreachable)))
     }
 
     async fn send_message(
@@ -402,6 +493,7 @@ impl SmtpClient for RealSmtpClient {
         creds: &SmtpCredentials,
         message: &SendableMessage,
     ) -> Result<String, SmtpError> {
+        let creds = resolved_credentials(creds).await?;
         use lettre::message::{
             header::ContentType, Attachment, Mailbox, MessageBuilder, MultiPart, SinglePart,
         };
@@ -486,13 +578,28 @@ impl SmtpClient for RealSmtpClient {
             let email = builder
                 .multipart(pgp_headers_only(pgp, &message.text_body))
                 .map_err(|e| SmtpError::SendFailed(e.to_string()))?;
-            let transport = build_transport(creds)?;
             let pgp_bytes = wrap_pgp_mime(&email.formatted(), pgp).map_err(SmtpError::SendFailed)?;
-            transport
-                .send_raw(email.envelope(), &pgp_bytes)
-                .await
-                .map_err(|e| map_send_error(e, &creds.host))?;
-            return Ok(message_id);
+            let hosts = connect_hosts(&creds);
+            let last = hosts.len().saturating_sub(1);
+            let mut last_err = None;
+            for (i, host) in hosts.into_iter().enumerate() {
+                let mut c = creds.clone();
+                c.connect_host = host;
+                let transport = build_transport(&c)?;
+                match transport.send_raw(email.envelope(), &pgp_bytes).await {
+                    Ok(_) => return Ok(message_id),
+                    Err(e) => {
+                        let not_opened = connection_not_opened(&e);
+                        let mapped = map_send_error(e, &creds.host);
+                        if i < last && not_opened {
+                            last_err = Some(mapped);
+                            continue;
+                        }
+                        return Err(mapped);
+                    }
+                }
+            }
+            return Err(last_err.unwrap_or(SmtpError::ConnectionFailed(ConnectError::Unreachable)));
         }
 
         // Separate inline images (those with content_id referenced in HTML)
@@ -574,11 +681,27 @@ impl SmtpClient for RealSmtpClient {
                 .map_err(|e| SmtpError::SendFailed(e.to_string()))?
         };
 
-        let transport = build_transport(creds)?;
-
-        transport.send(email).await.map_err(|e| map_send_error(e, &creds.host))?;
-
-        Ok(message_id)
+        let hosts = connect_hosts(&creds);
+        let last = hosts.len().saturating_sub(1);
+        let mut last_err = None;
+        for (i, host) in hosts.into_iter().enumerate() {
+            let mut c = creds.clone();
+            c.connect_host = host;
+            let transport = build_transport(&c)?;
+            match transport.send(email.clone()).await {
+                Ok(_) => return Ok(message_id),
+                Err(e) => {
+                    let not_opened = connection_not_opened(&e);
+                    let mapped = map_send_error(e, &creds.host);
+                    if i < last && not_opened {
+                        last_err = Some(mapped);
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+            }
+        }
+        Err(last_err.unwrap_or(SmtpError::ConnectionFailed(ConnectError::Unreachable)))
     }
 }
 
@@ -631,6 +754,8 @@ mod wrap_tests {
             ciphertext: None,
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         };
         let output = wrap_pgp_mime(&inner_message("Hello"), &params).unwrap();
         let text = std::str::from_utf8(&output).unwrap();
@@ -654,6 +779,8 @@ mod wrap_tests {
             ciphertext: None,
             micalg: "pgp-sha512".into(),
             signed_part: Some(part.into()),
+            inline: false,
+            files: vec![],
         };
         let output = wrap_pgp_mime(&inner_message("something else"), &params).unwrap();
         let text = std::str::from_utf8(&output).unwrap();
@@ -674,6 +801,8 @@ mod wrap_tests {
             ciphertext: Some("-----BEGIN PGP MESSAGE-----\nCIPHER\n-----END PGP MESSAGE-----".into()),
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         };
         let output = wrap_pgp_mime(&inner_message("Secret"), &params).unwrap();
         let text = std::str::from_utf8(&output).unwrap();
@@ -713,6 +842,8 @@ mod wrap_tests {
             ciphertext: Some(armor("MESSAGE")),
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         };
         let out = wrap_pgp_mime(&inner_message("Secret"), &encrypt).unwrap();
         assert_smtp_lines(std::str::from_utf8(&out).unwrap());
@@ -723,6 +854,8 @@ mod wrap_tests {
             ciphertext: None,
             micalg: "pgp-sha256".into(),
             signed_part: Some("Content-Type: text/plain; charset=us-ascii\r\n\r\nHello\r\n".into()),
+            inline: false,
+            files: vec![],
         };
         let out = wrap_pgp_mime(&inner_message("Hello"), &sign).unwrap();
         assert_smtp_lines(std::str::from_utf8(&out).unwrap());
@@ -736,6 +869,8 @@ mod wrap_tests {
             ciphertext: None,
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         };
         assert!(wrap_pgp_mime(&inner_message("Hi"), &params).is_err());
     }
@@ -748,6 +883,8 @@ mod wrap_tests {
             ciphertext: None,
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         };
         assert!(wrap_pgp_mime(&inner_message("Hi"), &params).is_err());
     }
@@ -760,6 +897,8 @@ mod wrap_tests {
             ciphertext: None,
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         };
         // 0xFF is not valid UTF-8.
         assert!(wrap_pgp_mime(&[0xFF, 0xFE], &params).is_err());
@@ -813,6 +952,7 @@ mod auth_tests {
         SmtpCredentials {
             host: "127.0.0.1".into(),
             connect_host: "127.0.0.1".into(),
+            connect_hosts: Vec::new(),
             port,
             tls: false,
             email: "user".into(),
@@ -837,6 +977,24 @@ mod auth_tests {
         let (port, mut seen) = fake_smtp().await;
         RealSmtpClient.test_login(&creds(port, "token", true)).await.unwrap();
         assert!(seen.recv().await.unwrap().starts_with("AUTH XOAUTH2"));
+    }
+
+    #[tokio::test]
+    async fn sso_mailbox_outage_is_a_connection_error_not_a_wrong_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::AppConfig = figment::Figment::new()
+            .merge(("data_dir", dir.path().to_string_lossy().to_string()))
+            .extract()
+            .unwrap();
+        let _ = crate::auth::oidc::init(&config);
+        let marker = crate::auth::oidc::encode_mail_secret("example", "https://idp.example", "alice-sub").unwrap();
+        let mut c = creds(587, &marker, false);
+        c.host = "smtp.example.com".into();
+        // No runtime is installed in this test, so resolving the marker is an
+        // unavailable SSO path; it must stay retryable rather than become an
+        // authentication failure that drops queues/agents.
+        let err = resolved_credentials(&c).await.unwrap_err();
+        assert!(matches!(err, SmtpError::ConnectionFailed(_)), "{err}");
     }
 }
 
@@ -980,6 +1138,7 @@ mod pgp_send_tests {
         SmtpCredentials {
             host: "127.0.0.1".into(),
             connect_host: "127.0.0.1".into(),
+            connect_hosts: Vec::new(),
             port,
             tls: false,
             email: "user".into(),
@@ -1022,6 +1181,8 @@ mod pgp_send_tests {
             ciphertext: Some("-----BEGIN PGP MESSAGE-----\nabc\n-----END PGP MESSAGE-----\n".into()),
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         }
     }
 
@@ -1056,6 +1217,8 @@ mod pgp_send_tests {
             ciphertext: None,
             micalg: "pgp-sha256".into(),
             signed_part: None,
+            inline: false,
+            files: vec![],
         };
         RealSmtpClient.send_message(&creds(port), &message(sign)).await.unwrap();
         let (_, data) = got.recv().await.unwrap();
@@ -1064,5 +1227,128 @@ mod pgp_send_tests {
         assert!(first.starts_with("Content-Type: text/plain") && first.contains("Hallo"), "{data}");
         assert!(data.contains("-----BEGIN PGP SIGNATURE-----"), "{data}");
         assert!(!data.contains("Bericht.pdf") && !data.contains("<p>Hallo</p>"), "{data}");
+    }
+}
+
+#[cfg(test)]
+mod send_retry_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// A fake SMTP server (no TLS, any login) on `listener`. It counts the
+    /// connections it accepts; with `drop_after_data` it takes the whole
+    /// message and then closes the connection without answering, as when a
+    /// connection breaks after the server got the mail.
+    fn serve(listener: tokio::net::TcpListener, drop_after_data: bool) -> Arc<AtomicUsize> {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(sock);
+                    let mut lines = BufReader::new(r).lines();
+                    w.write_all(b"220 fake ESMTP\r\n").await.unwrap();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let upper = line.to_ascii_uppercase();
+                        if upper.starts_with("EHLO") {
+                            w.write_all(b"250-fake\r\n250-8BITMIME\r\n250 AUTH PLAIN\r\n").await.unwrap();
+                        } else if upper.starts_with("AUTH") {
+                            w.write_all(b"235 2.7.0 Accepted\r\n").await.unwrap();
+                        } else if upper == "DATA" {
+                            w.write_all(b"354 go on\r\n").await.unwrap();
+                            while let Ok(Some(l)) = lines.next_line().await {
+                                if l == "." {
+                                    break;
+                                }
+                            }
+                            if drop_after_data {
+                                return;
+                            }
+                            w.write_all(b"250 queued\r\n").await.unwrap();
+                        } else if upper.starts_with("QUIT") {
+                            let _ = w.write_all(b"221 bye\r\n").await;
+                            break;
+                        } else {
+                            w.write_all(b"250 OK\r\n").await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        accepted
+    }
+
+    fn creds(port: u16, hosts: &[&str]) -> SmtpCredentials {
+        SmtpCredentials {
+            host: "localhost".into(),
+            connect_host: hosts[0].into(),
+            connect_hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            port,
+            tls: false,
+            email: "user".into(),
+            password: "pass".into(),
+            tls_params: None,
+            starttls: None,
+            xoauth2: false,
+        }
+    }
+
+    fn message() -> SendableMessage {
+        SendableMessage {
+            from: "alice@example.com".into(),
+            to: vec!["bob@example.com".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Hello".into(),
+            text_body: "Hello".into(),
+            html_body: None,
+            in_reply_to: None,
+            reply_to: None,
+            references: None,
+            attachments: vec![],
+            auto_submitted: false,
+            filter_forward: false,
+            pgp: None,
+            calendar: None,
+        }
+    }
+
+    /// A port nothing listens on at 127.0.0.1.
+    async fn closed_port() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn connect_failure_is_recognised() {
+        let port = closed_port().await;
+        let transport = build_transport(&creds(port, &["127.0.0.1"])).unwrap();
+        let e = transport.test_connection().await.unwrap_err();
+        assert!(connection_not_opened(&e), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_refuses_the_connection_moves_on_to_the_next() {
+        let second = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let port = second.local_addr().unwrap().port();
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "port {port} is taken on 127.0.0.1");
+        let accepted = serve(second, false);
+        RealSmtpClient.send_message(&creds(port, &["127.0.0.1", "127.0.0.2"]), &message()).await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_lost_after_the_message_is_not_sent_again_elsewhere() {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::TcpListener::bind(("127.0.0.2", port)).await.unwrap();
+        let first_count = serve(first, true);
+        let second_count = serve(second, false);
+        let err = RealSmtpClient.send_message(&creds(port, &["127.0.0.1", "127.0.0.2"]), &message()).await.unwrap_err();
+        assert_eq!(first_count.load(Ordering::SeqCst), 1, "{err}");
+        assert_eq!(second_count.load(Ordering::SeqCst), 0, "sent to a second address after a lost connection: {err}");
     }
 }

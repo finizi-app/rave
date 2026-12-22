@@ -7,7 +7,9 @@ import { LinkifiedText } from "@/components/mail/LinkifiedText";
 import { useDisplayPreferences } from "@/hooks/useDisplayPreferences";
 import type { LightEmailsDark } from "./EmailRenderer";
 import { InviteCard } from "./InviteCard";
+import { ConversationNotes } from "./ConversationNotes";
 import { cn } from "@/lib/utils";
+import { dragOutHandler } from "@/lib/dragOut";
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, type ReactNode } from "react";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { AnimatePresence } from "framer-motion";
@@ -55,7 +57,15 @@ import { usePgpKeys, useServerCapability } from "@/hooks/usePgp";
 import { officeKind } from "@/lib/officeTypes";
 import { useTranslations } from "@/lib/i18n";
 import { LocalFiles } from "./ReadingPane/LocalFiles";
+import { FolderInput } from "lucide-react";
+import { useFilesEnabled } from "@/hooks/useFiles";
+import { SaveToFilesDialog, editedCopyOf, type AttachmentRef } from "@/components/files/SaveToFilesDialog";
+import { isEditableImage } from "@/lib/imageEdit";
+import { EditButton } from "@/components/files/EditButton";
+import { useEditFile } from "@/hooks/useEditor";
 import { decryptMessage, verifySignature } from "@/lib/pgp/client";
+import { lookupPublicKey, type KeySource } from "@/lib/pgp/lookup";
+import { PgpKeySourceNote } from "./PgpKeySourceNote";
 import {
   AddressChip,
   AddressList,
@@ -66,6 +76,8 @@ import {
   humanizeDate,
   UnsubscribeButton,
 } from "./ReadingPane/index";
+import { SenderTrustBanner, SenderTrustMark } from "./ReadingPane/SenderTrust";
+import { InlinePgpView, encryptedAttachments, inlinePgpSource } from "./ReadingPane/InlinePgp";
 
 type HeaderMode = "summary" | "details";
 
@@ -120,8 +132,21 @@ function PgpBodyView({ message, emailTheme, blockRemoteResources, blockProxiedIm
   const [pgpDecryptPassphrase, setPgpDecryptPassphrase] = useState("");
   const [pgpDecrypting, setPgpDecrypting] = useState(false);
   const [pgpVerifyStatus, setPgpVerifyStatus] = useState<"idle" | "valid" | "invalid" | "no_key">("idle");
+  // Where the sender's key came from (WKD or a key server), shown with a valid signature.
+  const [pgpKeySource, setPgpKeySource] = useState<KeySource | null>(null);
   const { data: pgpKeys } = usePgpKeys();
   const decryptedFiles = pgpDecrypted?.attachments ?? [];
+  // Inline PGP (armored blocks in the text, files encrypted one by one):
+  // only for a message that is not PGP/MIME, with PGP on.
+  const pgpCapable = useServerCapability("pgp", false);
+  const inlineSource = useMemo(
+    () => (pgpCapable && !message.pgp_status ? inlinePgpSource(message) : null),
+    [pgpCapable, message],
+  );
+  const inlineFiles = useMemo(
+    () => (pgpCapable && !message.pgp_status ? encryptedAttachments(message) : []),
+    [pgpCapable, message],
+  );
 
   useEffect(() => {
     if (!message.pgp_status || message.pgp_status.kind !== "signed") return;
@@ -138,19 +163,17 @@ function PgpBodyView({ message, emailTheme, blockRemoteResources, blockProxiedIm
         return;
       }
       try {
-        const { apiGet } = await import("@/lib/api");
-        const { found, public_key } = await apiGet<{ found: boolean; public_key: string | null }>(
-          `/pgp/wkd?email=${encodeURIComponent(senderEmail)}`
-        );
-        if (!found || !public_key) {
+        const found = await lookupPublicKey(senderEmail);
+        if (!found) {
           setPgpVerifyStatus("no_key");
           return;
         }
         const { verified } = await verifySignature({
-          publicKeyArmored: public_key,
+          publicKeyArmored: found.key,
           contentB64: signed_content,
           signature,
         });
+        setPgpKeySource(found.source);
         setPgpVerifyStatus(verified);
       } catch {
         setPgpVerifyStatus("no_key");
@@ -171,16 +194,11 @@ function PgpBodyView({ message, emailTheme, blockRemoteResources, blockProxiedIm
     // worker can verify the embedded signature against the correct key.
     let senderPublicKeyArmored: string | undefined;
     if (message.from_address) {
-      try {
-        const { apiGet } = await import("@/lib/api");
-        const wkd = await apiGet<{ found: boolean; public_key: string | null }>(
-          `/pgp/wkd?email=${encodeURIComponent(message.from_address)}`
-        );
-        if (wkd.found && wkd.public_key) {
-          senderPublicKeyArmored = wkd.public_key;
-        }
-      } catch {
-        // WKD lookup failure is non-fatal; decrypt will surface 'no_key' verified status.
+      // Not finding one is non-fatal; decrypt will surface 'no_key' verified status.
+      const found = await lookupPublicKey(message.from_address).catch(() => null);
+      if (found) {
+        senderPublicKeyArmored = found.key;
+        setPgpKeySource(found.source);
       }
     }
     setPgpDecrypting(true);
@@ -198,6 +216,23 @@ function PgpBodyView({ message, emailTheme, blockRemoteResources, blockProxiedIm
     } finally {
       setPgpDecrypting(false);
     }
+  }
+
+  const plainBody = (
+    <EmailRenderer
+      html={message.html}
+      text={message.text}
+      blockRemoteResources={blockRemoteResources}
+      blockProxiedImages={blockProxiedImages}
+      theme={emailTheme}
+      emailTheme={message.email_theme}
+      lightEmailsDark={lightEmailsDark}
+      imageMessage={{ folder: message.folder_id, uid: message.uid }}
+    />
+  );
+
+  if (inlineSource !== null || inlineFiles.length > 0) {
+    return <InlinePgpView message={message} source={inlineSource} files={inlineFiles} body={plainBody} />;
   }
 
   return (
@@ -255,7 +290,10 @@ function PgpBodyView({ message, emailTheme, blockRemoteResources, blockProxiedIm
           )}
           <span className="text-xs font-medium">
             {pgpVerifyStatus === "valid"
-              ? t("signedBy", { address: message.from_address ?? t("unknownSigner") })
+              ? <>
+                  {t("signedBy", { address: message.from_address ?? t("unknownSigner") })}
+                  <PgpKeySourceNote source={pgpKeySource} />
+                </>
               : pgpVerifyStatus === "invalid"
               ? t("invalidSignature")
               : pgpVerifyStatus === "no_key"
@@ -282,7 +320,10 @@ function PgpBodyView({ message, emailTheme, blockRemoteResources, blockProxiedIm
           )}
           <span className="text-xs font-medium">
             {pgpDecrypted.verified === "valid"
-              ? t("signedBy", { address: message.from_address ?? t("unknownSigner") })
+              ? <>
+                  {t("signedBy", { address: message.from_address ?? t("unknownSigner") })}
+                  <PgpKeySourceNote source={pgpKeySource} />
+                </>
               : pgpDecrypted.verified === "invalid"
               ? t("invalidSignature")
               : t("noKey")}
@@ -305,17 +346,7 @@ function PgpBodyView({ message, emailTheme, blockRemoteResources, blockProxiedIm
             lightEmailsDark={lightEmailsDark}
           />
         ) : null
-      ) : message.pgp_status?.kind === "encrypted" ? null : (
-        <EmailRenderer
-          html={message.html}
-          text={message.text}
-          blockRemoteResources={blockRemoteResources}
-          blockProxiedImages={blockProxiedImages}
-          theme={emailTheme}
-          emailTheme={message.email_theme}
-          lightEmailsDark={lightEmailsDark}
-        />
-      )}
+      ) : message.pgp_status?.kind === "encrypted" ? null : plainBody}
     </>
   );
 }
@@ -330,9 +361,13 @@ export function ReadingPane() {
   const effectiveAnimationMode = useUiStore((s) => s.effectiveAnimationMode);
   const conversationView = useUiStore((s) => s.conversationView);
   const markReadDelay = useUiStore((s) => s.markReadDelay);
+  const openedBy = useUiStore((s) => s.openedBy);
   const isMobile = useIsMobile();
   const activeAccountId = useAuthStore((s) => s.activeAccountId);
   const officePreview = useServerCapability("office_preview", false);
+  const heicPreview = useServerCapability("heic_preview", false);
+  const videoTranscode = useServerCapability("video_transcode", false);
+  const videoThumbs = useServerCapability("video_thumbs", false);
   // Phones start with the one-line summary: screen space is scarce.
   const [headerMode, setHeaderMode] = useState<HeaderMode>(() =>
     isPhoneLayout() ? "summary" : "details",
@@ -356,6 +391,10 @@ export function ReadingPane() {
   const { data: remoteImageSettings } = useRemoteImageSettings();
   const imageProxyOn = useServerCapability("image_proxy", false);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  // Files (FILES_ENABLED): an attachment saved to My files.
+  const filesOn = useFilesEnabled();
+  const { editorOf, edit } = useEditFile();
+  const [savingToFiles, setSavingToFiles] = useState<AttachmentRef | null>(null);
   const queryClient = useQueryClient();
   const selectMessage = useUiStore((s) => s.selectMessage);
 
@@ -416,10 +455,13 @@ export function ReadingPane() {
   }, [data?.uid, data?.html, data?.text]);
 
   // Mark an unread message read once it has been shown for the time set in
-  // Settings (markReadDelayMs: "when opened" is a 1.5s dwell on computers so
-  // stepping through the list with the keyboard does not mark everything
-  // read, at once on phones; or after N seconds; or never). Moving on to
-  // another message (or back to the list) before then cancels it.
+  // Settings (markReadDelayMs: "when opened" is at once for a message picked
+  // on purpose, and a 1.5s dwell on computers for one stepped to with j/k or
+  // the arrows, so stepping through the list does not mark everything read;
+  // or after N seconds; or never). Moving on to another message (or back to
+  // the list) before then cancels it. openedBy is set with the selection, so
+  // each open (and each step) restarts the timer with its own delay; clicking
+  // a message that was stepped to marks it at once.
   // On mobile, only start the timer when the reading pane is visible.
   // All mutable values (data, mutate fn, folder) are accessed via refs so that
   // flag changes (e.g. starring) do not restart the timer.
@@ -429,7 +471,7 @@ export function ReadingPane() {
   // conversation view off: then each message is read on its own.
   useEffect(() => {
     if (isMobile && mobilePanelView !== "reading") return;
-    const delay = markReadDelayMs(markReadDelay, isMobile);
+    const delay = markReadDelayMs(markReadDelay, isMobile, openedBy);
     if (delay === null) return;
     const current = dataRef.current;
     if (!current) return;
@@ -455,7 +497,7 @@ export function ReadingPane() {
       }
     }, delay);
     return () => clearTimeout(timer);
-  }, [data?.uid, data?.folder_name, mobilePanelView, isMobile, queryClient, markReadDelay, conversationView]);
+  }, [data?.uid, data?.folder_name, mobilePanelView, isMobile, queryClient, markReadDelay, conversationView, openedBy]);
 
   // No message selected
   if (selectedMessageUid === null) {
@@ -484,7 +526,7 @@ export function ReadingPane() {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 px-4 py-8 text-center w-full">
         <p className="text-sm text-muted-foreground">{t("failedToLoad")}</p>
-        <p className="max-w-md text-xs text-muted-foreground/60">{errMsg}</p>
+        <p className="max-w-md text-xs text-muted-foreground">{errMsg}</p>
         <Button variant="outline" size="sm" onClick={() => refetch()}>
           {tc("retry")}
         </Button>
@@ -563,6 +605,7 @@ export function ReadingPane() {
               <span className="text-muted-foreground"> · {humanizeDate(data.date)}</span>
             </div>
             <div className="flex min-w-0 max-w-[50%] items-center gap-1">
+              <SenderTrustMark message={data} />
               <UnsubscribeButton message={data} />
               <MailSourceLine fetchedFrom={data.fetched_from} />
               {mobileHeaderControls}
@@ -582,7 +625,8 @@ export function ReadingPane() {
                 />
               </div>
               <div className="flex h-8 min-w-0 max-w-[50%] items-center gap-1">
-                <UnsubscribeButton message={data} />
+                <SenderTrustMark message={data} />
+              <UnsubscribeButton message={data} />
                 <MailSourceLine fetchedFrom={data.fetched_from} />
                 {mobileHeaderControls}
               </div>
@@ -676,37 +720,6 @@ export function ReadingPane() {
         </ViewToggleRow>
       </div>
 
-      {/* Attachment bar */}
-      {data.attachments.some((a) => !a.inline) && (
-        <div className="flex shrink-0 gap-2 overflow-x-auto border-b border-border px-4 py-2">
-          {data.attachments.map((att, i) => {
-            // Images shown in the body are not listed again (as in Gmail).
-            if (att.inline) return null;
-            // A nameless part with the same size as a named one is the same
-            // content twice (calendar invitations carry the invite both as a
-            // text/calendar body part and as invite.ics).
-            if (!att.filename && data.attachments.some((o) => o !== att && o.filename && o.size === att.size)) return null;
-            const Icon = attachmentIcon(att.content_type ?? "", att.filename);
-            return (
-              <button
-                key={att.id}
-                type="button"
-                onClick={() => setPreviewIndex(i)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-muted/50 px-2.5 py-1 text-xs text-foreground transition-colors hover:bg-accent active:bg-accent/70"
-              >
-                <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="max-w-[200px] truncate">
-                  {att.filename ?? t("attachments.attachment")}
-                </span>
-                <span className="text-muted-foreground">
-                  ({formatFileSize(att.size)})
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
       {/* Attachment previewer */}
       {previewIndex !== null && (
         <AttachmentPreviewer
@@ -716,8 +729,46 @@ export function ReadingPane() {
           initialIndex={previewIndex}
           onClose={() => setPreviewIndex(null)}
           officePreview={officePreview}
+          heicPreview={heicPreview}
+          videoTranscode={videoTranscode}
+          videoThumbs={videoThumbs}
+          imageEdit={
+            filesOn
+              ? (att) =>
+                  isEditableImage(att.content_type, att.filename)
+                    ? editedCopyOf({ folder: data.folder_id, uid: data.uid, attachmentId: att.id, filename: att.filename ?? t("attachments.attachment") }, setSavingToFiles)
+                    : null
+              : undefined
+          }
+          actions={
+            filesOn
+              ? (att) => (
+                  <>
+                  {att.filename && editorOf(att.filename) && (
+                    <EditButton
+                      name={att.filename}
+                      onEdit={() => {
+                        setPreviewIndex(null);
+                        void edit({ kind: "attachment", folderId: data.folder_id, uid: data.uid, attachmentId: att.id, filename: att.filename ?? "", contentType: att.content_type ?? "" });
+                      }}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSavingToFiles({ folder: data.folder_id, uid: data.uid, attachmentId: att.id, filename: att.filename ?? t("attachments.attachment") })}
+                    className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    title={t("attachments.saveToFiles")}
+                    aria-label={t("attachments.saveToFiles")}
+                  >
+                    <FolderInput className="size-4" />
+                  </button>
+                  </>
+                )
+              : undefined
+          }
         />
       )}
+      {savingToFiles && <SaveToFilesDialog attachment={savingToFiles} onClose={() => setSavingToFiles(null)} />}
 
       {/* Thread view — only shown when there are multiple messages in the thread
           (and conversation view is on: else each message is shown on its own) */}
@@ -745,10 +796,70 @@ export function ReadingPane() {
         ) : null;
       })()}
 
+      {/* Attachment bar: under the conversation, right above this message's body */}
+      {data.attachments.some((a) => !a.inline) && (
+        <div className="flex shrink-0 gap-2 overflow-x-auto border-b border-border px-4 py-2">
+          {data.attachments.map((att, i) => {
+            // Images shown in the body are not listed again (as in Gmail).
+            if (att.inline) return null;
+            // A nameless part with the same size as a named one is the same
+            // content twice (calendar invitations carry the invite both as a
+            // text/calendar body part and as invite.ics).
+            if (!att.filename && data.attachments.some((o) => o !== att && o.filename && o.size === att.size)) return null;
+            const Icon = attachmentIcon(att.content_type ?? "", att.filename);
+            const name = att.filename ?? t("attachments.attachment");
+            const chip = (
+              <button
+                key={att.id}
+                type="button"
+                onClick={() => setPreviewIndex(i)}
+                // Dragged out of the browser, the attachment is saved there (#123).
+                draggable
+                onDragStart={dragOutHandler({ mime: att.content_type, name, path: `/messages/${encodeURIComponent(data.folder_id)}/${data.uid}/attachments/${encodeURIComponent(att.id)}` })}
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-muted/50 px-2.5 py-1 text-xs text-foreground transition-colors hover:bg-accent active:bg-accent/70",
+                  filesOn && "rounded-r-none",
+                )}
+              >
+                <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="max-w-[200px] truncate">
+                  {name}
+                </span>
+                <span className="text-muted-foreground">
+                  ({formatFileSize(att.size)})
+                </span>
+              </button>
+            );
+            if (!filesOn) return chip;
+            return (
+              <span key={att.id} className="inline-flex shrink-0">
+                {chip}
+                <button
+                  type="button"
+                  onClick={() => setSavingToFiles({ folder: data.folder_id, uid: data.uid, attachmentId: att.id, filename: name })}
+                  className="inline-flex items-center rounded-r-md border border-l-0 border-border bg-muted/50 px-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  aria-label={t("attachments.saveToFilesName", { name })}
+                  title={t("attachments.saveToFiles")}
+                  data-testid="save-to-files"
+                >
+                  <FolderInput className="size-3.5" />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
       {/* Meeting invitation: answer it here */}
       {data.attachments.some(
         (a) => /^(text\/calendar|application\/ics)/i.test(a.content_type) || /\.ics$/i.test(a.filename ?? ""),
       ) && <InviteCard folder={data.folder_name} uid={data.uid} />}
+
+      {/* Follow-up reminder and muted conversation */}
+      <ConversationNotes folder={data.folder_name} uid={data.uid} />
+
+      {/* Sender warnings (look-alike domain, DMARC fail, borrowed name): never blocking */}
+      <SenderTrustBanner message={data} />
 
       {/* Remote resources banner */}
       {showRemoteBanner && (

@@ -1,10 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Bookmark, BookmarkCheck, Clock, HelpCircle, Search, X } from "lucide-react";
+import { Bookmark, BookmarkCheck, Clock, HelpCircle, ListFilter, Search, X } from "lucide-react";
 import { Chip } from "@/components/ui/Chip";
 import { useUiStore } from "@/stores/useUiStore";
-import { useIsMobile } from "@/hooks/useIsMobile";
 import { useForgetSearch, useRecentSearches, useRememberSearch } from "@/hooks/useRecentSearches";
 import { useDeleteSavedSearch, useSaveSearch, useSavedSearches } from "@/hooks/useSavedSearches";
 import { useAutocomplete } from "@/hooks/useAutocomplete";
@@ -13,6 +12,8 @@ import { useQuery } from "@tanstack/react-query";
 import { apiGet } from "@/lib/api";
 import { decodeImapUtf7 } from "@/lib/imapUtf7";
 import { MiniCalendar } from "./MiniCalendar";
+import { CreateFilterDialog } from "./CreateFilterDialog";
+import { searchToFilter, sourceFromSearch, type FilterSource } from "@/lib/filterFromSearch";
 import {
   getFilterLabel,
   isValidCommittedSearch,
@@ -88,7 +89,6 @@ export function SearchBar({ embedded = false, autoFocus = false }: { embedded?: 
   const searchResultCount = useUiStore((s) => s.searchResultCount);
 
   const t = useTranslations("search");
-  const isMobile = useIsMobile();
   const [inputValue, setInputValue] = useState(searchQuery);
   const [showTips, setShowTips] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -105,6 +105,9 @@ export function SearchBar({ embedded = false, autoFocus = false }: { embedded?: 
   const saveSearch = useSaveSearch();
   const deleteSavedSearch = useDeleteSavedSearch();
   const savedMatch = searchActive ? savedSearches?.find((s) => s.query === searchQuery) : undefined;
+  // "Create filter": the editor with the search's operators as conditions.
+  const [filterSource, setFilterSource] = useState<FilterSource | null>(null);
+  const filterable = searchActive && !!searchQuery && searchToFilter(searchQuery).conditions.length > 0;
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelDebounce = useCallback(() => {
     if (debounceRef.current) {
@@ -426,9 +429,9 @@ export function SearchBar({ embedded = false, autoFocus = false }: { embedded?: 
             aria-autocomplete="list"
             aria-activedescendant={(showRecent || showOps) && highlight >= 0 ? `${recentId}-${highlight}` : undefined}
             autoComplete="off"
-            placeholder={isMobile ? t("placeholder") : t("placeholderShortcut")}
+            placeholder={t("placeholder")}
             data-search-input
-            className="h-8 w-full rounded-md border border-border bg-background py-1 pl-8 pr-20 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+            className="h-8 w-full rounded-md border border-border bg-background py-1 pl-8 pr-24 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
           />
           <div className="absolute right-2 flex items-center gap-1">
             {searchActive && searchQuery && (
@@ -442,6 +445,18 @@ export function SearchBar({ embedded = false, autoFocus = false }: { embedded?: 
                 className="touch-expand flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
               >
                 {savedMatch ? <BookmarkCheck className="size-3.5 text-primary" /> : <Bookmark className="size-3.5" />}
+              </button>
+            )}
+            {searchActive && searchQuery && (
+              <button
+                type="button"
+                onClick={() => setFilterSource(sourceFromSearch(searchQuery))}
+                disabled={!filterable}
+                aria-label={t("createFilter")}
+                title={filterable ? t("createFilterHint") : t("createFilterNone")}
+                className="touch-expand flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground disabled:opacity-40"
+              >
+                <ListFilter className="size-3.5" />
               </button>
             )}
             {inputValue && (
@@ -591,6 +606,19 @@ export function SearchBar({ embedded = false, autoFocus = false }: { embedded?: 
                   </button>
                 ))}
               </div>
+              {filterable && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowTips(false);
+                    setFilterSource(sourceFromSearch(searchQuery));
+                  }}
+                  className="mt-1.5 flex w-full items-center gap-2 border-t border-border px-1.5 pt-1.5 text-left text-xs text-primary hover:underline"
+                >
+                  <ListFilter className="size-3.5" />
+                  {t("createFilterHint")}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -600,6 +628,8 @@ export function SearchBar({ embedded = false, autoFocus = false }: { embedded?: 
           </span>
         )}
       </div>
+
+      {filterSource && <CreateFilterDialog source={filterSource} onClose={() => setFilterSource(null)} />}
 
       {/* Filter chips */}
       {parsed.filters.length > 0 && inputValue && (

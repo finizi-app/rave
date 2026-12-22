@@ -454,6 +454,8 @@ struct Raw {
     duration: i64,
     rrule: Option<String>,
     rdates: Vec<When>,
+    /// Lengths (seconds) of RDATE PERIOD values, by occurrence key.
+    rdate_lengths: HashMap<String, i64>,
     exdates: Vec<When>,
     cancelled: bool,
     summary: String,
@@ -493,24 +495,32 @@ impl Raw {
             // No UID: one from the start and title (not promised to be stable).
             None => (format!("synthetic-{}", &hex(&format!("{dtstart_raw}|{summary}"))[..24]), false),
         };
-        let mut dates = |name: &str| -> Vec<When> {
+        let mut dates = |name: &str| -> Vec<(When, Option<i64>)> {
             let mut out = Vec::new();
             for p in props.iter().filter(|p| p.name.eq_ignore_ascii_case(name)) {
                 for v in p.value.as_deref().unwrap_or_default().split(',') {
                     if out.len() >= MAX_DATES_PER_EVENT {
                         return out;
                     }
-                    // A PERIOD (start/end or start/duration): its start.
-                    let v = v.split('/').next().unwrap_or_default();
-                    if let Some(w) = ctx.when(v, p) {
-                        out.push(w);
-                    }
+                    // A PERIOD (start/end or start/duration): its start, and its length.
+                    let (v, end) = v.split_once('/').map_or((v, None), |(v, e)| (v, Some(e.trim())));
+                    let Some(w) = ctx.when(v, p) else { continue };
+                    let length = end.and_then(|e| {
+                        if e.trim_start_matches(['+', '-']).starts_with(['P', 'p']) {
+                            parse_duration_seconds(e)
+                        } else {
+                            ctx.when(e, p).map(|e| (e.approx_utc() - w.approx_utc()).num_seconds())
+                        }
+                    });
+                    out.push((w, length.map(|l| l.clamp(0, 366 * 86_400))));
                 }
             }
             out
         };
-        let rdates = dates("RDATE");
-        let exdates = dates("EXDATE");
+        let rdated = dates("RDATE");
+        let rdate_lengths = rdated.iter().filter_map(|(w, l)| l.map(|l| (w.key(), l))).collect();
+        let rdates = rdated.into_iter().map(|(w, _)| w).collect();
+        let exdates = dates("EXDATE").into_iter().map(|(w, _)| w).collect();
         let recurrence_id = get("RECURRENCE-ID").and_then(|p| ctx.when(p.value.as_deref()?, p));
         let status = prop(props, "STATUS").unwrap_or("CONFIRMED").trim().to_ascii_lowercase();
         let rrule = prop(props, "RRULE")
@@ -525,6 +535,7 @@ impl Raw {
             duration,
             rrule,
             rdates,
+            rdate_lengths,
             exdates,
             cancelled: status == "cancelled",
             summary: if summary.is_empty() { "(No title)".to_string() } else { summary },
@@ -628,6 +639,9 @@ impl Raw {
         if !has_rule {
             starts.push(self.start);
         }
+        // A PERIOD's length is its occurrence's unless the rule has that occurrence too.
+        let ruled: HashSet<String> = starts.iter().map(|w| w.key()).collect();
+        let length = |w: When| if ruled.contains(&w.key()) { None } else { self.rdate_lengths.get(&w.key()).copied() };
         starts.extend(self.rdates.iter().copied());
         let ex_keys: HashSet<String> = self.exdates.iter().map(|w| w.key()).collect();
         let ex_days: HashSet<NaiveDate> = self.exdates.iter().filter(|w| matches!(w, When::Date(_))).map(|w| w.day()).collect();
@@ -669,10 +683,11 @@ impl Raw {
                     e
                 }
                 None => {
-                    if !Self::in_window(occ, self.duration, lo, hi) {
+                    let duration = length(occ).unwrap_or(self.duration);
+                    if !Self::in_window(occ, duration, lo, hi) {
                         continue;
                     }
-                    self.instance(occ, occ, self.duration)
+                    self.instance(occ, occ, duration)
                 }
             };
             if out.len() >= MAX_SERIES_INSTANCES {
@@ -776,6 +791,29 @@ mod tests {
         );
         let first = p.events.iter().find(|e| e.start == "2026-03-05T08:00:00Z").unwrap();
         assert_eq!(first.end, "2026-03-05T08:30:00Z");
+    }
+
+    #[test]
+    fn rdate_periods_keep_their_own_length() {
+        let text = feed(
+            "BEGIN:VEVENT\r\nUID:p@example.com\r\nDTSTART:20261210T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;COUNT=2\r\n\
+             RDATE;VALUE=PERIOD:20261215T130000Z/20261215T153000Z,20261216T080000Z/PT30M\r\nRDATE;VALUE=PERIOD:20261211T090000Z/PT5H\r\n\
+             RDATE:20261217T100000Z\r\nSUMMARY:Periods\r\nEND:VEVENT\r\n",
+        );
+        let p = parse_feed(&text, now(), None).unwrap();
+        let mut spans: Vec<(&str, &str)> = p.events.iter().map(|e| (e.start.as_str(), e.end.as_str())).collect();
+        spans.sort();
+        assert_eq!(
+            spans,
+            [
+                ("2026-12-10T09:00:00Z", "2026-12-10T10:00:00Z"),
+                // The rule has this one too: the series' length.
+                ("2026-12-11T09:00:00Z", "2026-12-11T10:00:00Z"),
+                ("2026-12-15T13:00:00Z", "2026-12-15T15:30:00Z"),
+                ("2026-12-16T08:00:00Z", "2026-12-16T08:30:00Z"),
+                ("2026-12-17T10:00:00Z", "2026-12-17T11:00:00Z"),
+            ]
+        );
     }
 
     #[test]

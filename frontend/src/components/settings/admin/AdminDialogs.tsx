@@ -2,16 +2,20 @@
 
 import { useState, type FormEvent } from "react";
 import { Check, Copy, Loader2 } from "lucide-react";
+import { toast } from "sonner";
 import { errorMessage } from "@/lib/apiErrors";
-import { reauthenticate, useReauthStore } from "@/hooks/useAdmin";
-import { Modal, ReauthPrompt } from "@/components/settings/ReauthDialog";
+import { reauthenticate, useReauthStore, useRemoveSsoLink, useUserSsoLinks } from "@/hooks/useAdmin";
+import { confirmDialog } from "@/components/shared/ConfirmDialog";
+import { ReauthPrompt } from "@/components/settings/ReauthDialog";
+import { Dialog } from "@/components/ui/Dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useTranslations } from "@/lib/i18n";
-import type { OneTimePassword } from "@/types/admin";
+import type { InviteProvider, OneTimePassword } from "@/types/admin";
 import { LOGIN_INPUT_PROPS } from "@/lib/loginInput";
 import { copyText } from "@/lib/clipboard";
+import { selectClass } from "../SettingsUi";
 
 /**
  * Asked for when an admin call answers REAUTH_REQUIRED (see `adminCall`):
@@ -35,23 +39,32 @@ export function ReauthDialog() {
 export function AddUserDialog({
   onAdd,
   onClose,
+  invite = false,
+  providers = [],
+  initialLogin = "",
 }: {
-  onAdd: (login: string) => Promise<void>;
+  onAdd: (login: string, providerId?: string) => Promise<void>;
   onClose: () => void;
+  /** Invite to SSO instead of making a one-time password. */
+  invite?: boolean;
+  /** Providers that can complete an invitation; the administrator picks one. */
+  providers?: InviteProvider[];
+  initialLogin?: string;
 }) {
   const t = useTranslations("settings.admin");
   const tc = useTranslations("common");
-  const [login, setLogin] = useState("");
+  const [login, setLogin] = useState(initialLogin);
+  const [providerId, setProviderId] = useState(providers[0]?.id ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!login.trim() || busy) return;
+    if (!login.trim() || busy || (invite && !providerId)) return;
     setBusy(true);
     setError(null);
     try {
-      await onAdd(login.trim().toLowerCase());
+      await onAdd(login.trim().toLowerCase(), invite ? providerId : undefined);
     } catch (err) {
       setError(errorMessage(err));
       setBusy(false);
@@ -59,9 +72,24 @@ export function AddUserDialog({
   }
 
   return (
-    <Modal title={t("addTitle")} onClose={onClose}>
-      <form onSubmit={submit} className="space-y-4">
-        <p className="text-sm text-muted-foreground">{t("addDescription")}</p>
+    <Dialog
+      title={t(invite ? "inviteTitle" : "addTitle")}
+      description={t(invite ? "inviteDescription" : "addDescription")}
+      onClose={onClose}
+      size="sm"
+      footer={
+        <>
+          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={busy}>
+            {tc("cancel")}
+          </Button>
+          <Button type="submit" form="admin-add-form" size="sm" disabled={!login.trim() || busy || (invite && !providerId)}>
+            {busy && <Loader2 className="size-3.5 animate-spin" />}
+            {t(invite ? "inviteUser" : "addUser")}
+          </Button>
+        </>
+      }
+    >
+      <form id="admin-add-form" onSubmit={submit} className="space-y-4">
         <div className="space-y-1.5">
           <Label htmlFor="admin-add-login">{t("login")}</Label>
           <Input
@@ -75,22 +103,31 @@ export function AddUserDialog({
             disabled={busy}
           />
         </div>
+        {invite && (
+          <div className="space-y-1.5">
+            <Label htmlFor="admin-invite-provider">{t("inviteProvider")}</Label>
+            <select
+              id="admin-invite-provider"
+              className={selectClass}
+              value={providerId}
+              onChange={(e) => setProviderId(e.target.value)}
+              disabled={busy || providers.length <= 1}
+            >
+              {providers.map((provider) => (
+                <option key={provider.id} value={provider.id}>
+                  {provider.displayName}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         {error && (
           <p role="alert" className="text-xs text-destructive">
             {error}
           </p>
         )}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={busy}>
-            {tc("cancel")}
-          </Button>
-          <Button type="submit" size="sm" disabled={!login.trim() || busy}>
-            {busy && <Loader2 className="size-3.5 animate-spin" />}
-            {t("addUser")}
-          </Button>
-        </div>
       </form>
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -106,9 +143,18 @@ export function OneTimePasswordDialog({ otp, onClose }: { otp: OneTimePassword; 
   }
 
   return (
-    <Modal title={t("oneTimeTitle")} onClose={onClose}>
+    <Dialog
+      title={t("oneTimeTitle")}
+      description={t("oneTimeDescription", { login: otp.login })}
+      onClose={onClose}
+      size="sm"
+      footer={
+        <Button size="sm" onClick={onClose}>
+          {tc("done")}
+        </Button>
+      }
+    >
       <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">{t("oneTimeDescription", { login: otp.login })}</p>
         <div className="flex items-center gap-2">
           <code
             data-testid="one-time-password"
@@ -124,13 +170,59 @@ export function OneTimePasswordDialog({ otp, onClose }: { otp: OneTimePassword; 
         <p role="note" className="rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
           {t("oneTimeNote")}
         </p>
-        <div className="flex justify-end">
-          <Button size="sm" onClick={onClose}>
-            {tc("done")}
+      </div>
+    </Dialog>
+  );
+}
+
+/** An invitation was created: whether the email went out, and the link to copy. */
+export function InvitationSentDialog({
+  result,
+  onClose,
+}: {
+  result: { login: string; sent: boolean; inviteUrl: string };
+  onClose: () => void;
+}) {
+  const t = useTranslations("settings.admin");
+  const tc = useTranslations("common");
+  const [copied, setCopied] = useState(false);
+
+  async function copy() {
+    if (await copyText(result.inviteUrl)) setCopied(true);
+  }
+
+  return (
+    <Dialog
+      title={t(result.sent ? "invitationSentTitle" : "invitationNotSentTitle")}
+      description={t(result.sent ? "invitationSentDescription" : "invitationNotSentDescription", { login: result.login })}
+      onClose={onClose}
+      size="sm"
+      footer={
+        <Button size="sm" onClick={onClose}>
+          {tc("done")}
+        </Button>
+      }
+    >
+      <div className="space-y-3">
+        <div className="flex items-center gap-2">
+          <code
+            data-testid="invitation-url"
+            className="min-w-0 flex-1 select-all break-all rounded-md border border-border bg-muted px-3 py-2 font-mono text-xs"
+          >
+            {result.inviteUrl}
+          </code>
+          <Button variant="outline" size="sm" onClick={copy} aria-label={tc("copy")}>
+            {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+            {copied ? tc("copied") : tc("copy")}
           </Button>
         </div>
+        {!result.sent && (
+          <p role="note" className="rounded-md bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+            {t("invitationCopyNote")}
+          </p>
+        )}
       </div>
-    </Modal>
+    </Dialog>
   );
 }
 
@@ -172,9 +264,24 @@ export function DeleteUserDialog({
   }
 
   return (
-    <Modal title={title} onClose={onClose}>
-      <form onSubmit={submit} className="space-y-4">
-        <p className="text-sm text-muted-foreground">{description}</p>
+    <Dialog
+      title={title}
+      description={description}
+      onClose={onClose}
+      size="sm"
+      footer={
+        <>
+          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={busy}>
+            {tc("cancel")}
+          </Button>
+          <Button type="submit" form="admin-delete-form" variant="destructive" size="sm" disabled={!matches || busy}>
+            {busy && <Loader2 className="size-3.5 animate-spin" />}
+            {t("deleteConfirm")}
+          </Button>
+        </>
+      }
+    >
+      <form id="admin-delete-form" onSubmit={submit} className="space-y-4">
         <div className="space-y-1.5">
           <Label htmlFor="admin-delete-confirm">{t("confirmLogin", { login })}</Label>
           <Input
@@ -193,16 +300,150 @@ export function DeleteUserDialog({
             {error}
           </p>
         )}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={busy}>
+      </form>
+    </Dialog>
+  );
+}
+
+/**
+ * A user's own Files quota: in MB (0: no limit), or the server's
+ * (FILES_QUOTA_MB). Files already stored stay; new ones are refused while
+ * the user is over it.
+ */
+export function FilesQuotaDialog({
+  login,
+  current,
+  serverDefault,
+  pending,
+  onSave,
+  onClose,
+}: {
+  login: string;
+  /** Their own quota in MB, or null for the server's. */
+  current: number | null;
+  /** The server's quota, as text. */
+  serverDefault: string;
+  pending: boolean;
+  onSave: (quotaMb: number | null) => void;
+  onClose: () => void;
+}) {
+  const t = useTranslations("settings.admin");
+  const tc = useTranslations("common");
+  const [own, setOwn] = useState(current !== null);
+  const [mb, setMb] = useState(current !== null ? String(current) : "");
+  const value = Number(mb);
+  const valid = !own || (mb.trim() !== "" && Number.isInteger(value) && value >= 0);
+
+  function submit(e?: FormEvent) {
+    e?.preventDefault();
+    if (!valid || pending) return;
+    onSave(own ? value : null);
+  }
+
+  return (
+    <Dialog
+      title={t("filesQuotaTitle", { login })}
+      description={t("filesQuotaDescription")}
+      onClose={onClose}
+      size="sm"
+      testId="files-quota-dialog"
+      footer={
+        <>
+          <Button type="button" variant="outline" size="sm" onClick={onClose}>
             {tc("cancel")}
           </Button>
-          <Button type="submit" variant="destructive" size="sm" disabled={!matches || busy}>
-            {busy && <Loader2 className="size-3.5 animate-spin" />}
-            {t("deleteConfirm")}
+          <Button type="submit" form="files-quota-form" size="sm" disabled={!valid || pending}>
+            {pending && <Loader2 className="size-3.5 animate-spin" />}
+            {tc("save")}
           </Button>
-        </div>
+        </>
+      }
+    >
+      <form id="files-quota-form" onSubmit={submit} className="space-y-3">
+        <fieldset className="space-y-2">
+          <legend className="sr-only">{t("filesQuota")}</legend>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="radio" name="files-quota" checked={!own} onChange={() => setOwn(false)} className="accent-primary" />
+            {t("filesQuotaServer", { quota: serverDefault })}
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="radio" name="files-quota" checked={own} onChange={() => setOwn(true)} className="accent-primary" />
+            {t("filesQuotaOwn")}
+          </label>
+        </fieldset>
+        {own && (
+          <div className="space-y-1.5">
+            <Label htmlFor="files-quota-mb">{t("filesQuotaMb")}</Label>
+            <Input id="files-quota-mb" type="number" min={0} step={1} inputMode="numeric" value={mb} onChange={(e) => setMb(e.target.value)} autoFocus />
+            <p className="text-xs text-muted-foreground">{t("filesQuotaHint")}</p>
+          </div>
+        )}
       </form>
-    </Modal>
+    </Dialog>
+  );
+}
+
+/**
+ * A user's single sign-on links (Users → ⋯ → Single sign-on links): each
+ * provider with the provider account's email, and Remove, which also signs
+ * out the sessions made through it.
+ */
+export function SsoLinksDialog({ login, onClose }: { login: string; onClose: () => void }) {
+  const t = useTranslations("settings.admin");
+  const tc = useTranslations("common");
+  const links = useUserSsoLinks(login);
+  const remove = useRemoveSsoLink();
+
+  async function removeLink(providerId: string, provider: string) {
+    if (!(await confirmDialog({ message: t("confirmRemoveSsoLink", { login, provider }), confirmLabel: t("ssoLinkRemove"), destructive: true }))) return;
+    try {
+      await remove.mutateAsync({ login, providerId });
+      toast.success(t("ssoLinkRemovedToast", { login, provider }));
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  }
+
+  const list = links.data ?? [];
+  return (
+    <Dialog
+      title={t("ssoLinksTitle", { login })}
+      description={t("ssoLinksDescription")}
+      onClose={onClose}
+      size="sm"
+      testId="sso-links-dialog"
+      footer={
+        <Button type="button" variant="outline" size="sm" onClick={onClose}>
+          {tc("close")}
+        </Button>
+      }
+    >
+      {links.isLoading ? (
+        <Loader2 className="size-4 animate-spin text-muted-foreground" aria-label={tc("loading")} />
+      ) : links.error ? (
+        <p className="text-sm text-destructive">{errorMessage(links.error)}</p>
+      ) : list.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{t("ssoLinksEmpty")}</p>
+      ) : (
+        <ul className="divide-y">
+          {list.map((l) => (
+            <li key={l.providerId} data-testid="sso-link" className="flex items-center gap-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-medium">{l.displayName}</div>
+                {l.email && <div className="text-xs break-all text-muted-foreground">{l.email}</div>}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={remove.isPending}
+                onClick={() => void removeLink(l.providerId, l.displayName)}
+              >
+                {t("ssoLinkRemove")}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Dialog>
   );
 }

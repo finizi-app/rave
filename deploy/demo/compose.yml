@@ -5,7 +5,6 @@
 #   dovecot  the demo mailbox: IMAP for Rave, LMTP for the demo's "sent" mail
 #   matrix   the demo's own chat server (Continuwuity): not federated, no
 #            bridges, reached by Rave only; chat-init writes its config
-#   tika     optional (--profile tika): attachment text for search
 #   gotenberg  only while `demo.sh seed` runs (--profile seed): converts the
 #            seed's office attachments into Rave's preview cache once; the
 #            demo itself serves those previews from the cache only
@@ -64,6 +63,21 @@ services:
       # The example connected accounts, added at the demo login's first
       # sign-in; `demo.sh seed` sets them from the generator's accounts.json.
       DEMO_ACCOUNTS: ${DEMO_ACCOUNTS:-}
+      # Only while `demo.sh seed` runs: lets the seed upload its example files.
+      DEMO_SEEDING: ${DEMO_SEEDING:-false}
+      # Files (#79), with the seed's example files to browse.
+      FILES_ENABLED: "true"
+      # The worker processes (OCR, PDF text, thumbnails and previews of
+      # PDF, HEIC and PSD files, video frames) run inside this container and
+      # count against its memory. Each gets this much address space (its
+      # resident memory stays far lower; the seed's files need ~35 MB), and
+      # Rave makes them the OOM killer's first choice, so running out of
+      # memory ends a worker before the server. At most one OCR at a time; the
+      # thumbnail and PDF text workers are capped in Rave (two each). The
+      # seed reads every file and makes every thumbnail before the snapshot,
+      # so the running demo rarely starts one.
+      OCR_MEMORY_MB: ${DEMO_OCR_MEMORY_MB:-256}
+      OCR_CONCURRENCY: "1"
       IMAP_HOST: dovecot
       IMAP_PORT: "143"
       TLS_ENABLED: "false"
@@ -72,7 +86,6 @@ services:
       # sink in Rave); nothing else is ever sent.
       LMTP_HOST: dovecot
       LMTP_PORT: "24"
-      TIKA_URL: ${TIKA_URL:-}
       # Office previews from the cache only: the PDFs `demo.sh seed`
       # pre-converted; no converter runs (DEMO_MODE never uses one).
       OFFICE_PREVIEW_CACHE_ONLY: ${DEMO_OFFICE_PREVIEWS:-true}
@@ -89,7 +102,7 @@ services:
       DB_POOL_MAX_USERS: "20"
       BODY_CACHE_DAYS: all
       DATA_DIR: /data
-      # Chat (beta) against the demo's own homeserver only: no bridges
+      # Chat against the demo's own homeserver only: no bridges
       # (chat-init writes an empty bridges.json), never an external Matrix
       # account (Rave refuses to start in DEMO_MODE with MATRIX_EXTERNAL on
       # and refuses its routes).
@@ -165,8 +178,8 @@ services:
       timeout: 3s
       retries: 6
       start_period: 5s
-    mem_limit: ${DOVECOT_MEMORY:-256m}
-    memswap_limit: ${DOVECOT_MEMORY:-256m}
+    mem_limit: ${DOVECOT_MEMORY:-192m}
+    memswap_limit: ${DOVECOT_MEMORY:-192m}
     cpus: ${DOVECOT_CPUS:-0.5}
     pids_limit: 128
     blkio_config:
@@ -174,7 +187,7 @@ services:
     networks:
       - demo
 
-  # Chat (beta): the homeserver's config and secrets, written into the state
+  # Chat: the homeserver's config and secrets, written into the state
   # on every start (deploy/stack/chat/init.sh, the stack's own). No bridges:
   # CHAT_BRIDGES=none. The secrets are made at the first start after a seed
   # and kept in the state, so the snapshot holds them with the homeserver's
@@ -203,6 +216,34 @@ services:
     pids_limit: 32
     network_mode: none
 
+  # The stack's matrix-admin: on a new database the homeserver's admin
+  # account, made in a run without a log (Continuwuity prints the password
+  # it is given); otherwise a start and stop on an empty database in memory.
+  matrix-admin:
+    <<: *hardening
+    image: ${MATRIX_IMAGE:-forgejo.ellis.link/continuwuation/continuwuity:v26.11.1}
+    restart: "no"
+    depends_on:
+      chat-init:
+        condition: service_completed_successfully
+    environment:
+      CONTINUWUITY_CONFIG: /chat-config/continuwuity-admin.toml
+    volumes:
+      - ${DEMO_STATE:-./state}/live/chat-config:/chat-config:ro
+      - ${DEMO_STATE:-./state}/live/matrix:/var/lib/continuwuity
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=16m
+      - /noop:size=64m
+    mem_limit: ${MATRIX_MEMORY:-256m}
+    memswap_limit: ${MATRIX_MEMORY:-256m}
+    pids_limit: 512
+    network_mode: none
+    logging:
+      driver: none
+
   # Continuwuity, the stack's chat server, kept small: not federated (and on
   # an internal network, so it could not reach another server anyway), no
   # URL previews, no presence, small caches. Only Rave reaches it, at
@@ -212,6 +253,8 @@ services:
     image: ${MATRIX_IMAGE:-forgejo.ellis.link/continuwuation/continuwuity:v26.11.1}
     depends_on:
       chat-init:
+        condition: service_completed_successfully
+      matrix-admin:
         condition: service_completed_successfully
     environment:
       CONTINUWUITY_CONFIG: /chat-config/continuwuity.toml
@@ -250,27 +293,6 @@ services:
       weight: 100
     networks:
       - chat
-
-  tika:
-    <<: *hardening
-    profiles: ["tika"]
-    image: ${TIKA_IMAGE:-apache/tika:3.4.0.0}
-    command: ["-c", "/tika-config.xml"]
-    volumes:
-      - ../stack/tika/tika-config.xml:/tika-config.xml:ro
-    environment:
-      JAVA_TOOL_OPTIONS: -Xmx256m
-    read_only: true
-    tmpfs:
-      - /tmp:size=256m
-    cap_drop:
-      - ALL
-    mem_limit: ${TIKA_MEMORY:-1g}
-    memswap_limit: ${TIKA_MEMORY:-1g}
-    cpus: ${TIKA_CPUS:-1.0}
-    pids_limit: 256
-    networks:
-      - demo
 
   # Only while seeding (demo.sh seed starts it with --profile seed and
   # removes it, with its network, before the demo starts): the same

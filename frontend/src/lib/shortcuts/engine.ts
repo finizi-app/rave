@@ -23,6 +23,11 @@ export interface Chord {
 /** Keys pressed on their own (they only modify the next one). */
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock", "OS"]);
 
+/** A key pressed on its own that only modifies the next one (Shift, Ctrl, ...). */
+export function isModifierKey(key: string): boolean {
+  return MODIFIER_KEYS.has(key);
+}
+
 /** A two-key sequence waits this long for its second key. */
 export const SEQUENCE_TIMEOUT_MS = 1500;
 
@@ -49,10 +54,10 @@ export function parseBinding(binding: string): Chord[] {
   return binding.trim().split(/\s+/).map(parseChord);
 }
 
-const isLetter = (k: string) => k.length === 1 && k.toLowerCase() !== k.toUpperCase();
-const isDigit = (k: string) => k.length === 1 && k >= "0" && k <= "9";
+export const isLetter = (k: string) => k.length === 1 && k.toLowerCase() !== k.toUpperCase();
+export const isDigit = (k: string) => k.length === 1 && k >= "0" && k <= "9";
 /** A printable symbol (not a letter or digit): its Shift is part of the character. */
-const isSymbol = (k: string) => k.length === 1 && !isLetter(k) && !isDigit(k) && k !== " ";
+export const isSymbol = (k: string) => k.length === 1 && !isLetter(k) && !isDigit(k) && k !== " ";
 
 /** Whether a keydown event is this chord. */
 export function chordMatches(chord: Chord, e: KeyboardEvent): boolean {
@@ -230,6 +235,13 @@ export function formatBinding(binding: string, mac: boolean): string[][] {
     caps.push(KEY_LABELS[c.key] ?? (c.key.length === 1 ? c.key.toUpperCase() : c.key));
     return caps;
   });
+}
+
+/** A binding as plain text ("Shift+I", "Ctrl+Enter", "G I") for tooltips and messages. */
+export function bindingText(binding: string, mac: boolean): string {
+  return formatBinding(binding, mac)
+    .map((caps) => caps.join("+"))
+    .join(" ");
 }
 
 /** Whether a keydown is one of these one-chord bindings (for keys handled where they apply, like Send). */

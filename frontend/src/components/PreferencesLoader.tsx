@@ -11,11 +11,11 @@ import { clearThemeTransitionArtifacts } from "@/lib/motion/theme-spread";
 import { useUiStore } from "@/stores/useUiStore";
 import type { ThemeMode } from "@/stores/useUiStore";
 import { getDateFormat, setDateFormat } from "@/lib/dateLocale";
-import { applyPalette, type PaletteId, type Tint } from "@/lib/palette";
+import { applyPalette, type PaletteId, type TextContrast, type Tint } from "@/lib/palette";
 import { applyConversationView } from "@/lib/layoutPrefs";
 import { getI18nState, setLanguagePref } from "@/lib/i18n/runtime";
 import { isLanguagePref } from "@/lib/i18n/languages";
-import { DEFAULT_SHORTCUT_PRESET, isShortcutPreset } from "@/lib/shortcuts/presets";
+import { DEFAULT_SHORTCUT_PRESET, isShortcutPreset, parseShortcutOverrides } from "@/lib/shortcuts/presets";
 
 function applyTheme(theme: ThemeMode) {
   const root = document.documentElement;
@@ -68,15 +68,16 @@ export function PreferencesLoader() {
     if (pref !== getI18nState().pref) void setLanguagePref(pref);
   }, [language]);
 
-  // The account's colour palette (it follows light/dark on its own).
+  // The account's colour palette and text contrast (it follows light/dark on its own).
   useEffect(() => {
     if (!data) return;
     applyPalette({
       palette: (data.palette ?? "rave") as PaletteId,
       accent: data.custom_accent ?? "#d9772b",
       tint: (data.custom_tint ?? "warm") as Tint,
+      contrast: (data.text_contrast === "high" ? "high" : "standard") as TextContrast,
     });
-  }, [data, data?.palette, data?.custom_accent, data?.custom_tint]);
+  }, [data, data?.palette, data?.custom_accent, data?.custom_tint, data?.text_contrast]);
 
   // Layout: reading pane position, conversations, mark-read delay.
   const readingPane = data?.reading_pane;
@@ -112,6 +113,12 @@ export function PreferencesLoader() {
     if (shortcutPreset === undefined) return;
     useUiStore.getState().setShortcutPreset(isShortcutPreset(shortcutPreset) ? shortcutPreset : DEFAULT_SHORTCUT_PRESET);
   }, [shortcutPreset]);
+  // And the user's own keys on top of each set.
+  const shortcutOverrides = data?.keyboard_shortcut_overrides;
+  useEffect(() => {
+    if (shortcutOverrides === undefined) return;
+    useUiStore.getState().setShortcutOverrides(parseShortcutOverrides(shortcutOverrides));
+  }, [shortcutOverrides]);
 
   useEffect(() => {
     if (!data) return;

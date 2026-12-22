@@ -18,7 +18,9 @@ What the proxy must do:
 - pass `/api/badge/stream` (the unread count for app tokens, Server-Sent Events) on unbuffered and
   keep it open; Rave sends `X-Accel-Buffering: no`, which nginx honours, and a keep-alive every 30 s;
 - keep that connection open for a long time (an hour or more, Rave sends pings);
-- accept request bodies of at least **25 MB** (attachments are uploaded through the API);
+- accept request bodies of at least **25 MB** (attachments are uploaded through the API); with
+  [Files](files.md) on, at least `FILES_MAX_UPLOAD_MB` (2 GB by default), the largest
+  file a user may upload;
 - pass `Host`, `X-Forwarded-For` and `X-Forwarded-Proto`.
 
 Set `TRUSTED_PROXIES` to the proxy's address or subnet, so the login rate limit sees the real
@@ -61,7 +63,15 @@ Caddy gets a certificate by itself and handles WebSockets without extra configur
 
 ```caddyfile
 mail.example.com {
-    request_body {
+    # Files uploads (and Google Takeout archives) and WebDAV saves (/dav/) up to
+    # FILES_MAX_UPLOAD_MB, 2 GB by default; everything else up to 50 MB as before. Caddy
+    # streams request bodies to Rave and passes WebDAV's methods and headers as they are.
+    @files path /api/files /api/files/* /dav/*
+    request_body @files {
+        max_size 2GB
+    }
+    @other not path /api/files /api/files/* /dav/*
+    request_body @other {
         max_size 50MB
     }
     reverse_proxy 127.0.0.1:3001 {
@@ -129,6 +139,36 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # Files: uploads up to FILES_MAX_UPLOAD_MB (2 GB by default), streamed to Rave rather than
+    # buffered on the proxy's disk; Rave may take a while to store a large file before it answers.
+    location /api/files {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 2g;
+        proxy_request_buffering off;
+        proxy_read_timeout 10m;
+    }
+
+    # Files over WebDAV (/dav/files/): the same large, unbuffered bodies, every WebDAV method
+    # (nginx passes them through as they come) and the WebDAV headers (Destination, Depth,
+    # Overwrite, If, Lock-Token, Timeout; passed as they are). Destination is compared by path,
+    # so a proxy that terminates TLS does not break MOVE and COPY.
+    location /dav/ {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 2g;
+        proxy_request_buffering off;
+        proxy_read_timeout 10m;
+    }
+
     location = /api/ws {
         proxy_pass http://127.0.0.1:3001;
         proxy_http_version 1.1;
@@ -141,6 +181,51 @@ server {
     }
 }
 ```
+
+## WebDAV (Files on your computer)
+
+[Mounting Files](files.md#mount-on-your-computer-webdav) uses `/dav/files/` on Rave's own
+address. A proxy in front must:
+
+- pass the WebDAV methods (`PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`,
+  `UNLOCK`, besides `OPTIONS`, `GET`, `HEAD`, `PUT`, `DELETE`); nginx, Caddy and Traefik do by
+  default, a web application firewall or a "block unknown methods" rule may not;
+- pass the headers `Authorization`, `Depth`, `Destination`, `Overwrite`, `If`, `Lock-Token` and
+  `Timeout` unchanged (Rave compares `Destination` by its path, so a proxy that rewrites the
+  scheme or host is fine);
+- allow bodies up to `FILES_MAX_UPLOAD_MB` on `/dav/`, streamed rather than buffered (nginx:
+  `client_max_body_size`, `proxy_request_buffering off`; see the examples above);
+- serve it over https: clients send the app password with every request (Basic), and Windows
+  refuses it over plain http.
+
+Under a path (`BASE_PATH=/webmail`), the address is `/webmail/dav/files/`.
+
+## CalDAV (Calendars on your phone)
+
+[Calendars on your phone](calendar.md#calendars-on-your-phone-caldav) use `/dav/` (the user's
+calendars are under `/dav/calendars/<login>/`) on Rave's own address. A proxy in front must:
+
+- pass `/.well-known/caldav` to Rave: phones and Thunderbird start there and Rave redirects them
+  to `/dav/` (RFC 6764). The examples above pass every path; a proxy that serves
+  `/.well-known/` itself (for certificates, say) must still send this one on;
+- pass the methods `PROPFIND`, `PROPPATCH`, `REPORT` and `MKCALENDAR` (besides `OPTIONS`, `GET`,
+  `HEAD`, `PUT`, `DELETE` and `MKCOL`), which nginx, Caddy and Traefik do by default;
+- pass the headers `Authorization`, `Depth`, `If-Match`, `If-None-Match` and `Schedule-Reply`
+  unchanged, and the `ETag` header of the answers;
+- serve it over https, as for WebDAV: the app password goes with every request.
+
+Bodies are small (one event, at most 1 MB), so the `/dav/` limits for Files are more than enough.
+Under a path (`BASE_PATH=/webmail`), the address is `/webmail/dav/`; Rave also answers
+`/.well-known/caldav` at the host's root then, which the proxy must route to Rave if it can.
+
+## The document editors
+
+The optional [document editors](../deploy/office/README.md) need an address of their own, never
+Rave's: best a subdomain such as `office.example.com` beside `mail.example.com`, proxied to the
+`rave-office` container's editors (`127.0.0.1:3002` with the Docker stack's
+`compose.editors.yml`). They serve static files only: no WebSockets and no large bodies. Caddy,
+Traefik and Nginx Proxy Manager examples, and what to do without a new DNS record, are in
+[the editors' address](../deploy/office/README.md#the-editors-address).
 
 ## Under a path (`/webmail`)
 

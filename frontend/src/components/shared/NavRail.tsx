@@ -9,7 +9,10 @@ import {
   ListTodo,
   MessageCircle,
   Settings,
+  FolderClosed,
+  NotebookPen,
   Moon,
+  Search,
   Sun,
 } from "lucide-react";
 import { Tooltip } from "radix-ui";
@@ -23,12 +26,30 @@ import { ConnectionStatus } from "@/components/shared/ConnectionStatus";
 import { useWsStatus } from "@/lib/ws-context";
 import { useTranslations } from "@/lib/i18n";
 import { useChatConnected } from "@/hooks/useChat";
-import { useOpenNextUnreadChat } from "@/hooks/useChatBadge";
+import { showChatList, useOpenNextUnreadChat } from "@/hooks/useChatBadge";
 import { NavBadge, useNavItemMenu, type NavMenuItem } from "@/components/shared/NavBadge";
 import { useChatNavBadge, useMailNavBadge } from "@/components/shared/NavMarkRead";
 import { CalendarDot, useCalendarNavBadge } from "@/components/shared/CalendarNavBadge";
+import { useOpenNextChangedBoard, useTasksNavBadge } from "@/components/shared/TasksNavBadge";
+import { useFilesEnabled } from "@/hooks/useFiles";
+import { useNotebookEnabled } from "@/hooks/useNotebook";
+import { DEFAULT_VIEW, viewToHash, type ViewMode } from "@/lib/urlState";
 
 type NavButtonClickEvent = MouseEvent<Element>;
+
+/**
+ * The app's address of a product: the page with its hash route ("/mail#/files"),
+ * for the rail's links, so Ctrl/Cmd-click, Shift-click and middle-click open it
+ * in a new window or tab that starts right there.
+ */
+export function productHref(view: ViewMode): string {
+  return `${process.env.NEXT_PUBLIC_BASE_PATH || ""}/mail${viewToHash({ ...DEFAULT_VIEW, viewMode: view })}`;
+}
+
+/** A click the browser should handle itself (a new window or tab, a download), not the app. */
+export function isNewWindowClick(e: Pick<MouseEvent, "button" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">): boolean {
+  return e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey;
+}
 
 function NavButton({
   icon,
@@ -39,6 +60,7 @@ function NavButton({
   badge = 0,
   dot = null,
   menu,
+  href,
 }: {
   icon: React.ReactNode;
   label: string;
@@ -51,35 +73,75 @@ function NavButton({
   dot?: "now" | "soon" | null;
   /** The icon's own menu (right-click, long press, Shift+F10). */
   menu?: NavMenuItem[];
+  /**
+   * A product: a link to it, so a modified or middle click opens it in a new
+   * window (the browser's own handling); a plain click still runs `onClick` here.
+   */
+  href?: string;
 }) {
   const tc = useTranslations("common");
   const tooltipLabel = disabled ? tc("comingSoon", { label }) : label;
   const shouldAnimate = useUiStore((s) => s.effectiveAnimationMode) !== "off";
   const itemMenu = useNavItemMenu(menu);
+  const className = cn(
+    "relative flex size-10 items-center justify-center rounded-lg transition-colors",
+    disabled
+      ? "cursor-not-allowed text-sidebar-foreground/30"
+      : "text-sidebar-foreground/70 hover:bg-sidebar-foreground/10 active:bg-sidebar-foreground/15 hover:text-sidebar-foreground",
+    active && "bg-sidebar-accent text-sidebar-foreground active:bg-sidebar-accent/80",
+  );
+  const content = (
+    <>
+      {icon}
+      <NavBadge count={badge} />
+      <CalendarDot state={dot} />
+    </>
+  );
 
   return (
     <Tooltip.Root>
       <Tooltip.Trigger asChild>
-        <button
-          type="button"
-          {...itemMenu.triggerProps}
-          onClick={(e) => {
-            if (itemMenu.consumeLongPress()) return;
-            onClick?.(e);
-          }}
-          aria-label={tooltipLabel}
-          className={cn(
-            "relative flex size-10 items-center justify-center rounded-lg transition-colors",
-            disabled
-              ? "cursor-not-allowed text-sidebar-foreground/30"
-              : "text-sidebar-foreground/70 hover:bg-sidebar-foreground/10 active:bg-sidebar-foreground/15 hover:text-sidebar-foreground",
-            active && "bg-sidebar-accent text-sidebar-foreground active:bg-sidebar-accent/80",
-          )}
-        >
-          {icon}
-          <NavBadge count={badge} />
-          <CalendarDot state={dot} />
-        </button>
+        {href ? (
+          <a
+            href={href}
+            draggable={false}
+            {...itemMenu.triggerProps}
+            onClick={(e) => {
+              // Ctrl/Cmd, Shift, Alt: the browser opens the link (new window, tab).
+              if (isNewWindowClick(e)) return;
+              e.preventDefault();
+              if (itemMenu.consumeLongPress()) return;
+              onClick?.(e);
+            }}
+            onKeyDown={(e) => {
+              itemMenu.triggerProps.onKeyDown?.(e);
+              // Space works as it did on the button (Enter follows the link's click).
+              if (!e.defaultPrevented && e.key === " ") {
+                e.preventDefault();
+                onClick?.(e as unknown as NavButtonClickEvent);
+              }
+            }}
+            aria-label={tooltipLabel}
+            aria-current={active ? "page" : undefined}
+            className={className}
+          >
+            {content}
+          </a>
+        ) : (
+          <button
+            type="button"
+            {...itemMenu.triggerProps}
+            onClick={(e) => {
+              if (itemMenu.consumeLongPress()) return;
+              onClick?.(e);
+            }}
+            aria-label={tooltipLabel}
+            aria-current={active ? "page" : undefined}
+            className={className}
+          >
+            {content}
+          </button>
+        )}
       </Tooltip.Trigger>
       {itemMenu.menu}
       <Tooltip.Portal>
@@ -125,6 +187,12 @@ export function NavRail() {
   const openNextUnreadChat = useOpenNextUnreadChat();
   const calendar = useCalendarNavBadge();
   const chatBadge = useChatNavBadge();
+  const tasks = useTasksNavBadge();
+  const openNextChangedBoard = useOpenNextChangedBoard();
+  // Files (FILES_ENABLED): only on servers that have them.
+  const files = useFilesEnabled();
+  // Notes (NOTES_ENABLED): likewise.
+  const notes = useNotebookEnabled();
 
   const toggleTheme = useCallback((event: NavButtonClickEvent) => {
     const next = resolvedTheme === "dark" ? "light" : "dark";
@@ -146,12 +214,20 @@ export function NavRail() {
       <div className="relative hidden lg:flex h-full w-14 flex-col items-center border-r border-border bg-sidebar py-3">
         {/* Top actions */}
         <div className="flex flex-col items-center gap-1">
+          {/* Global search (Ctrl/⌘+K, /): everything at once. */}
+          <NavButton
+            icon={<Search className="size-5" />}
+            label={t("searchEverything")}
+            onClick={() => useUiStore.getState().setGlobalSearchOpen(true)}
+          />
           <NavButton
             icon={<Mail className="size-5" />}
             label={mail.label}
             active={viewMode === "mail"}
+            href={productHref("mail")}
             onClick={() => {
-              // Unread mail: the oldest unread opens (repeated clicks work through it).
+              // From elsewhere: Mail as it was left. In Mail, unread mail: the oldest unread opens
+              // (repeated clicks work through it).
               void ((mail.unread ?? 0) > 0 ? openOldestUnread() : Promise.resolve(false)).then((opened) => {
                 if (!opened) setViewMode("mail");
               });
@@ -191,31 +267,62 @@ export function NavRail() {
             icon={<Users className="size-5" />}
             label={t("contacts")}
             active={viewMode === "contacts"}
+            href={productHref("contacts")}
             onClick={() => setViewMode(viewMode === "contacts" ? "mail" : "contacts")}
           />
           <NavButton
             icon={<Calendar className="size-5" />}
             label={calendar.label}
             active={viewMode === "calendar"}
+            href={productHref("calendar")}
             onClick={() => setViewMode(viewMode === "calendar" ? "mail" : "calendar")}
             dot={calendar.state}
             menu={calendar.items}
           />
           <NavButton
             icon={<ListTodo className="size-5" />}
-            label={t("tasks")}
+            label={tasks.label}
             active={viewMode === "tasks"}
-            onClick={() => setViewMode(viewMode === "tasks" ? "mail" : "tasks")}
+            href={productHref("tasks")}
+            onClick={() => {
+              // Changed cards on shared boards: in Tasks, the next board with changes opens (repeated clicks go through them).
+              if (tasks.unread > 0 && openNextChangedBoard()) return;
+              setViewMode(viewMode === "tasks" ? "mail" : "tasks");
+            }}
+            badge={tasks.unread}
+            menu={tasks.items}
           />
+          {tasks.dialog}
+          {files && (
+            <NavButton
+              icon={<FolderClosed className="size-5" />}
+              label={t("files")}
+              active={viewMode === "files"}
+              href={productHref("files")}
+              onClick={() => setViewMode(viewMode === "files" ? "mail" : "files")}
+            />
+          )}
+          {notes && (
+            <NavButton
+              icon={<NotebookPen className="size-5" />}
+              label={t("notes")}
+              active={viewMode === "notes"}
+              href={productHref("notes")}
+              onClick={() => setViewMode(viewMode === "notes" ? "mail" : "notes")}
+            />
+          )}
           {chat && (
             <NavButton
               icon={<MessageCircle className="size-5" />}
               label={chatBadge.label}
               active={viewMode === "chat"}
+              href={productHref("chat")}
               onClick={() => {
-                // Unread chats: the one waiting longest opens (repeated clicks work through them).
+                // From elsewhere: the chat list, no chat open (nothing read until one is picked).
+                // In chat, unread chats: the one waiting longest opens (repeated clicks work through them).
                 if (chatBadge.unread > 0 && openNextUnreadChat()) return;
-                setViewMode(viewMode === "chat" ? "mail" : "chat");
+                if (viewMode === "chat") setViewMode("mail");
+                else showChatList();
               }}
               badge={chatBadge.unread}
               menu={chatBadge.items}
@@ -247,6 +354,7 @@ export function NavRail() {
             icon={<Settings className="size-5" />}
             label={t("settings")}
             active={viewMode === "settings"}
+            href={productHref("settings")}
             onClick={() => setViewMode(viewMode === "settings" ? "mail" : "settings")}
           />
         </div>

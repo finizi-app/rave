@@ -5,7 +5,9 @@ import { RoomView } from "../RoomView";
 import { json, stubChatServer } from "@/test/chatServer";
 import { fakeViewport, resetViewport } from "@/test/viewport";
 import { refreshLayout } from "@/lib/layout";
+import { clearChatDrafts } from "@/lib/chatDrafts";
 import type { ChatMessage, ChatRoom } from "@/types/chat";
+import { closesOnEscape, expectFocusTrapped, expectModalDialog, expectNoAxeViolations } from "@/test/dialog";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -56,24 +58,44 @@ function setup(messages: ChatMessage[], room: ChatRoom = ROOM, extra: Parameters
     ...extra,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const { unmount } = render(
     <QueryClientProvider client={client}>
       <RoomView room={room} />
     </QueryClientProvider>,
   );
-  return { fetchMock, sent };
+  return { fetchMock, sent, client, unmount };
 }
 
 const box = () => screen.getByLabelText("Write a message") as HTMLTextAreaElement;
 
 afterEach(() => {
+  clearChatDrafts();
   localStorage.removeItem("rave.chat.formatBar");
+  // The open thread per chat (RoomView) would open in the next test.
+  localStorage.removeItem("rave.chat.openThreads");
   vi.unstubAllGlobals();
   resetViewport();
   refreshLayout();
 });
 
 describe("chat composer", () => {
+  it("keeps what was being written when the room is left and opened again, until it is sent", async () => {
+    const first = setup([msg(1)]);
+    await screen.findByText("message 1");
+    fireEvent.change(box(), { target: { value: "half a thought" } });
+    first.unmount();
+    const second = setup([msg(1)]);
+    await screen.findByText("message 1");
+    expect(box().value).toBe("half a thought");
+    fireEvent.click(screen.getByTestId("chat-send"));
+    await waitFor(() => expect(second.sent).toHaveLength(1));
+    expect(box().value).toBe("");
+    second.unmount();
+    setup([msg(1)]);
+    await screen.findByText("message 1");
+    expect(box().value).toBe("");
+  });
+
   it("shows the add and voice buttons locked in the public demo, which refuses uploads", async () => {
     const { fetchMock } = setup([msg(1)], ROOM, { "GET /health": () => json(200, { status: "ok", capabilities: ["demo"] }) });
     await screen.findByText("message 1");
@@ -158,6 +180,33 @@ describe("chat composer", () => {
     expect(screen.getByTestId("chat-format-bar")).toBeTruthy();
   });
 
+  it("opens + as a modal sheet on a phone (focus kept in it, Escape gives it back) and as a popover on the desktop", async () => {
+    fakeViewport(390, 800);
+    const first = setup([msg(1)]);
+    await screen.findByText("message 1");
+    const add = screen.getByTestId("chat-add");
+    add.focus();
+    fireEvent.click(add);
+    const sheet = await screen.findByRole("dialog", { name: "Add" });
+    expect(sheet).toBe(screen.getByTestId("chat-add-sheet"));
+    await waitFor(() => expect(sheet.contains(document.activeElement)).toBe(true));
+    expectModalDialog(sheet, { name: "Add" });
+    expectFocusTrapped(sheet);
+    await expectNoAxeViolations(sheet);
+    await closesOnEscape(sheet, add);
+    first.unmount();
+
+    resetViewport();
+    refreshLayout();
+    setup([msg(1)]);
+    await screen.findByText("message 1");
+    fireEvent.click(screen.getByTestId("chat-add"));
+    const popover = screen.getByTestId("chat-add-sheet");
+    expect(popover.getAttribute("aria-modal")).toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("chat-add-sheet")).toBeNull();
+  });
+
   it("keeps the Aa toggle for the formatting bar on a phone", async () => {
     fakeViewport(390, 800);
     setup([msg(1)]);
@@ -226,6 +275,71 @@ describe("chat composer", () => {
       body: "hi @Carol",
       formatted: 'hi <a href="https://matrix.to/#/@carol:chat.example.com">Carol</a>',
       mentions: ["@carol:chat.example.com"],
+    });
+  });
+
+  it("makes a typed or pasted @name a mention when it names one member, and the sent message shows the pill", async () => {
+    const messages = [msg(1), msg(2, { own: true, sender: "@alice:chat.example.com", sender_name: "Alice" })];
+    const out: Record<string, unknown>[] = [];
+    const { sent, client } = setup(messages, ROOM, {
+      // The server has the message once it is sent.
+      [`GET /chat/rooms/${enc}/timeline?back=50`]: () => {
+        const echo = out.map((b, i) => msg(10 + i, { own: true, sender: "@alice:chat.example.com", body: b.body as string, formatted: b.formatted as string }));
+        return json(200, { messages: [...messages, ...echo], utd: 0, prev_available: false });
+      },
+    });
+    await screen.findByText("message 1");
+    // Pasted text, never picked from the list: a whole name, a first word, a Matrix ID, code and an address.
+    fireEvent.change(box(), { target: { value: "@bob smith and @carol: `@Carol` mail carol@example.com, not @Alice or @Nobody" } });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(sent).toHaveLength(1));
+    out.push(sent[0]);
+    expect(sent[0]).toMatchObject({
+      body: "@Bob Smith and @Carol: `@Carol` mail carol@example.com, not @Alice or @Nobody",
+      formatted:
+        '<a href="https://matrix.to/#/@bob:chat.example.com">Bob Smith</a> and <a href="https://matrix.to/#/@carol:chat.example.com">Carol</a>: <code>@Carol</code> mail carol@example.com, not @Alice or @Nobody',
+      plain: false,
+      mentions: ["@bob:chat.example.com", "@carol:chat.example.com"],
+    });
+    expect(box().value).toBe("");
+    // The sent message shows the pills.
+    void client.invalidateQueries({ queryKey: ["chat", "timeline"] });
+    await waitFor(() => expect(screen.getByRole("link", { name: "Bob Smith" }).getAttribute("href")).toBe("https://matrix.to/#/@bob:chat.example.com"));
+    expect(screen.getByRole("link", { name: "Carol" }).getAttribute("href")).toBe("https://matrix.to/#/@carol:chat.example.com");
+  });
+
+  it("makes typed @names mentions in a thread and in an edit too", async () => {
+    const { sent } = setup(
+      [
+        msg(1, { body: "plan for friday" }),
+        msg(2, { body: "my answer", own: true, sender: "@alice:chat.example.com", editable: true }),
+      ],
+      ROOM,
+      {
+        [`PUT /chat/rooms/${enc}/events/${encodeURIComponent("$e2")}`]: (body) => {
+          sent.push({ edit: true, ...(body as Record<string, unknown>) });
+          return json(200, { status: "ok" });
+        },
+      },
+    );
+    await screen.findByText("plan for friday");
+    fireEvent.click(within(screen.getAllByTestId("chat-message")[0].closest("[data-event-id]") as HTMLElement).getByTestId("chat-action-thread"));
+    const tbox = within(screen.getByTestId("chat-thread")).getByLabelText("Reply in thread");
+    fireEvent.change(tbox, { target: { value: "ask @carol" } });
+    fireEvent.keyDown(tbox, { key: "Enter" });
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ body: "ask @Carol", thread: "$e1", mentions: ["@carol:chat.example.com"] });
+
+    fireEvent.keyDown(box(), { key: "ArrowUp" });
+    const field = within(await screen.findByTestId("chat-inline-editor")).getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "my answer, @Bob Smith" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toMatchObject({
+      edit: true,
+      body: "my answer, @Bob Smith",
+      formatted: 'my answer, <a href="https://matrix.to/#/@bob:chat.example.com">Bob Smith</a>',
+      mentions: ["@bob:chat.example.com"],
     });
   });
 

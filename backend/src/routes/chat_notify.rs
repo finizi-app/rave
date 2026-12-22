@@ -71,7 +71,23 @@ pub async fn set(
         Change::Unsnooze => mute::unsnooze(&c.meta, &pool, user, c.account, &room).await,
     };
     done.map_err(|e| AppError::InternalError(format!("chat notifications: {e}")))?;
-    Ok(Json(json!({ "room": c.meta.summary(&room).await })).into_response())
+    let summary = c.meta.visible_summary(user, &room).await.ok_or_else(|| AppError::NotFound("No such chat".into()))?;
+    Ok(Json(json!({ "room": summary })).into_response())
+}
+
+
+/// This module's routes (`routes::registry`): signed in, with CSRF; slow ones logged (`matrix::timing`).
+pub(crate) fn routes() -> crate::routes::Routes {
+    use crate::routes::{Demo, Routes};
+    use axum::http::Method;
+    use axum::routing::put;
+
+    Routes::new()
+        .route("/chat/rooms/{id}/notify", put(set))
+        .demo(Method::PUT, Demo::Write)
+        // Slow requests opening a room, with where the time went (#101).
+        .layer(axum::middleware::from_fn(crate::matrix::timing::slow_requests))
+        .authed()
 }
 
 #[cfg(test)]

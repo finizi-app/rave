@@ -18,6 +18,7 @@ function setup() {
   const messages = [1, 2, 3].map((uid) => ({ uid, folder_name: "INBOX" }));
   queryClient.setQueryData(shownListKey("INBOX"), { pages: [{ messages }], pageParams: [0] });
   useUiStore.getState().selectMessage(2);
+  expect(useUiStore.getState().openedBy).toBe("open");
   return queryClient;
 }
 
@@ -29,6 +30,8 @@ describe("after Delete or Junk", () => {
       const queryClient = setup();
       selectAfterRemoval(queryClient, "INBOX", 2, removal);
       expect(useUiStore.getState().selectedMessageUid).toBe(3);
+      // Reached, not picked: with "On open" it waits a moment before it is marked read.
+      expect(useUiStore.getState().openedBy).toBe("step");
     }
   });
 
