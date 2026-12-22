@@ -73,6 +73,14 @@ WORKDIR /app/backend
 # the release tarballs. --build-arg CARGO_FEATURES= builds without them.
 ARG CARGO_FEATURES="matrix ocr heic"
 
+# Cargo's release defaults need more memory than a small build worker has: an
+# 8 GB Cloud Build worker is OOM-killed compiling the server crate. These let
+# the caller trade memory for build time; the defaults are cargo's own.
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS}
+ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL}
+
 # Copy manifests first for dependency caching
 COPY backend/Cargo.toml backend/Cargo.lock backend/build.rs ./
 # Patched crates ([patch.crates-io] in Cargo.toml), needed to resolve dependencies.

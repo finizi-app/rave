@@ -15,6 +15,7 @@ steps:
     id: build
     args:
       - build
+      - '--build-arg=CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64'
       - '--cache-from=us-central1-docker.pkg.dev/finiziai-app/iris/rave:latest'
       - '--tag=us-central1-docker.pkg.dev/finiziai-app/iris/rave:${_TAG_SHA}'
       - '--tag=us-central1-docker.pkg.dev/finiziai-app/iris/rave:latest'
