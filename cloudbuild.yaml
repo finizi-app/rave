@@ -25,4 +25,9 @@ steps:
       - push
       - '--all-tags'
       - us-central1-docker.pkg.dev/finiziai-app/iris/rave
-timeout: 3600s
+# The release build of the server needs more memory and time than the default
+# worker has: with 0.24.0 it reached the final `cargo build --release` at 58
+# minutes and the build ended INTERNAL_ERROR on a 3600 s timeout.
+options:
+  machineType: E2_HIGHMEM_8
+timeout: 7200s
