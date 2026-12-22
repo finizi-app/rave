@@ -58,11 +58,13 @@ jobs:
             --project="$GCP_PROJECT" \
             --region="$GCP_REGION" \
             --config=cloudbuild.yaml \
+            --machine-type=e2-highcpu-32 \
+            --timeout=7200s \
             --gcs-source-staging-dir=gs://finiziai-app-iris-ci/source \
             --substitutions=_TAG_SHA=${GITHUB_SHA::8} \
             .)
           echo "Cloud Build: $BUILD_ID"
-          for i in $(seq 1 240); do
+          for i in $(seq 1 390); do
             STATUS=$(gcloud builds describe "$BUILD_ID" \
               --project="$GCP_PROJECT" --region="$GCP_REGION" \
               --format='value(status)')
@@ -75,5 +77,5 @@ jobs:
             esac
             sleep 20
           done
-          echo "build did not finish in 80 minutes" >&2
+          echo "build did not finish in 130 minutes" >&2
           exit 1
