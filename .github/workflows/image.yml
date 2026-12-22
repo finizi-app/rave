@@ -58,7 +58,7 @@ jobs:
             --project="$GCP_PROJECT" \
             --region="$GCP_REGION" \
             --config=cloudbuild.yaml \
-            --machine-type=e2-highcpu-32 \
+            --machine-type=e2-highcpu-8 \
             --timeout=7200s \
             --gcs-source-staging-dir=gs://finiziai-app-iris-ci/source \
             --substitutions=_TAG_SHA=${GITHUB_SHA::8} \
